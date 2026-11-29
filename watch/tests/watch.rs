@@ -113,6 +113,36 @@ fn file_change_restarts_opted_in_app() {
 }
 
 #[test]
+fn modifying_an_existing_file_restarts_the_app() {
+    let env = Env::new(&adapter());
+    let dir = env.project();
+    write(&dir, "source.txt", "original");
+    let first = start_watching(&env, &dir, 100);
+    write(&dir, "source.txt", "changed");
+    wait_restarted(&env, first);
+}
+
+#[test]
+fn deleting_a_file_restarts_the_app() {
+    let env = Env::new(&adapter());
+    let dir = env.project();
+    write(&dir, "source.txt", "original");
+    let first = start_watching(&env, &dir, 100);
+    fs::remove_file(dir.join("source.txt")).unwrap();
+    wait_restarted(&env, first);
+}
+
+#[test]
+fn renaming_a_file_restarts_the_app() {
+    let env = Env::new(&adapter());
+    let dir = env.project();
+    write(&dir, "source.txt", "original");
+    let first = start_watching(&env, &dir, 100);
+    fs::rename(dir.join("source.txt"), dir.join("renamed.txt")).unwrap();
+    wait_restarted(&env, first);
+}
+
+#[test]
 fn bundled_watch_restarts_an_opted_in_app_after_consent() {
     let mut env = Env::with_bundle(&[&adapter()], &[]);
     env.install_bundled("watch");
