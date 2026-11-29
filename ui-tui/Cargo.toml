@@ -3,7 +3,7 @@ name = "oxidepm-adapter-ui-tui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version = "1.88"
+rust-version.workspace = true
 description = "OxidePM adapter: the terminal dashboard (oxidepm monit)"
 
 [[bin]]

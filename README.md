@@ -6,8 +6,7 @@ adapter protocol (JSON lines on stdin and stdout). OxidePM runs on Linux (x86_64
 Install and enable an adapter from an OxidePM release with `oxidepm adapter import --bundled <name> --enable`.
 Review the permissions and confirm the grant at the prompt. Bundled imports work offline using
 the release checksums. For source builds, check out the core repository next to this one as
-`../oxidepm` so Cargo can resolve the shared crates. Building needs Rust 1.85 or later, and 1.88 or
-later for `ui-tui`.
+`../oxidepm` so Cargo can resolve the shared crates. Building needs Rust 1.94 or later.
 
 | Directory | What |
 |---|---|
