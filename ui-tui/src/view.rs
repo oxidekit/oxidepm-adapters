@@ -1,55 +1,149 @@
 //! Drawing. Every size is computed with saturating arithmetic: a terminal can be any size, down
 //! to nothing, and the dashboard must draw something (or nothing) rather than panic.
+//!
+//! The look: no boxes. A header line with the tabs, a thin rule, the content, a thin rule and a
+//! line of keys. What matters (names, states) is bright, everything secondary is dim. The adapter
+//! runs with a scrubbed environment, so it cannot know what the terminal supports: it uses only
+//! the 16 ANSI colours with bold, dim and reverse, and the terminal's theme supplies the shades.
 
-use oxidepm_core::AppStatus;
+use oxidepm_core::{AppInfo, AppStatus};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, Tabs},
+    widgets::{Cell, Paragraph, Row, Table},
     Frame,
 };
 
 use crate::app::{clean, App, Note, Tab};
 
+/// Titles, key names, the selection bar.
+const ACCENT: Color = Color::Blue;
+/// The product name, a question.
+const HIGHLIGHT: Color = Color::Yellow;
+/// The background of the selected row.
+const SELECTED: Color = Color::DarkGray;
+
+const NAME: &str = "OxidePM Monitor";
+
+fn dim() -> Style {
+    Style::default().add_modifier(Modifier::DIM)
+}
+
+fn bold() -> Style {
+    Style::default().add_modifier(Modifier::BOLD)
+}
+
+fn accent() -> Style {
+    bold().fg(ACCENT)
+}
+
+fn width(text: &str) -> usize {
+    Line::from(text).width()
+}
+
+/// `text` cut to `max` columns, ending in an ellipsis when something was cut.
+fn fit(text: String, max: usize) -> String {
+    if width(&text) <= max {
+        return text;
+    }
+    let mut kept = String::new();
+    for c in text.chars() {
+        let mut longer = kept.clone();
+        longer.push(c);
+        if width(&longer) + 1 > max {
+            break;
+        }
+        kept = longer;
+    }
+    if max > 0 {
+        kept.push('…');
+    }
+    kept
+}
+
 pub fn ui(f: &mut Frame, app: &App) {
+    let area = f.area();
+    // a gutter on each side once there is room for one
+    let side = u16::from(area.width >= 30);
+    let area = Rect {
+        x: area.x.saturating_add(side),
+        width: area.width.saturating_sub(side * 2),
+        ..area
+    };
+    // the rules are the first thing a short terminal gives up
+    let rule = u16::from(area.height >= 8);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .margin(1)
         .constraints([
-            Constraint::Length(3), // tabs
-            Constraint::Min(3),    // main content
-            Constraint::Length(3), // status line and help
+            Constraint::Length(1),    // the name and the tabs
+            Constraint::Length(rule), // rule
+            Constraint::Min(0),       // main content
+            Constraint::Length(rule), // rule
+            Constraint::Length(1),    // the question, the last result, or the keys
         ])
-        .split(f.area());
+        .split(area);
 
-    let titles = vec!["Processes", "Details", "Logs"];
-    let tabs = Tabs::new(titles)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("OxidePM Monitor"),
-        )
-        .select(app.tab.index())
-        .style(Style::default().fg(Color::White))
-        .highlight_style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        );
-    f.render_widget(tabs, chunks[0]);
-
+    render_header(f, app, chunks[0]);
+    render_rule(f, chunks[1]);
     match app.tab {
-        Tab::Processes => render_processes(f, app, chunks[1]),
-        Tab::Details => render_details(f, app, chunks[1]),
-        Tab::Logs => render_logs(f, app, chunks[1]),
+        Tab::Processes => render_processes(f, app, chunks[2]),
+        Tab::Details => render_details(f, app, chunks[2]),
+        Tab::Logs => render_logs(f, app, chunks[2]),
     }
+    render_rule(f, chunks[3]);
+    f.render_widget(Paragraph::new(footer(app, chunks[4].width)), chunks[4]);
+}
 
-    let (text, style) = bottom_line(app);
-    let bar = Paragraph::new(text)
-        .style(style)
-        .block(Block::default().borders(Borders::ALL));
-    f.render_widget(bar, chunks[2]);
+fn render_rule(f: &mut Frame, area: Rect) {
+    let line = "─".repeat(usize::from(area.width));
+    f.render_widget(Paragraph::new(line).style(dim()), area);
+}
+
+fn tab_title(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Processes => "Processes",
+        Tab::Details => "Details",
+        Tab::Logs => "Logs",
+    }
+}
+
+/// The name of the program, the tabs with the open one set off, and how many apps there are.
+fn render_header(f: &mut Frame, app: &App, area: Rect) {
+    let room = usize::from(area.width);
+    let mut tabs: Vec<Span> = Vec::new();
+    for tab in Tab::ALL {
+        let title = format!(" {} ", tab_title(tab));
+        if tab == app.tab {
+            tabs.push(Span::styled(
+                title,
+                accent().add_modifier(Modifier::REVERSED),
+            ));
+        } else {
+            tabs.push(Span::styled(title, dim()));
+        }
+    }
+    let tabs_width: usize = tabs.iter().map(Span::width).sum();
+    let mut spans = Vec::new();
+    // the name gives way to the tabs on a narrow terminal
+    let named = width(NAME) + 2 + tabs_width <= room;
+    if named {
+        spans.push(Span::styled(NAME, bold().fg(HIGHLIGHT)));
+        spans.push(Span::raw("  "));
+    }
+    spans.extend(tabs);
+    let used: usize = spans.iter().map(Span::width).sum();
+    let running = app
+        .processes
+        .iter()
+        .filter(|a| a.state.status == AppStatus::Running)
+        .count();
+    let summary = format!("{} apps  {} running", app.processes.len(), running);
+    if used + 2 + width(&summary) <= room {
+        spans.push(Span::raw(" ".repeat(room - used - width(&summary))));
+        spans.push(Span::styled(summary, dim()));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// What the bottom line says: the question being asked, else the result of the last action, else
@@ -57,12 +151,7 @@ pub fn ui(f: &mut Frame, app: &App) {
 pub fn bottom_line(app: &App) -> (String, Style) {
     if let Some(confirm) = &app.confirm {
         let text = format!("{} '{}'? y/n", capitalised(confirm.action), confirm.name);
-        return (
-            text,
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        );
+        return (text, bold().fg(HIGHLIGHT));
     }
     match &app.note {
         Some(Note::Info(text)) => return (text.clone(), Style::default().fg(Color::Green)),
@@ -72,12 +161,85 @@ pub fn bottom_line(app: &App) -> (String, Style) {
     if let Some(error) = &app.link_error {
         return (error.clone(), Style::default().fg(Color::Red));
     }
-    let help = match app.tab {
-        Tab::Processes => "↑/↓: Select | s: Stop | r: Restart | l: Logs | Tab: Switch | q: Quit",
-        Tab::Details => "↑/↓: Select | s: Stop | r: Restart | Tab: Switch | q: Quit",
-        Tab::Logs => "↑/↓ PgUp/PgDn: Scroll | End: Latest | Tab: Switch | q: Quit",
+    let help = keys(app.tab)
+        .iter()
+        .map(|(key, action, _)| format!("{key} {action}"))
+        .collect::<Vec<_>>()
+        .join("   ");
+    (help, dim())
+}
+
+/// The keys of a tab: the key, what it does, and how soon a narrow terminal leaves it out (the
+/// highest number goes first; how to quit always stays).
+fn keys(tab: Tab) -> &'static [(&'static str, &'static str, u8)] {
+    match tab {
+        Tab::Processes => &[
+            ("↑↓", "select", 2),
+            ("s", "stop", 1),
+            ("r", "restart", 1),
+            ("l", "logs", 4),
+            ("tab", "switch", 3),
+            ("q", "quit", 0),
+        ],
+        Tab::Details => &[
+            ("↑↓", "select", 2),
+            ("s", "stop", 1),
+            ("r", "restart", 1),
+            ("tab", "switch", 3),
+            ("q", "quit", 0),
+        ],
+        Tab::Logs => &[
+            ("↑↓ PgUp PgDn", "scroll", 2),
+            ("End", "latest", 4),
+            ("tab", "switch", 3),
+            ("q", "quit", 0),
+        ],
+    }
+}
+
+/// The bottom line as it is drawn, `room` columns wide. A question is followed by a reminder of
+/// what answers it; a problem is marked; the keys are the key in colour and what it does in dim.
+fn footer(app: &App, room: u16) -> Line<'static> {
+    let room = usize::from(room);
+    let (text, style) = bottom_line(app);
+    if app.confirm.is_some() {
+        let mut spans = vec![Span::styled(text, style)];
+        let reminder = "   y confirms, any other key cancels";
+        if spans[0].width() + width(reminder) <= room {
+            spans.push(Span::styled(reminder, dim()));
+        }
+        return Line::from(spans);
+    }
+    if matches!(app.note, Some(Note::Error(_))) || (app.note.is_none() && app.link_error.is_some())
+    {
+        return Line::from(vec![Span::styled("✗ ", style), Span::styled(text, style)]);
+    }
+    if app.note.is_some() {
+        return Line::from(Span::styled(text, style));
+    }
+    let mut shown: Vec<&(&str, &str, u8)> = keys(app.tab).iter().collect();
+    let fits = |shown: &[&(&str, &str, u8)]| {
+        let text: usize = shown.iter().map(|(k, a, _)| width(k) + 1 + width(a)).sum();
+        text + 3 * shown.len().saturating_sub(1) <= room
     };
-    (help.to_string(), Style::default().fg(Color::DarkGray))
+    while !fits(&shown) {
+        let Some(out) = (0..shown.len())
+            .filter(|&i| shown[i].2 > 0)
+            .max_by_key(|&i| shown[i].2)
+        else {
+            break;
+        };
+        shown.remove(out);
+    }
+    let mut spans = Vec::new();
+    for (i, (key, action, _)) in shown.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled(*key, accent()));
+        spans.push(Span::styled(format!(" {action}"), dim()));
+    }
+    Line::from(spans)
 }
 
 fn capitalised(action: crate::app::Action) -> &'static str {
@@ -87,58 +249,221 @@ fn capitalised(action: crate::app::Action) -> &'static str {
     }
 }
 
-fn render_processes(f: &mut Frame, app: &App, area: Rect) {
-    let header_cells = [
-        "ID", "Name", "Runtime", "PID", "↺", "Status", "CPU", "Mem", "Uptime", "Port",
-    ]
-    .iter()
-    .map(|h| {
-        Cell::from(*h).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
-    });
-    let header = Row::new(header_cells).height(1).bottom_margin(1);
+/// A state as a badge: a mark, the word, and its colour. A stopped app is dim, not red: stopped
+/// is not a fault.
+fn badge(status: AppStatus) -> (String, Style) {
+    let (mark, style) = match status {
+        AppStatus::Running => ("●", Style::default().fg(Color::Green)),
+        AppStatus::Stopped => ("○", dim()),
+        AppStatus::Errored => ("✗", bold().fg(Color::Red)),
+        AppStatus::Starting | AppStatus::Stopping => ("◌", Style::default().fg(Color::Yellow)),
+        AppStatus::Building | AppStatus::Waiting => ("◌", Style::default().fg(ACCENT)),
+        AppStatus::Backoff => ("↻", Style::default().fg(Color::Yellow)),
+        AppStatus::Unhealthy => ("▲", Style::default().fg(Color::Red)),
+    };
+    (format!("{mark} {}", status.as_str()), style)
+}
 
-    let rows: Vec<Row> = app
+/// A column of the process list.
+struct Column {
+    title: &'static str,
+    right: bool,
+    /// When the pane is too narrow: 0 always stays, and the highest number goes first.
+    drop: u8,
+    /// The text and the style of this column for an app.
+    cell: fn(&AppInfo) -> (String, Style),
+}
+
+fn dash_or(value: Option<String>) -> (String, Style) {
+    match value {
+        Some(value) => (value, Style::default()),
+        None => ("-".to_string(), dim()),
+    }
+}
+
+/// The numbers of an app without a process are leftovers: a dash stands for them.
+fn live(info: &AppInfo, value: String) -> (String, Style) {
+    dash_or(info.state.status.has_child().then_some(value))
+}
+
+const COLUMNS: [Column; 10] = [
+    Column {
+        title: "ID",
+        right: true,
+        drop: 5,
+        cell: |info| (info.spec.id.to_string(), dim()),
+    },
+    Column {
+        title: "NAME",
+        right: false,
+        drop: 0,
+        cell: |info| (clean(&info.spec.name), bold()),
+    },
+    Column {
+        title: "STATUS",
+        right: false,
+        drop: 0,
+        cell: |info| badge(info.state.status),
+    },
+    Column {
+        title: "↺",
+        right: true,
+        drop: 3,
+        cell: |info| {
+            let restarts = info.state.restarts;
+            let style = if restarts == 0 {
+                dim()
+            } else {
+                Style::default().fg(Color::Yellow)
+            };
+            (restarts.to_string(), style)
+        },
+    },
+    Column {
+        title: "CPU",
+        right: true,
+        drop: 1,
+        cell: |info| live(info, format!("{:.1}%", info.state.cpu_percent)),
+    },
+    Column {
+        title: "MEM",
+        right: true,
+        drop: 2,
+        cell: |info| live(info, format_bytes(info.state.memory_bytes)),
+    },
+    Column {
+        title: "UPTIME",
+        right: true,
+        drop: 4,
+        cell: |info| live(info, format_duration(info.state.uptime_secs)),
+    },
+    Column {
+        title: "PID",
+        right: true,
+        drop: 6,
+        cell: |info| {
+            let (text, _) = dash_or(info.state.pid.map(|p| p.to_string()));
+            (text, dim())
+        },
+    },
+    Column {
+        title: "PORT",
+        right: true,
+        drop: 7,
+        cell: |info| dash_or(info.state.port.map(|p| p.to_string())),
+    },
+    Column {
+        title: "RUNTIME",
+        right: false,
+        drop: 8,
+        cell: |info| (clean(&info.spec.mode.to_string()), dim()),
+    },
+];
+
+/// The space between two columns, and the width of the selection bar's own column.
+const GAP: u16 = 2;
+const BAR: u16 = 1;
+/// A name may be cut down to this before a column is left out.
+const NAME_MIN: usize = 16;
+
+fn render_processes(f: &mut Frame, app: &App, area: Rect) {
+    if app.processes.is_empty() {
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled("  No processes", bold())),
+            Line::from(Span::styled(
+                "  Start one with: oxidepm start <target>",
+                dim(),
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    let cells: Vec<Vec<(String, Style)>> = app
         .processes
         .iter()
+        .map(|info| COLUMNS.iter().map(|column| (column.cell)(info)).collect())
+        .collect();
+    let mut widths: Vec<usize> = COLUMNS
+        .iter()
         .enumerate()
-        .map(|(i, info)| {
-            let status_color = match info.state.status {
-                AppStatus::Running => Color::Green,
-                AppStatus::Stopped | AppStatus::Errored | AppStatus::Unhealthy => Color::Red,
-                AppStatus::Starting
-                | AppStatus::Building
-                | AppStatus::Waiting
-                | AppStatus::Backoff
-                | AppStatus::Stopping => Color::Yellow,
+        .map(|(i, column)| {
+            cells
+                .iter()
+                .map(|row| width(&row[i].0))
+                .chain([width(column.title)])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+
+    // leave columns out, least important first, until the rest fits; the name gives way before
+    // any column does
+    let room = usize::from(area.width);
+    let mut shown: Vec<usize> = (0..COLUMNS.len()).collect();
+    let needed = |shown: &[usize], widths: &[usize]| {
+        let gaps = usize::from(GAP) * shown.len();
+        usize::from(BAR) + gaps + shown.iter().map(|&i| widths[i]).sum::<usize>()
+    };
+    loop {
+        let over = needed(&shown, &widths).saturating_sub(room);
+        if over == 0 {
+            break;
+        }
+        let floor = NAME_MIN.min(widths[1]);
+        if widths[1] - floor >= over {
+            widths[1] -= over;
+            break;
+        }
+        let Some(out) = (0..shown.len())
+            .filter(|&at| COLUMNS[shown[at]].drop > 0)
+            .max_by_key(|&at| COLUMNS[shown[at]].drop)
+        else {
+            widths[1] = floor;
+            break;
+        };
+        shown.remove(out);
+    }
+
+    let aligned = |text: String, column: &Column| {
+        if column.right {
+            Line::from(text).right_aligned()
+        } else {
+            Line::from(text)
+        }
+    };
+    let header = Row::new(
+        std::iter::once(Cell::from("")).chain(
+            shown
+                .iter()
+                .map(|&i| Cell::from(aligned(COLUMNS[i].title.to_string(), &COLUMNS[i]))),
+        ),
+    )
+    .style(dim());
+
+    let rows: Vec<Row> = cells
+        .into_iter()
+        .enumerate()
+        .map(|(n, mut row)| {
+            let selected = n == app.selected;
+            let bar = if selected {
+                Cell::from(Span::styled("▌", Style::default().fg(ACCENT)))
+            } else {
+                Cell::from("")
             };
-            let cells = vec![
-                Cell::from(info.spec.id.to_string()),
-                Cell::from(clean(&info.spec.name)),
-                Cell::from(clean(&info.spec.mode.to_string())),
-                Cell::from(
-                    info.state
-                        .pid
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "-".to_string()),
-                ),
-                Cell::from(info.state.restarts.to_string()),
-                Cell::from(info.state.status.as_str()).style(Style::default().fg(status_color)),
-                Cell::from(format!("{:.1}%", info.state.cpu_percent)),
-                Cell::from(format_bytes(info.state.memory_bytes)),
-                Cell::from(format_duration(info.state.uptime_secs)),
-                Cell::from(
-                    info.state
-                        .port
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "-".to_string()),
-                ),
-            ];
-            let style = if i == app.selected {
-                Style::default().bg(Color::DarkGray)
+            let rest = shown.iter().map(|&i| {
+                let (text, mut style) = std::mem::take(&mut row[i]);
+                let text = fit(text, widths[i]);
+                if selected {
+                    // dim text on the selection is hard to read: the selected row is all bright
+                    style = style.remove_modifier(Modifier::DIM);
+                }
+                Cell::from(aligned(text, &COLUMNS[i])).style(style)
+            });
+            let cells: Vec<Cell> = std::iter::once(bar).chain(rest).collect();
+            let style = if selected {
+                bold().fg(Color::White).bg(SELECTED)
             } else {
                 Style::default()
             };
@@ -146,109 +471,113 @@ fn render_processes(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(4),  // ID
-            Constraint::Min(15),    // Name
-            Constraint::Length(7),  // Runtime
-            Constraint::Length(7),  // PID
-            Constraint::Length(3),  // Restarts
-            Constraint::Length(10), // Status
-            Constraint::Length(7),  // CPU
-            Constraint::Length(8),  // Mem
-            Constraint::Length(8),  // Uptime
-            Constraint::Length(6),  // Port
-        ],
-    )
-    .header(header)
-    .block(Block::default().borders(Borders::ALL).title("Processes"));
+    let constraints = std::iter::once(Constraint::Length(BAR)).chain(
+        shown
+            .iter()
+            .map(|&i| Constraint::Length(u16::try_from(widths[i]).unwrap_or(u16::MAX))),
+    );
+    let table = Table::new(rows, constraints)
+        .header(header)
+        .column_spacing(GAP);
     f.render_widget(table, area);
+}
+
+/// A one-line meter: the label, a bar `ratio` full, and the value.
+fn meter(label: &str, ratio: f64, value: String, color: Color, room: usize) -> Line<'static> {
+    let label = format!("  {label:<11}");
+    let cells = room
+        .saturating_sub(width(&label) + width(&value) + 2)
+        .min(30);
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let full = ((cells as f64) * ratio).round() as usize;
+    Line::from(vec![
+        Span::styled(label, dim()),
+        Span::styled("━".repeat(full), Style::default().fg(color)),
+        Span::styled("─".repeat(cells.saturating_sub(full)), dim()),
+        Span::raw("  "),
+        Span::raw(value),
+    ])
 }
 
 fn render_details(f: &mut Frame, app: &App, area: Rect) {
     let Some(info) = app.selected_app() else {
-        let paragraph = Paragraph::new("No processes")
-            .block(Block::default().borders(Borders::ALL).title("Details"));
-        f.render_widget(paragraph, area);
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled("  No processes", bold())),
+        ];
+        f.render_widget(Paragraph::new(lines), area);
         return;
     };
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(8), // info
-            Constraint::Length(4), // CPU gauge
-            Constraint::Length(4), // memory gauge
-            Constraint::Min(3),    // environment
-        ])
-        .split(area);
-
-    let info_text = vec![
-        Line::from(vec![
-            Span::raw("Name: "),
-            Span::styled(clean(&info.spec.name), Style::default().fg(Color::Cyan)),
-        ]),
-        Line::from(vec![
-            Span::raw("ID: "),
-            Span::styled(info.spec.id.to_string(), Style::default().fg(Color::Yellow)),
-        ]),
-        Line::from(vec![
-            Span::raw("Runtime: "),
-            Span::raw(clean(&info.spec.mode.to_string())),
-        ]),
-        Line::from(vec![
-            Span::raw("Command: "),
-            Span::raw(clean(&info.spec.command)),
-        ]),
-        Line::from(vec![
-            Span::raw("CWD: "),
-            Span::raw(clean(&info.spec.cwd.display().to_string())),
-        ]),
-        Line::from(vec![
-            Span::raw("Instances: "),
-            Span::raw(info.spec.instances.to_string()),
-        ]),
-    ];
-    f.render_widget(
-        Paragraph::new(info_text).block(Block::default().borders(Borders::ALL).title("Info")),
-        chunks[0],
-    );
-
+    let field = |label: &str, value: Vec<Span<'static>>| {
+        let mut spans = vec![Span::styled(format!("  {label:<11}"), dim())];
+        spans.extend(value);
+        Line::from(spans)
+    };
+    let plain = |text: String| vec![Span::raw(text)];
+    let (state, state_style) = badge(info.state.status);
+    let room = usize::from(area.width);
     let cpu = info.state.cpu_percent;
-    let cpu_gauge = Gauge::default()
-        .block(Block::default().borders(Borders::ALL).title("CPU"))
-        .gauge_style(Style::default().fg(Color::Green))
-        .percent(if cpu.is_finite() {
-            cpu.clamp(0.0, 100.0) as u16
-        } else {
-            0
-        })
-        .label(format!("{cpu:.1}%"));
-    f.render_widget(cpu_gauge, chunks[1]);
-
-    // against one gibibyte, as a rough scale
-    let mem_percent =
-        ((info.state.memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 100.0).min(100.0) as u16;
-    let mem_gauge = Gauge::default()
-        .block(Block::default().borders(Borders::ALL).title("Memory"))
-        .gauge_style(Style::default().fg(Color::Blue))
-        .percent(mem_percent)
-        .label(format_bytes(info.state.memory_bytes));
-    f.render_widget(mem_gauge, chunks[2]);
+    let cpu_color = match cpu {
+        c if c >= 90.0 => Color::Red,
+        c if c >= 70.0 => Color::Yellow,
+        _ => Color::Green,
+    };
+    // how it is first, then what it is
+    let mut lines = vec![
+        field("Name:", vec![Span::styled(clean(&info.spec.name), bold())]),
+        field("Status:", vec![Span::styled(state, state_style)]),
+        meter(
+            "CPU:",
+            f64::from(cpu) / 100.0,
+            format!("{cpu:.1}%"),
+            cpu_color,
+            room,
+        ),
+        // against one gibibyte, as a rough scale
+        meter(
+            "Memory:",
+            info.state.memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            format_bytes(info.state.memory_bytes),
+            ACCENT,
+            room,
+        ),
+        field(
+            "PID:",
+            plain(
+                info.state
+                    .pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
+        ),
+        field("Restarts:", plain(info.state.restarts.to_string())),
+        Line::from(""),
+        field("ID:", plain(info.spec.id.to_string())),
+        field("Runtime:", plain(clean(&info.spec.mode.to_string()))),
+        field("Command:", plain(clean(&info.spec.command))),
+        field("CWD:", plain(clean(&info.spec.cwd.display().to_string()))),
+        field("Instances:", plain(info.spec.instances.to_string())),
+    ];
 
     // the daemon shows environment values as a marker; the names are what is useful here
     let mut env: Vec<(&String, &String)> = info.spec.env.iter().collect();
     env.sort();
-    let lines: Vec<Line> = env
-        .into_iter()
-        .take(10)
-        .map(|(k, v)| Line::from(clean(&format!("{k}={v}"))))
-        .collect();
-    f.render_widget(
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title("Environment")),
-        chunks[3],
-    );
+    if !env.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("  Environment", accent())));
+        for (k, v) in env.into_iter().take(10) {
+            lines.push(Line::from(vec![
+                Span::raw(format!("  {}", clean(k))),
+                Span::styled(format!("={}", clean(v)), dim()),
+            ]));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 /// The lines of `logs` that fit in `height` rows when the view is `scroll` lines above the newest.
@@ -259,24 +588,54 @@ pub fn log_window(logs: &[String], height: usize, scroll: usize) -> &[String] {
     &logs[start..end]
 }
 
+/// A log line with its timestamp (the daemon's `[date time]` at the start) set back, so the
+/// message is what the eye lands on. Where there is no room for both (`narrow`), the message
+/// is what is shown.
+fn log_line(line: &str, narrow: bool) -> Line<'_> {
+    match line.find(']') {
+        Some(end) if line.starts_with('[') && end <= 32 => {
+            let message = &line[end + 1..];
+            if narrow {
+                Line::from(message.strip_prefix(' ').unwrap_or(message))
+            } else {
+                Line::from(vec![Span::styled(&line[..=end], dim()), Span::raw(message)])
+            }
+        }
+        _ => Line::from(line),
+    }
+}
+
 fn render_logs(f: &mut Frame, app: &App, area: Rect) {
-    let rows = usize::from(area.height.saturating_sub(2));
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .split(area);
+
+    let mut title = vec![Span::styled(" Logs", accent())];
+    if let Some(info) = app.selected_app() {
+        title.push(Span::styled(
+            format!(" - {}", clean(&info.spec.name)),
+            bold(),
+        ));
+    }
+    if app.log_scroll > 0 {
+        title.push(Span::styled(
+            "  (scrolled; End shows the latest)",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(title)), chunks[0]);
+
+    let rows = usize::from(chunks[1].height);
     let lines: Vec<Line> = log_window(&app.logs, rows, app.log_scroll)
         .iter()
-        .map(|line| Line::from(line.as_str()))
+        .map(|line| {
+            let mut line = log_line(line, area.width < 50);
+            line.spans.insert(0, Span::raw(" "));
+            line
+        })
         .collect();
-
-    let mut title = match app.selected_app() {
-        Some(info) => format!("Logs - {}", clean(&info.spec.name)),
-        None => "Logs".to_string(),
-    };
-    if app.log_scroll > 0 {
-        title.push_str(" (scrolled; End shows the latest)");
-    }
-    f.render_widget(
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title)),
-        area,
-    );
+    f.render_widget(Paragraph::new(lines), chunks[1]);
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -355,31 +714,100 @@ mod tests {
             .iter()
             .map(|row| row.iter().map(|cell| cell.symbol()).collect())
             .collect();
+        // no boxes: the tabs, a rule, the list, a rule, the keys. At 40 columns the name of the
+        // program and the less important columns and keys have given way
         assert_eq!(
             rows.iter().map(|row| row.trim_end()).collect::<Vec<_>>(),
             [
+                "  Processes  Details  Logs",
+                " ──────────────────────────────────────",
+                "    NAME  STATUS     ↺   CPU  MEM",
+                " ▌  web   ● running  0  0.0%   0B",
+                "    api   ● running  0  0.0%   0B",
                 "",
-                " ┌OxidePM Monitor─────────────────────┐",
-                " │ Processes │ Details │ Logs         │",
-                " └────────────────────────────────────┘",
-                " ┌Processes───────────────────────────┐",
-                " │ID   Name            R P ↺ S C M U P│",
-                " │                                    │",
-                " │7    web             c 1 0 r 0 0 0 -│",
-                " │8    api             c 1 0 r 0 0 0 -│",
-                " └────────────────────────────────────┘",
-                " ┌────────────────────────────────────┐",
-                " │↑/↓: Select | s: Stop | r: Restart |│",
-                " └────────────────────────────────────┘",
                 "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                " ──────────────────────────────────────",
+                " s stop   r restart   q quit",
             ]
         );
-        assert_eq!(buffer[(3, 2)].fg, Color::Yellow);
-        assert_eq!(buffer[(3, 2)].modifier, Modifier::BOLD);
-        assert_eq!(buffer[(29, 7)].fg, Color::Green);
-        assert_eq!(buffer[(7, 7)].bg, Color::DarkGray);
-        assert_eq!(buffer[(7, 8)].bg, Color::Reset);
-        assert_eq!(buffer[(2, 11)].fg, Color::DarkGray);
+        // the open tab is a block in the accent colour, the others are dim
+        assert_eq!(buffer[(2, 0)].fg, ACCENT);
+        assert_eq!(buffer[(2, 0)].modifier, Modifier::BOLD | Modifier::REVERSED);
+        assert_eq!(buffer[(13, 0)].modifier, Modifier::DIM);
+        // rules and column titles are dim
+        assert_eq!(buffer[(1, 1)].modifier, Modifier::DIM);
+        assert_eq!(buffer[(4, 2)].modifier, Modifier::DIM);
+        // the selected row: the bar, bright bold text on the selection, and the state's own colour
+        assert_eq!(buffer[(1, 3)].symbol(), "▌");
+        assert_eq!(buffer[(1, 3)].fg, ACCENT);
+        assert_eq!(buffer[(4, 3)].bg, SELECTED);
+        assert_eq!(buffer[(4, 3)].fg, Color::White);
+        assert_eq!(buffer[(4, 3)].modifier, Modifier::BOLD);
+        assert_eq!(buffer[(10, 3)].fg, Color::Green);
+        assert_eq!(buffer[(10, 3)].bg, SELECTED);
+        // the row below it: no selection, the state still green, the quiet numbers dim
+        assert_eq!(buffer[(4, 4)].bg, Color::Reset);
+        assert_eq!(buffer[(10, 4)].fg, Color::Green);
+        assert_eq!(buffer[(21, 4)].modifier, Modifier::DIM);
+        // the keys: the key in the accent colour, what it does dim
+        assert_eq!(buffer[(1, 13)].fg, ACCENT);
+        assert_eq!(buffer[(1, 13)].modifier, Modifier::BOLD);
+        assert_eq!(buffer[(3, 13)].modifier, Modifier::DIM);
+    }
+
+    #[test]
+    fn a_wide_terminal_shows_every_column_and_a_summary() {
+        let mut app = busy_app(Tab::Processes);
+        app.processes[1].state.status = oxidepm_core::AppStatus::Errored;
+        app.processes[1].state.pid = None;
+        app.processes[1].state.restarts = 15;
+        let screen = draw(&app, 100, 10);
+        let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        assert_eq!(
+            &rows[..5],
+            [
+                " OxidePM Monitor   Processes  Details  Logs                                       2 apps  1 running",
+                " ──────────────────────────────────────────────────────────────────────────────────────────────────",
+                "    ID  NAME  STATUS      ↺   CPU  MEM  UPTIME   PID  PORT  RUNTIME",
+                " ▌   7  web   ● running   0  0.0%   0B      0s  1007     -  cmd",
+                "     8  api   ✗ errored  15     -    -       -     -     -  cmd",
+            ]
+        );
+        assert_eq!(
+            rows[9],
+            " ↑↓ select   s stop   r restart   l logs   tab switch   q quit"
+        );
+    }
+
+    #[test]
+    fn a_long_name_is_cut_with_an_ellipsis_before_a_column_goes() {
+        let mut app = busy_app(Tab::Processes);
+        app.processes[1].spec.name = "report-worker-with-a-long-name".to_string();
+        let screen = draw(&app, 50, 8);
+        assert!(screen.contains("report-worker-with-…"), "{screen}");
+        assert!(screen.contains("NAME") && screen.contains("STATUS") && screen.contains("CPU"));
+    }
+
+    #[test]
+    fn every_state_has_a_mark_and_stopped_is_not_red() {
+        use oxidepm_core::AppStatus::*;
+        for (status, text, color) in [
+            (Running, "● running", Some(Color::Green)),
+            (Stopped, "○ stopped", None),
+            (Errored, "✗ errored", Some(Color::Red)),
+            (Backoff, "↻ backoff", Some(Color::Yellow)),
+            (Unhealthy, "▲ unhealthy", Some(Color::Red)),
+            (Waiting, "◌ waiting", Some(ACCENT)),
+        ] {
+            let (badge, style) = badge(status);
+            assert_eq!(badge, text);
+            assert_eq!(style.fg, color, "{text}");
+        }
     }
 
     #[test]
@@ -447,7 +875,7 @@ mod tests {
     #[test]
     fn the_question_and_the_errors_take_the_bottom_line() {
         let mut app = busy_app(Tab::Processes);
-        assert!(bottom_line(&app).0.contains("s: Stop"));
+        assert!(bottom_line(&app).0.contains("s stop"));
         app.link_error = Some("daemon: the daemon is gone".to_string());
         assert_eq!(bottom_line(&app).0, "daemon: the daemon is gone");
         app.note = Some(Note::Info("stopped 'web'".to_string()));
@@ -464,6 +892,23 @@ mod tests {
         assert_eq!(bottom_line(&app).0, "Restart 'web'? y/n");
         let screen = draw(&app, 80, 20);
         assert!(screen.contains("Restart 'web'? y/n"), "{screen}");
+        assert!(
+            screen.contains("y confirms, any other key cancels"),
+            "the question says what answers it: {screen}"
+        );
+        // a narrow terminal keeps the question whole and leaves the reminder out
+        let screen = draw(&app, 30, 20);
+        assert!(screen.contains("Restart 'web'? y/n"), "{screen}");
+        assert!(!screen.contains("confirms"), "{screen}");
+        app.confirm = None;
+        app.note = Some(Note::Error(
+            "stop 'web': E_POLICY_DENIED: protected".to_string(),
+        ));
+        let screen = draw(&app, 80, 20);
+        assert!(
+            screen.contains("✗ stop 'web': E_POLICY_DENIED: protected"),
+            "{screen}"
+        );
     }
 
     #[test]

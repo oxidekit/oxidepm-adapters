@@ -386,11 +386,11 @@ fn a_new_window_size_is_drawn() {
         nix::sys::signal::Signal::SIGWINCH,
     )
     .unwrap();
-    // the help bar is the last block: with a margin of one it stands on the third row from the bottom
+    // the keys are the last line of the screen
     assert!(
         wait_for(15, || {
             let rows = monit.screen.rows();
-            rows.get(37).is_some_and(|r| r.contains("q: Quit"))
+            rows.get(39).is_some_and(|r| r.contains("q quit"))
         }),
         "the dashboard fills the new size:\n{}",
         monit.screen.text()
