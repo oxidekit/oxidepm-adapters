@@ -281,7 +281,7 @@ fn dash_or(value: Option<String>) -> (String, Style) {
     }
 }
 
-/// The numbers of an app without a process are leftovers: a dash stands for them.
+/// The numbers of an app without a process are stale values: a dash stands for them.
 fn live(info: &AppInfo, value: String) -> (String, Style) {
     dash_or(info.state.status.has_child().then_some(value))
 }
