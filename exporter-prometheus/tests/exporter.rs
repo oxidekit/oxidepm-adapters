@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, Signal};
@@ -14,21 +15,28 @@ use support::*;
 
 const KEY: &str = "0123456789abcdef-test-key";
 
-fn config(port: u16, extra: &str) -> String {
-    format!("listen = \"127.0.0.1:{port}\"\n{extra}\n")
+fn config(addr: SocketAddrV4, extra: &str) -> String {
+    format!("listen = \"{addr}\"\n{extra}\n")
+}
+
+fn with_exporter<T>(
+    ip: Ipv4Addr,
+    extra: &str,
+    mut test: impl FnMut(Env, SocketAddrV4) -> Result<T, PortInUse>,
+) -> T {
+    with_retried_port(ip, |addr, reservation| {
+        let mut env = Env::bare(&[]);
+        env.write_config(&config(addr, extra));
+        env.import(addr.port());
+        drop(reservation);
+        env.enable_listener(addr)?;
+        test(env, addr)
+    })
 }
 
 /// An exporter on loopback in a new home.
 fn start() -> (Env, u16) {
-    let port = free_port();
-    let env = Env::new(port, Some(&config(port, "")));
-    assert!(
-        wait_for(20, || listening(port)),
-        "nothing listens on {port}: {}\n{}",
-        env.adapter_stderr(),
-        env.daemon_stderr()
-    );
-    (env, port)
+    with_exporter(Ipv4Addr::LOCALHOST, "", |env, addr| Ok((env, addr.port())))
 }
 
 fn up_value(body: &str, name: &str) -> Option<String> {
@@ -140,18 +148,20 @@ fn only_metrics_is_served() {
 
 #[test]
 fn the_exporter_only_reads() {
-    let (env, port) = start();
-    assert_eq!(env.start_app("web", "sleep 30", false)["type"], "started");
-    for _ in 0..5 {
-        assert_eq!(scrape(port).status, 200);
-    }
-    let info = env.adapter_info();
-    assert_eq!(info["grant"]["host"]["level"], "read", "{info}");
-    // the app is untouched by scraping, and by the exporter coming and going
-    let pids = env.app_pids();
-    env.restart_adapter();
-    assert!(wait_for(20, || listening(port)));
-    assert_eq!(env.app_pids(), pids);
+    with_exporter(Ipv4Addr::LOCALHOST, "", |env, addr| {
+        assert_eq!(env.start_app("web", "sleep 30", false)["type"], "started");
+        for _ in 0..5 {
+            assert_eq!(scrape(addr.port()).status, 200);
+        }
+        let info = env.adapter_info();
+        assert_eq!(info["grant"]["host"]["level"], "read", "{info}");
+        // the app is untouched by scraping, and by the exporter coming and going
+        let pids = env.app_pids();
+        env.disable_adapter();
+        env.enable_listener(addr)?;
+        assert_eq!(env.app_pids(), pids);
+        Ok(())
+    });
 }
 
 // ---- never public by accident ------------------------------------------------------------------
@@ -181,8 +191,9 @@ fn the_shipped_defaults_listen_on_loopback_only() {
 
 #[test]
 fn a_non_loopback_address_without_a_key_is_not_bound() {
-    let port = free_port();
-    let env = Env::new(port, Some(&format!("listen = \"0.0.0.0:{port}\"\n")));
+    let (addr, _reservation) = reserve_port(Ipv4Addr::UNSPECIFIED);
+    let port = addr.port();
+    let env = Env::new(port, Some(&config(addr, "")));
     assert!(
         wait_for(20, || env
             .adapter_stderr()
@@ -204,16 +215,20 @@ fn a_non_loopback_address_without_a_key_is_not_bound() {
         "{}",
         env.adapter_stderr()
     );
+    assert!(
+        !env.adapter_stderr().contains("cannot listen on"),
+        "{}",
+        env.adapter_stderr()
+    );
 }
 
 #[test]
 fn a_non_loopback_address_with_a_key_needs_the_key() {
-    let port = free_port();
-    let env = Env::new(
-        port,
-        Some(&format!("listen = \"0.0.0.0:{port}\"\nkey = \"{KEY}\"\n")),
+    let (env, port) = with_exporter(
+        Ipv4Addr::UNSPECIFIED,
+        &format!("key = \"{KEY}\""),
+        |env, addr| Ok((env, addr.port())),
     );
-    assert!(wait_for(20, || listening(port)), "{}", env.adapter_stderr());
     let addr = format!("127.0.0.1:{port}");
     let none = request(&addr, "GET", "/metrics", Some(&addr), &[]).unwrap();
     assert_eq!(none.status, 401);
@@ -266,9 +281,11 @@ fn a_non_loopback_address_with_a_key_needs_the_key() {
 
 #[test]
 fn loopback_with_a_key_needs_the_key() {
-    let port = free_port();
-    let env = Env::new(port, Some(&config(port, &format!("key = \"{KEY}\""))));
-    assert!(wait_for(20, || listening(port)), "{}", env.adapter_stderr());
+    let (_env, port) = with_exporter(
+        Ipv4Addr::LOCALHOST,
+        &format!("key = \"{KEY}\""),
+        |env, addr| Ok((env, addr.port())),
+    );
     assert_eq!(scrape(port).status, 401);
     let addr = format!("127.0.0.1:{port}");
     assert_eq!(
@@ -283,6 +300,24 @@ fn loopback_with_a_key_needs_the_key() {
         .status,
         200
     );
+}
+
+#[test]
+fn a_busy_listen_address_uses_another_port() {
+    let mut blocked = None;
+    let (_env, addr) = with_retried_port(Ipv4Addr::UNSPECIFIED, |addr, reservation| {
+        let mut env = Env::bare(&[]);
+        env.write_config(&config(addr, &format!("key = \"{KEY}\"")));
+        env.import(addr.port());
+        if blocked.is_none() {
+            blocked = Some((addr, reservation));
+        } else {
+            drop(reservation);
+        }
+        env.enable_listener(addr)?;
+        Ok((env, addr))
+    });
+    assert_ne!(addr, blocked.unwrap().0);
 }
 
 #[test]
@@ -317,33 +352,37 @@ fn rebound_host_header_is_refused() {
 
 #[test]
 fn a_broken_configuration_binds_nothing_and_says_why() {
-    let port = free_port();
-    let env = Env::new(
-        port,
-        Some(&format!("listen = \"127.0.0.1:{port}\"\nkee = \"x\"\n")),
-    );
-    assert!(
-        wait_for(20, || env.adapter_stderr().contains("nothing is listening")),
-        "{}",
-        env.adapter_stderr()
-    );
-    assert!(
-        env.adapter_stderr().contains("unknown field"),
-        "{}",
-        env.adapter_stderr()
-    );
-    assert!(!listening(port));
-    assert_eq!(env.adapter_info()["state"], "ready");
-    // fixing the file and restarting the adapter brings it up
-    env.write_config(&config(port, ""));
-    env.restart_adapter();
-    assert!(wait_for(20, || listening(port)), "{}", env.adapter_stderr());
+    with_retried_port(Ipv4Addr::LOCALHOST, |addr, reservation| {
+        let env = Env::new(addr.port(), Some(&config(addr, "kee = \"x\"")));
+        assert!(
+            wait_for(20, || env.adapter_stderr().contains("nothing is listening")),
+            "{}",
+            env.adapter_stderr()
+        );
+        assert!(
+            env.adapter_stderr().contains("unknown field"),
+            "{}",
+            env.adapter_stderr()
+        );
+        assert!(!listening(addr.port()));
+        assert_eq!(env.adapter_info()["state"], "ready");
+        // fixing the file and restarting the adapter brings it up
+        env.write_config(&config(addr, ""));
+        env.disable_adapter();
+        assert!(
+            !env.adapter_stderr().contains("cannot listen on"),
+            "{}",
+            env.adapter_stderr()
+        );
+        drop(reservation);
+        env.enable_listener(addr)
+    });
 }
 
 #[test]
 fn a_port_the_manifest_does_not_list_is_not_bound_under_the_sandbox() {
-    let listed = free_port();
-    let other = free_port();
+    let (listed, _listed_socket) = reserve_port(Ipv4Addr::LOCALHOST);
+    let (other, _other_socket) = reserve_port(Ipv4Addr::LOCALHOST);
     let mut env = Env::bare(&[]);
     let sandbox = env.rpc(json!({ "type": "daemon_status" }));
     let abi = sandbox["sandbox"]["landlock_abi"].as_u64().unwrap_or(0);
@@ -352,13 +391,15 @@ fn a_port_the_manifest_does_not_list_is_not_bound_under_the_sandbox() {
         return;
     }
     env.write_config(&config(other, ""));
-    env.install(listed);
+    env.install(listed.port());
     assert!(
-        wait_for(20, || env.adapter_stderr().contains("not permitted")),
+        wait_for(20, || env
+            .adapter_stderr()
+            .contains(&format!("cannot listen on {other}: not permitted"))),
         "{}",
         env.adapter_stderr()
     );
-    assert!(!listening(other) && !listening(listed));
+    assert!(!listening(other.port()) && !listening(listed.port()));
 }
 
 // ---- when the daemon cannot be asked -----------------------------------------------------------
@@ -458,21 +499,22 @@ fn a_burst_of_scrapes_does_not_get_the_adapter_struck() {
 
 #[test]
 fn the_port_is_released_when_the_adapter_or_the_daemon_stops() {
-    let (mut env, port) = start();
-    assert_eq!(scrape(port).status, 200);
-    let off = env.cli(&["adapter", "disable", ADAPTER]);
-    assert_eq!(off.code, 0, "{}", off.all());
-    assert!(
-        wait_for(20, || !listening(port)),
-        "still listening after disable"
-    );
-    assert!(env.adapter_pids().is_empty());
-    env.restart_adapter();
-    assert!(wait_for(20, || listening(port)));
-    env.shutdown_daemon();
-    assert!(
-        wait_for(20, || !listening(port)),
-        "still listening after the daemon stopped"
-    );
-    assert!(wait_for(10, || env.adapter_pids().is_empty()));
+    with_exporter(Ipv4Addr::LOCALHOST, "", |mut env, addr| {
+        let port = addr.port();
+        assert_eq!(scrape(port).status, 200);
+        env.disable_adapter();
+        assert!(
+            wait_for(20, || !listening(port)),
+            "still listening after disable"
+        );
+        assert!(env.adapter_pids().is_empty());
+        env.enable_listener(addr)?;
+        env.shutdown_daemon();
+        assert!(
+            wait_for(20, || !listening(port)),
+            "still listening after the daemon stopped"
+        );
+        assert!(wait_for(10, || env.adapter_pids().is_empty()));
+        Ok(())
+    });
 }

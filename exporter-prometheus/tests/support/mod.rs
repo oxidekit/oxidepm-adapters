@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::net::TcpSocket;
 
 pub const ADAPTER: &str = "exporter-prometheus";
 
@@ -185,7 +186,8 @@ impl Env {
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let stderr = std::fs::File::create(home.join("daemon-test.stderr")).unwrap();
-        let child = Command::new(&bins.daemon)
+        let mut command = Command::new(&bins.daemon);
+        command
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .envs(daemon_env.iter().copied())
@@ -193,9 +195,11 @@ impl Env {
             .env("HOME", &home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(stderr)
-            .spawn()
-            .expect("spawn oxidepmd");
+            .stderr(stderr);
+        if let Some(abi) = std::env::var_os("OXIDEPM_TEST_LANDLOCK_ABI") {
+            command.env("OXIDEPM_TEST_LANDLOCK_ABI", abi);
+        }
+        let child = command.spawn().expect("spawn oxidepmd");
         std::fs::create_dir_all(dir.path().join("project")).unwrap();
         let env = Env {
             dir,
@@ -235,6 +239,11 @@ impl Env {
 
     /// Import by the pinned hash (the name is reserved, and no key signs this build) and enable.
     pub fn install(&mut self, port: u16) {
+        self.import(port);
+        self.enable_adapter();
+    }
+
+    pub fn import(&mut self, port: u16) {
         let pkg = package(port);
         self.fingerprint = pkg.fingerprint.clone();
         let file = self.dir.path().join("exporter.tar.gz");
@@ -248,7 +257,10 @@ impl Env {
             "--allow-reserved-name",
         ]);
         assert_eq!(imported.code, 0, "import failed:\n{}", imported.all());
-        let enabled = self.cli(&["adapter", "enable", ADAPTER, "--accept", &pkg.fingerprint]);
+    }
+
+    fn enable_adapter(&self) {
+        let enabled = self.cli(&["adapter", "enable", ADAPTER, "--accept", &self.fingerprint]);
         assert_eq!(
             enabled.code,
             0,
@@ -264,17 +276,48 @@ impl Env {
         );
     }
 
-    /// Disable and enable again: the configuration is read when the adapter starts.
-    pub fn restart_adapter(&self) {
+    pub fn disable_adapter(&self) {
         let off = self.cli(&["adapter", "disable", ADAPTER]);
         assert_eq!(off.code, 0, "disable failed:\n{}", off.all());
-        let on = self.cli(&["adapter", "enable", ADAPTER, "--accept", &self.fingerprint]);
-        assert_eq!(on.code, 0, "enable failed:\n{}", on.all());
+    }
+
+    /// Wait for this start's bind result so an unrelated listener cannot satisfy readiness.
+    pub fn enable_listener(&self, addr: SocketAddrV4) -> Result<(), PortInUse> {
+        self.enable_adapter();
+        let started = format!("exporter-prometheus: listening on {addr}");
+        let busy = format!("exporter-prometheus: cannot listen on {addr}: the address is in use;");
+        let mut result = None;
         assert!(
-            self.wait_adapter_state("ready"),
-            "the adapter is not ready: {}",
-            self.adapter_info()
+            wait_for(20, || {
+                let info = self.adapter_info();
+                let Some(lines) = info["stderr_tail"].as_array() else {
+                    return false;
+                };
+                result = lines
+                    .iter()
+                    .rev()
+                    .filter_map(Value::as_str)
+                    .find_map(|line| {
+                        if line.strip_suffix(" (key required)").unwrap_or(line) == started {
+                            Some(Ok(()))
+                        } else if line.starts_with(&busy) {
+                            Some(Err(PortInUse(addr)))
+                        } else {
+                            None
+                        }
+                    });
+                result.is_some()
+            }),
+            "nothing listens on {addr}: {}\n{}",
+            self.adapter_stderr(),
+            self.daemon_stderr()
         );
+        result.unwrap()?;
+        assert!(
+            listening(addr.port()),
+            "the exporter did not listen on {addr}"
+        );
+        Ok(())
     }
 
     pub fn cli(&self, args: &[&str]) -> Run {
@@ -426,20 +469,41 @@ impl Drop for Env {
 
 // ---- scraping -----------------------------------------------------------------------------------
 
-/// The ports `free_port` has handed out in this test process.
+/// Keep parallel fixtures from selecting each other's ports during a restart.
 static HANDED_OUT: LazyLock<Mutex<HashSet<u16>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// A port nobody listens on now and that no earlier call in this process handed out: the tests
-/// run in parallel, and the kernel offers a port it has just seen again now and then. (Another
-/// process could take the port before the test does; the window is small.)
-pub fn free_port() -> u16 {
+/// Hold the bound address without listening until the fixture is ready to let the exporter bind.
+pub fn reserve_port(ip: Ipv4Addr) -> (SocketAddrV4, TcpSocket) {
     loop {
-        let port = {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-            listener.local_addr().unwrap().port()
+        let socket = TcpSocket::new_v4().expect("create TCP socket");
+        socket.bind(SocketAddr::from((ip, 0))).expect("bind");
+        let SocketAddr::V4(addr) = socket.local_addr().unwrap() else {
+            unreachable!("IPv4 socket")
         };
-        if HANDED_OUT.lock().unwrap().insert(port) {
-            return port;
+        if HANDED_OUT.lock().unwrap().insert(addr.port()) {
+            return (addr, socket);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PortInUse(SocketAddrV4);
+
+/// A fixture can lose its reservation when the adapter takes over the socket.
+pub fn with_retried_port<T>(
+    ip: Ipv4Addr,
+    mut run: impl FnMut(SocketAddrV4, TcpSocket) -> Result<T, PortInUse>,
+) -> T {
+    const ATTEMPTS: usize = 5;
+    let mut attempts_left = ATTEMPTS;
+    loop {
+        let (addr, reservation) = reserve_port(ip);
+        match run(addr, reservation) {
+            Ok(value) => return value,
+            Err(PortInUse(addr)) if attempts_left == 1 => {
+                panic!("could not start the exporter after {ATTEMPTS} attempts: {addr} is in use")
+            }
+            Err(PortInUse(_)) => attempts_left -= 1,
         }
     }
 }
@@ -450,7 +514,13 @@ fn a_port_is_not_handed_out_twice() {
     // back all but surely unless the helper remembers what it handed out.
     let mut ports: Vec<u16> = std::thread::scope(|scope| {
         let draws: Vec<_> = (0..8)
-            .map(|_| scope.spawn(|| (0..125).map(|_| free_port()).collect::<Vec<u16>>()))
+            .map(|_| {
+                scope.spawn(|| {
+                    (0..125)
+                        .map(|_| reserve_port(Ipv4Addr::LOCALHOST).0.port())
+                        .collect::<Vec<u16>>()
+                })
+            })
             .collect();
         draws
             .into_iter()
