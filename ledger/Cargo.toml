@@ -1,0 +1,21 @@
+[package]
+name = "oxidepm-adapter-ledger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "OxidePM adapter: track roadmap progress and row history"
+
+[dependencies]
+async-trait = { workspace = true }
+libc = "0.2"
+oxidepm-adapter-proto = { workspace = true }
+oxidepm-adapter-sdk = { path = "../sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+oxidepm-runtime-testkit = { path = "../runtime-testkit" }
+tempfile = "3.10"

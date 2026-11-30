@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ledger-row.schema.json",
+  "title": "Ledger row",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id", "title", "group", "stage", "weight", "steps", "state", "detail_public",
+    "detail_private", "locked", "updated_by", "updated_at", "depends_on", "evidence"
+  ],
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+    "timestamp": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+  },
+  "properties": {
+    "id": { "$ref": "#/$defs/id" },
+    "title": { "type": "string", "minLength": 1 },
+    "group": { "type": "string" },
+    "stage": { "type": "string" },
+    "weight": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "steps": { "type": "integer", "minimum": 0, "maximum": 10 },
+    "state": { "enum": ["open", "running", "done"] },
+    "detail_public": { "type": "string" },
+    "detail_private": { "type": "string" },
+    "locked": { "type": "boolean" },
+    "updated_by": { "type": "string" },
+    "updated_at": { "$ref": "#/$defs/timestamp" },
+    "depends_on": { "type": "array", "items": { "$ref": "#/$defs/id" } },
+    "evidence": { "type": "array", "items": { "type": "string" } },
+    "feeder": { "type": ["string", "null"] },
+    "last_moved": { "anyOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] }
+  }
+}
