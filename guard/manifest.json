@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "name": "guard",
+  "version": "0.5.0-rc.3",
+  "kind": "service",
+  "summary": "Machine resource and build admission rules.",
+  "description": "Provides Guard status and explanations. Stores configuration and state in the adapter's private directory.",
+  "tags": ["guard"],
+  "protocol": [1],
+  "min_daemon": "0.5.0-rc.3",
+  "exec": "oxidepm-guard",
+  "provides": {
+    "verbs": [
+      {
+        "name": "guard",
+        "summary": "Show Guard status and explanations.",
+        "tier": "safe",
+        "mode": "relayed",
+        "args_summary": "status [--json] | explain | gate | ledger | space | hold | yield"
+      }
+    ]
+  },
+  "permissions": {
+    "host": {"level": "read", "scope": "opted-in"},
+    "network": {"mode": "none"},
+    "fs": {"read": ["$STATE"], "write": ["$STATE"]},
+    "spawn": {"mode": "none"},
+    "memory_mb": 64,
+    "requires_enforcement": ["fs_read", "fs_write", "network", "spawn"]
+  }
+}

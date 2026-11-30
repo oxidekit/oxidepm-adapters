@@ -1569,6 +1569,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidepm-adapter-guard"
+version = "0.5.0-rc.3"
+dependencies = [
+ "async-trait",
+ "oxidepm-adapter-proto",
+ "oxidepm-adapter-sdk",
+ "oxidepm-runtime-testkit",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "oxidepm-adapter-init"
 version = "0.5.0-rc.3"
 dependencies = [
