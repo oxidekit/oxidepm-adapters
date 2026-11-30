@@ -1,12 +1,14 @@
 use std::fs;
 use std::io;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
-use chrono::{TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use oxidepm_adapter_guard::{floors::Snapshot, holds::HoldRule, state::State};
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_core::fsutil::write_atomic;
 use oxidepm_core::{AppSpec, Runtime};
-use oxidepm_runtime_testkit::{wait_for, Adapter, Env};
+use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env};
 use serde_json::{json, Value};
 
 fn hold() -> HoldRule {
@@ -176,7 +178,7 @@ fn applies_saved_rules_to_registered_apps() {
 
 #[test]
 fn hold_commands_report_rules_and_the_daemon_actor() {
-    let env = guard_env();
+    let env = guard_env("");
     let expires = (Utc::now() + TimeDelta::hours(1)).to_rfc3339();
     let bad = env.cli(&[
         "guard",
@@ -231,11 +233,222 @@ fn hold_commands_report_rules_and_the_daemon_actor() {
     );
 }
 
-fn guard_env() -> Env {
+#[test]
+fn tagged_start_waits_until_lift_and_untagged_start_runs() {
+    let env = guard_env("[tags]\nworker = ['agent:x']\n");
+    let worker = start_app(&env, "worker", &[]);
+    let plain = start_app(&env, "plain", &[]);
+    stop_app(&env, "worker");
+    stop_app(&env, "plain");
+    add_rule(
+        &env,
+        "agent:x",
+        "Maintenance",
+        Utc::now() + TimeDelta::hours(1),
+    );
+    wait_for_hold(&env, worker, "Maintenance");
+
+    assert_eq!(start_app(&env, "worker", &[]), worker);
+    assert_eq!(start_app(&env, "plain", &[]), plain);
+    let held = app_status(&env, worker);
+    assert_eq!(held["state"], "waiting", "{held}");
+    assert_eq!(held["hold_reason"], "Maintenance", "{held}");
+    assert!(held["pid"].is_null(), "{held}");
+    env.wait_running("plain");
+    assert!(app_status(&env, plain)["hold_reason"].is_null());
+    let status = guard_result(&env, &["guard", "status"]);
+    let hold = &status["app_holds"][worker.to_string()];
+    assert_eq!(hold["name"], "worker", "{status}");
+    assert_eq!(hold["tag"], "agent:x", "{status}");
+    let explain = env.cli(&["guard", "explain"]);
+    assert_eq!(explain.code, 0, "{}", explain.all());
+    assert!(
+        explain.stdout.contains("app worker held for tag agent:x"),
+        "{}",
+        explain.all()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    guard_result(&env, &["guard", "hold", "lift", "agent:x"]);
+    starts_before(&env, worker, deadline);
+}
+
+#[test]
+fn waiting_start_runs_when_the_rule_expires() {
+    let env = guard_env("");
+    let id = start_app(&env, "worker", &["build"]);
+    stop_app(&env, "worker");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let expires = Utc::now() + TimeDelta::seconds(4);
+    add_rule(&env, "build", "Maintenance", expires);
+    wait_for_hold(&env, id, "Maintenance");
+    assert_eq!(start_app(&env, "worker", &["build"]), id);
+    let held = app_status(&env, id);
+    assert_eq!(held["hold_until"], json!(expires), "{held}");
+    assert_eq!(held["state"], "waiting", "{held}");
+
+    starts_before(&env, id, deadline);
+    assert_eq!(
+        guard_result(&env, &["guard", "hold", "list"])["active_holds"],
+        json!([])
+    );
+}
+
+#[test]
+fn reports_and_leaves_human_holds_alone() {
+    let env = guard_env("");
+    let existing = start_app(&env, "manual", &["build"]);
+    let replaced = start_app(&env, "worker", &["build"]);
+    set_human_hold(&env, existing);
+    add_rule(
+        &env,
+        "build",
+        "Maintenance",
+        Utc::now() + TimeDelta::hours(1),
+    );
+    wait_for_hold(&env, replaced, "Maintenance");
+    set_human_hold(&env, replaced);
+    guard_result(&env, &["guard", "hold", "lift", "build"]);
+
+    let mut status = Value::Null;
+    assert!(
+        wait_for(5, || {
+            status = guard_result(&env, &["guard", "status"]);
+            [existing, replaced].iter().all(|id| {
+                status["hold_issues"][id.to_string()]["message"]
+                    == "active hold belongs to another actor"
+            })
+        }),
+        "{status}"
+    );
+    assert_eq!(status["app_holds"], json!({}), "{status}");
+    for id in [existing, replaced] {
+        let app = app_status(&env, id);
+        assert_eq!(app["hold_reason"], "Human maintenance", "{app}");
+        assert!(app["hold_until"].is_null(), "{app}");
+    }
+}
+
+#[test]
+fn restores_rules_and_holds_new_apps_after_a_restart() {
+    let env = guard_env("");
+    let worker = start_app(&env, "worker", &["build"]);
+    add_rule(
+        &env,
+        "build",
+        "Maintenance",
+        Utc::now() + TimeDelta::hours(1),
+    );
+    wait_for_hold(&env, worker, "Maintenance");
+
+    let fingerprint = env.adapter_info()["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let disabled = env.cli(&["adapter", "disable", "guard"]);
+    assert_eq!(disabled.code, 0, "{}", disabled.all());
+    assert_eq!(app_status(&env, worker)["hold_reason"], "Maintenance");
+    let enabled = env.cli(&["adapter", "enable", "guard", "--accept", &fingerprint]);
+    assert_eq!(enabled.code, 0, "{}", enabled.all());
+    let active = guard_result(&env, &["guard", "hold", "list"]);
+    assert_eq!(active["active_holds"][0]["tag"], "build", "{active}");
+
+    let later = start_app(&env, "later", &["build"]);
+    wait_for_hold(&env, later, "Maintenance");
+    guard_result(&env, &["guard", "hold", "lift", "build"]);
+    assert!(wait_for(5, || [worker, later]
+        .iter()
+        .all(|id| app_status(&env, *id)["hold_reason"].is_null())));
+}
+
+#[test]
+fn refuses_hold_changes_from_an_ai_actor() {
+    let env = guard_env("");
+    let expires = Utc::now() + TimeDelta::hours(1);
+    add_rule(&env, "build", "Maintenance", expires);
+    let expires = expires.to_rfc3339();
+    for args in [
+        vec![
+            "guard",
+            "hold",
+            "add",
+            "agent:builder",
+            "--reason",
+            "Maintenance",
+            "--until",
+            &expires,
+        ],
+        vec!["guard", "hold", "lift", "build"],
+    ] {
+        let output = Command::new(&core_bins().cli)
+            .args(args)
+            .env("HOME", &env.home)
+            .env("OXIDEPM_HOME", &env.home)
+            .env("OXIDEPM_ACTOR", "ai:builder")
+            .current_dir(env.project())
+            .output()
+            .unwrap();
+        let error = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            error.contains("ai:builder may not run the verb 'guard'"),
+            "{error}"
+        );
+    }
+    let active = guard_result(&env, &["guard", "hold", "list"]);
+    assert_eq!(
+        active["active_holds"].as_array().unwrap().len(),
+        1,
+        "{active}"
+    );
+    assert_eq!(active["active_holds"][0]["tag"], "build", "{active}");
+}
+
+#[test]
+fn dry_run_leaves_rule_state_and_app_holds_unchanged() {
+    let env = guard_env("");
+    let worker = start_app(&env, "worker", &["build"]);
+    let state_file = env.adapter_state_dir("guard").join("state.json");
+    assert!(wait_for(5, || state_file.exists()));
+    let before = fs::read(&state_file).unwrap();
+    let expires = Utc::now() + TimeDelta::hours(1);
+    let preview = guard_result(
+        &env,
+        &[
+            "--dry-run",
+            "guard",
+            "hold",
+            "add",
+            "build",
+            "--reason",
+            "Maintenance",
+            "--until",
+            &expires.to_rfc3339(),
+        ],
+    );
+    assert_eq!(preview["dry_run"], true, "{preview}");
+    assert_eq!(fs::read(&state_file).unwrap(), before);
+    assert_eq!(
+        guard_result(&env, &["guard", "hold", "list"])["active_holds"],
+        json!([])
+    );
+    assert!(app_status(&env, worker)["hold_reason"].is_null());
+
+    add_rule(&env, "build", "Maintenance", expires);
+    wait_for_hold(&env, worker, "Maintenance");
+    let before = fs::read(&state_file).unwrap();
+    let preview = guard_result(&env, &["--dry-run", "guard", "hold", "lift", "build"]);
+    assert_eq!(preview["dry_run"], true, "{preview}");
+    assert_eq!(preview["lifted"], 1, "{preview}");
+    assert_eq!(fs::read(&state_file).unwrap(), before);
+    assert_eq!(app_status(&env, worker)["hold_reason"], "Maintenance");
+}
+
+fn guard_env(extra_config: &str) -> Env {
     let mut env = Env::bare(&[]);
     fs::write(
         env.adapter_state_dir("guard").join("config.toml"),
-        "hold_sync_interval_ms = 50\n",
+        format!("hold_sync_interval_ms = 50\nsample_interval_seconds = 120\n{extra_config}"),
     )
     .unwrap();
     env.install(&Adapter::new(
@@ -243,6 +456,59 @@ fn guard_env() -> Env {
         env!("CARGO_BIN_EXE_oxidepm-guard"),
     ));
     env
+}
+
+fn add_rule(env: &Env, tag: &str, reason: &str, expires: DateTime<Utc>) {
+    guard_result(
+        env,
+        &[
+            "guard",
+            "hold",
+            "add",
+            tag,
+            "--reason",
+            reason,
+            "--until",
+            &expires.to_rfc3339(),
+        ],
+    );
+}
+
+fn set_human_hold(env: &Env, id: u32) {
+    let reply = env.rpc(
+        json!({"type":"set_hold", "app":{"by":"id", "value":id}, "reason":"Human maintenance"}),
+    );
+    assert_eq!(reply["type"], "ok", "{reply}");
+}
+
+fn stop_app(env: &Env, name: &str) {
+    env.wait_running(name);
+    let stopped = env.cli(&["stop", name]);
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert!(env.wait_state(name, "stopped"));
+}
+
+fn wait_for_hold(env: &Env, id: u32, reason: &str) {
+    assert!(
+        wait_for(5, || app_status(env, id)["hold_reason"] == reason),
+        "{}",
+        app_status(env, id)
+    );
+}
+
+fn starts_before(env: &Env, id: u32, deadline: Instant) {
+    loop {
+        let app = app_status(env, id);
+        assert!(
+            Instant::now() < deadline,
+            "app did not start in time: {app}"
+        );
+        if app["state"] == "running" && app["pid"].is_number() {
+            assert!(app["hold_reason"].is_null(), "{app}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 fn guard_result(env: &Env, args: &[&str]) -> Value {
