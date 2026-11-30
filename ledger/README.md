@@ -2,10 +2,8 @@
 
 Ledger tracks progress across named roadmaps and records every row change in a
 local journal. It runs as an OxidePM service adapter and uses its own state
-directory. The manifest declares the protocol's minimum host permission of
-`read` with `opted-in` scope. Ledger makes no host requests and subscribes to no
-events. It requires filesystem, network and process-spawn restrictions to be
-enforced.
+directory. It requires filesystem, network and process-spawn restrictions to
+be enforced.
 
 ## Commands
 
@@ -13,6 +11,8 @@ enforced.
 | --- | --- |
 | `oxidepm ledger show NAME [--after ID]` | Overall percent and active rows ordered by ID, including completed rows on the current road. |
 | `oxidepm ledger stale [NAME] [--after LEDGER/ROW]` | List stale rows across ledgers or in the named ledger. |
+| `oxidepm ledger stage request NAME STAGE` | Request a human approval for sign-off on the current rows of a stage. |
+| `oxidepm ledger stage sign-off NAME STAGE APPROVAL_ID` | Consume the approved request and append the sign-off to history. |
 | `oxidepm ledger add NAME ROW_JSON` | Add a row with a new ID. The first add creates the ledger and its initial road. |
 | `oxidepm ledger set NAME ROW_JSON` | Replace the full contents of an existing row with the same ID. |
 | `oxidepm ledger undo NAME ID [--evidence LINK_JSON]` | Revert the most recent add or set for that row that is still in effect. Undoing an add removes the row. |
@@ -64,7 +64,9 @@ limited to 64 KiB. The caller supplies update metadata. The `depends_on` and
 
 Only a human actor may create, edit, unlock, or undo a locked row. Ledger
 checks the calling actor reported by the daemon. OxidePM refuses Ledger row
-writes from the agent socket.
+writes from the agent socket. Agent-created requests are visible to human
+operators in the core approvals inbox. Requests belong to their requester,
+so Ledger cannot list or consume an agent's request.
 
 Adding a row with steps already recorded, changing its steps, or moving it
 into or out of `done` requires a new structured link in its `evidence` array.
@@ -102,6 +104,39 @@ same rows in the JSON `stale_rows` array. `oxidepm --json ledger stale`
 returns up to 100 items ordered by ledger and row ID. Each item includes the
 ledger name, row ID, last movement timestamp in Unix milliseconds, and
 threshold in days. Pass `next_after` to `--after` to fetch the next page.
+
+### Stage sign-off
+
+An operator requests sign-off for an existing stage. The request includes a
+SHA-256 digest covering the ledger name, road version, stage name, and its
+current rows in row ID order. A change to those rows requires a fresh request.
+
+```sh
+oxidepm ledger stage request release Build
+oxidepm approvals approve APPROVAL_ID
+oxidepm ledger stage sign-off release Build APPROVAL_ID
+```
+
+The approval command prompts for confirmation in a terminal. Use
+`oxidepm approvals deny APPROVAL_ID` to refuse the request. Ledger requires
+a human caller and a matching approval for sign-off. It consumes the approval
+once and records the stage, approval ID, digest, and approving actor in
+history. Both stage commands require a live invocation.
+
+If a sign-off is interrupted during consumption or recording, check ledger
+history and the approval state before retrying. A consumed approval with no
+sign-off record requires a new approval.
+
+### Approval host permission
+
+Enable Ledger with `oxidepm adapter enable ledger --accept FINGERPRINT` after
+checking the manifest with `oxidepm adapter info ledger`. The `read` host
+level with `opted-in` scope is the minimum grant and includes the daemon's
+safe read requests and its own-request approval operations. Ledger uses
+`approval.request` to create a stage request and `approval.consume` to
+claim it under the adapter's identity after a human approves it. The adapter
+has no grant to decide requests or manage app processes. It subscribes to
+no events.
 
 ## Decisions and brief lint
 
@@ -188,7 +223,8 @@ owner-only. A shared or exclusive lock on `ledger.lock` coordinates access.
 - [`history.jsonl`](schemas/ledger-history.schema.json) holds compact JSON records
   in order. Each record includes a SHA-256 checksum of its compact `entry` and
   the SHA-256 of the previous complete line, including its line ending.
-  An undo appends a record with both row states.
+  An undo appends a record with both row states. Stage sign-off records share
+  the same sequence and checksum chain.
 - `decisions.jsonl` uses the same checksums for decision additions and
   supersessions. `decisions.head.json` records the latest sequence and checksum.
 - [`roads/1.json`](schemas/ledger-road.schema.json) records the initial road

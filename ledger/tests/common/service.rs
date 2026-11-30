@@ -1,4 +1,7 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use oxidepm_runtime_testkit::{Adapter, Env, Run};
 use serde_json::{json, Value};
@@ -58,4 +61,22 @@ pub fn invoke(env: &Env, options: &[&str], argv: &[&str]) -> Run {
 pub fn result(run: Run) -> Value {
     assert_eq!(run.code, 0, "{}", run.all());
     serde_json::from_str::<Value>(&run.stdout).unwrap()["result"].clone()
+}
+
+#[allow(dead_code)]
+pub fn agent_rpc(env: &Env, request: Value) -> Value {
+    let mut socket = UnixStream::connect(env.home.join("agent.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let envelope = json!({
+        "protocol": 2,
+        "request_id": "ledger",
+        "actor": "ai:builder",
+        "request": request,
+    });
+    writeln!(socket, "{envelope}").unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    serde_json::from_str::<Value>(&line).unwrap()["response"].clone()
 }

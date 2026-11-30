@@ -5,15 +5,19 @@ use std::path::Path;
 use oxidepm_adapter_ledger::decisions::{no_decision, number_arg, DecisionStatus, DecisionView};
 use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceLink};
 use oxidepm_adapter_ledger::lint::removed_decisions;
+use oxidepm_adapter_ledger::stage::StageApprovals;
 use oxidepm_adapter_ledger::stale;
 use oxidepm_adapter_ledger::{Change, Operation, RowState, Store};
-use oxidepm_adapter_proto::messages::ActorView;
+use oxidepm_adapter_proto::messages::{ActorView, InvokeParams};
+use oxidepm_adapter_sdk::Host;
 use serde::Serialize;
 use serde_json::{json, Value};
 
 const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     show NAME [--after ID]\n\
     stale [NAME] [--after LEDGER/ROW]\n\
+    stage request NAME STAGE\n\
+    stage sign-off NAME STAGE APPROVAL_ID\n\
     add NAME ROW_JSON\n\
     set NAME ROW_JSON\n\
     undo NAME ID [--evidence LINK_JSON]\n\
@@ -46,18 +50,26 @@ impl Reply {
     }
 }
 
-pub fn execute(
-    state: &Path,
-    argv: &[String],
-    dry_run: bool,
-    actor: &ActorView,
-) -> io::Result<Reply> {
-    let args: Vec<_> = argv.iter().map(String::as_str).collect();
+pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Reply> {
+    let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
+    let dry_run = call.dry_run;
+    let actor = &call.actor;
     if matches!(args.as_slice(), [] | ["help" | "-h" | "--help"]) {
         return Ok(Reply::ok(HELP.into(), json!({"usage": HELP})));
     }
     if let ["stale", rest @ ..] = args.as_slice() {
         return stale_rows(state, rest);
+    }
+    if let ["stage", rest @ ..] = args.as_slice() {
+        return stage(
+            state,
+            &StageApprovals {
+                host,
+                actor,
+                dry_run,
+            },
+            rest,
+        );
     }
     let [command, name, rest @ ..] = args.as_slice() else {
         return Err(usage());
@@ -111,6 +123,26 @@ pub fn execute(
             ))
         }
         ("lint", ["--decisions", rest @ ..]) => lint(&store, name, rest),
+        _ => Err(usage()),
+    }
+}
+
+fn stage(state: &Path, approvals: &StageApprovals<'_>, args: &[&str]) -> io::Result<Reply> {
+    match args {
+        ["request", name, stage] => {
+            let approval = approvals.request(&Store::open(state, name)?, stage)?;
+            let id = approval["id"].as_str().expect("validated approval ID");
+            let text = format!("Requested stage sign-off approval {id}.\n");
+            Ok(Reply::ok(text, json!({"approval": approval})))
+        }
+        ["sign-off", name, stage, id] => {
+            let record = approvals.sign_off(&Store::open(state, name)?, stage, id)?;
+            let text = format!(
+                "{name}: signed off stage {} with approval {id}.\n",
+                stage.escape_debug()
+            );
+            Ok(Reply::ok(text, json!({"name": name, "record": record})))
+        }
         _ => Err(usage()),
     }
 }
@@ -379,6 +411,17 @@ fn history(store: &Store, name: &str, after: u64) -> io::Result<Reply> {
     let mut text = format!("{name}: {} history records\n", ledger.snapshot.history_len);
     for record in &records {
         let entry = &record.entry;
+        if let Some(sign_off) = &entry.stage_sign_off {
+            writeln!(
+                text,
+                "#{}  sign-off  {}  {}",
+                entry.sequence,
+                sign_off.stage.escape_debug(),
+                sign_off.approval_id,
+            )
+            .expect("write to string");
+            continue;
+        }
         writeln!(
             text,
             "#{}  {}  {}",
@@ -432,6 +475,7 @@ fn operation(op: Operation) -> &'static str {
         Operation::Add => "add",
         Operation::Set => "set",
         Operation::Undo => "undo",
+        Operation::SignOff => "sign-off",
     }
 }
 

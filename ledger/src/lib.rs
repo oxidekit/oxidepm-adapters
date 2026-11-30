@@ -7,6 +7,7 @@ mod journal;
 pub mod lint;
 mod lock;
 mod row;
+pub mod stage;
 pub mod stale;
 mod store;
 

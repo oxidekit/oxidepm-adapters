@@ -8,11 +8,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
-use oxidepm_adapter_sdk::{run, Exit, Output, Service};
+use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
 use serde_json::json;
 
 struct LedgerService {
     state: PathBuf,
+    host: Host,
 }
 
 #[async_trait]
@@ -21,11 +22,9 @@ impl Service for LedgerService {
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
         let reply = if call.verb == "ledger" {
-            tokio::task::spawn_blocking(move || {
-                verbs::execute(&self.state, &call.argv, call.dry_run, &call.actor)
-            })
-            .await
-            .unwrap_or_else(|error| Err(io::Error::other(error)))
+            tokio::task::spawn_blocking(move || verbs::execute(&self.state, &self.host, &call))
+                .await
+                .unwrap_or_else(|error| Err(io::Error::other(error)))
         } else {
             Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown verb"))
         };
@@ -58,8 +57,11 @@ impl Service for LedgerService {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let exit = run("ledger", env!("CARGO_PKG_VERSION"), |init| LedgerService {
-        state: PathBuf::from(&init.paths.state),
+    let exit = run_with_host("ledger", env!("CARGO_PKG_VERSION"), |init, host| {
+        LedgerService {
+            state: PathBuf::from(&init.paths.state),
+            host,
+        }
     })
     .await;
     if let Exit::Refused(reason) = exit {

@@ -13,6 +13,7 @@ use crate::files::{invalid, open_private, private_dir, write_atomic};
 use crate::journal::{hash, Journal};
 use crate::lock::check_locked;
 use crate::row::check_id;
+use crate::stage::StageSignOff;
 use crate::stale::{is_stale, moved, now_ms, StaleRow, DEFAULT_STALE_AFTER_DAYS};
 use crate::{percent, Row};
 
@@ -49,6 +50,7 @@ pub enum Operation {
     Add,
     Set,
     Undo,
+    SignOff,
 }
 
 pub enum Change {
@@ -87,6 +89,7 @@ pub struct Entry {
     pub sequence: u64,
     pub previous_sha256: Option<String>,
     pub operation: Operation,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub row_id: String,
     pub before: Option<Row>,
     pub after: Option<Row>,
@@ -94,6 +97,8 @@ pub struct Entry {
     pub evidence: Option<EvidenceLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_sign_off: Option<StageSignOff>,
 }
 
 pub type Record = crate::journal::Record<Entry>;
@@ -151,12 +156,45 @@ impl Ledger {
         Ok(&self.records[*index].entry.before)
     }
 
+    fn next_sequence(&self) -> io::Result<u64> {
+        self.snapshot
+            .history_len
+            .checked_add(1)
+            .ok_or_else(|| invalid("history sequence exhausted"))
+    }
+
     fn apply(&mut self, record: Record, line: &[u8]) -> io::Result<()> {
         let entry = &record.entry;
         if Some(entry.sequence) != self.snapshot.history_len.checked_add(1)
             || entry.previous_sha256 != self.snapshot.history_sha256
         {
             return Err(invalid("record sequence or previous checksum mismatch"));
+        }
+        if entry.operation == Operation::SignOff {
+            let sign_off = entry
+                .stage_sign_off
+                .as_ref()
+                .filter(|_| {
+                    entry.row_id.is_empty()
+                        && entry.before.is_none()
+                        && entry.after.is_none()
+                        && entry.evidence.is_none()
+                        && entry.moved_at.is_none()
+                })
+                .ok_or_else(|| invalid("invalid stage history entry"))?;
+            sign_off.validate()?;
+        } else {
+            self.apply_row(entry)?;
+        }
+        self.snapshot.history_len = entry.sequence;
+        self.snapshot.history_sha256 = Some(hash(line));
+        self.records.push(record);
+        Ok(())
+    }
+
+    fn apply_row(&mut self, entry: &Entry) -> io::Result<()> {
+        if entry.stage_sign_off.is_some() {
+            return Err(invalid("a row change cannot contain a stage sign-off"));
         }
         let id = &entry.row_id;
         if self.snapshot.rows.get(id) != entry.before.as_ref() {
@@ -192,14 +230,12 @@ impl Ledger {
             self.last_moves.remove(id);
             self.snapshot.rows.remove(id);
         }
-        self.snapshot.history_len = entry.sequence;
-        self.snapshot.history_sha256 = Some(hash(line));
-        self.records.push(record);
         Ok(())
     }
 }
 
 pub struct Store {
+    pub(crate) name: String,
     root: PathBuf,
     pub(crate) dir: PathBuf,
 }
@@ -209,7 +245,11 @@ impl Store {
         check_id(name)?;
         let root = state.join(ROOT);
         let dir = root.join(name);
-        Ok(Self { root, dir })
+        Ok(Self {
+            name: name.into(),
+            root,
+            dir,
+        })
     }
 
     pub(crate) fn names(state: &Path) -> io::Result<Vec<String>> {
@@ -308,11 +348,7 @@ impl Store {
             evidence.as_ref(),
         )?;
         let record = Record::new(Entry {
-            sequence: ledger
-                .snapshot
-                .history_len
-                .checked_add(1)
-                .ok_or_else(|| invalid("history sequence exhausted"))?,
+            sequence: ledger.next_sequence()?,
             previous_sha256: ledger.snapshot.history_sha256.clone(),
             operation,
             row_id,
@@ -320,17 +356,49 @@ impl Store {
             before,
             after,
             evidence,
+            stage_sign_off: None,
         })?;
-        let line = record.line()?;
-        ledger.apply(record.clone(), &line)?;
-        if !dry_run {
-            self.ensure_initial_road()?;
-            let journal = self.journal();
-            journal.stage_and_append(&line)?;
-            write_atomic(&self.dir, CURRENT, &serde_json::to_vec(&ledger.snapshot)?)?;
-            journal.clear_stage()?;
+        if dry_run {
+            ledger.apply(record.clone(), &record.line()?)?;
+        } else {
+            self.append(&mut ledger, &record)?;
         }
         Ok(record)
+    }
+
+    pub(crate) fn sign_off(
+        &self,
+        consume: impl FnOnce(&Snapshot) -> io::Result<StageSignOff>,
+    ) -> io::Result<Record> {
+        let _lock = self
+            .lock(false, true)?
+            .ok_or_else(|| invalid("the stage has no rows in this ledger"))?;
+        let mut ledger = self.replay(true)?;
+        let sequence = ledger.next_sequence()?;
+        let sign_off = consume(&ledger.snapshot)?;
+        let record = Record::new(Entry {
+            sequence,
+            previous_sha256: ledger.snapshot.history_sha256.clone(),
+            operation: Operation::SignOff,
+            row_id: String::new(),
+            before: None,
+            after: None,
+            evidence: None,
+            moved_at: None,
+            stage_sign_off: Some(sign_off),
+        })?;
+        self.append(&mut ledger, &record)?;
+        Ok(record)
+    }
+
+    fn append(&self, ledger: &mut Ledger, record: &Record) -> io::Result<()> {
+        let line = record.line()?;
+        ledger.apply(record.clone(), &line)?;
+        self.ensure_initial_road()?;
+        let journal = self.journal();
+        journal.stage_and_append(&line)?;
+        write_atomic(&self.dir, CURRENT, &serde_json::to_vec(&ledger.snapshot)?)?;
+        journal.clear_stage()
     }
 
     pub(crate) fn lock(&self, create: bool, exclusive: bool) -> io::Result<Option<File>> {

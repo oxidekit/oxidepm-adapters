@@ -3,31 +3,9 @@ mod service;
 
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::time::Duration;
-
 use oxidepm_adapter_ledger::{Change, RowState, Store};
 use oxidepm_adapter_proto::messages::ActorView;
-use oxidepm_runtime_testkit::Env;
-use serde_json::{json, Value};
-
-fn agent_rpc(env: &Env, request: Value) -> Value {
-    let mut socket = UnixStream::connect(env.home.join("agent.sock")).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let envelope = json!({
-        "protocol": 2,
-        "request_id": "ledger",
-        "actor": "ai:builder",
-        "request": request,
-    });
-    writeln!(socket, "{envelope}").unwrap();
-    let mut line = String::new();
-    BufReader::new(socket).read_line(&mut line).unwrap();
-    serde_json::from_str::<Value>(&line).unwrap()["response"].clone()
-}
+use serde_json::json;
 
 #[test]
 fn agent_socket_cannot_move_a_row() {
@@ -39,7 +17,7 @@ fn agent_socket_cannot_move_a_row() {
 
     item.steps = 1;
     common::add_gate(&mut item, "build");
-    let response = agent_rpc(
+    let response = service::agent_rpc(
         &env,
         json!({
             "type": "adapter", "op": "invoke", "verb": "ledger",
