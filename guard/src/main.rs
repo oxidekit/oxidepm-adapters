@@ -91,10 +91,30 @@ impl Service for Guard {
                     result: None,
                 };
             }
-            ("guard", [command @ ("gate" | "ledger" | "space" | "hold" | "yield"), ..]) => {
+            ("guard", ["gate"] | ["gate", "--json"]) => {
+                let status = self.status.borrow();
+                let result = json!({ "slots": status.slots });
+                let text = if args.len() == 2 {
+                    format!("{result}\n")
+                } else if status.slots.is_empty() {
+                    "No slot pools configured.\n".to_owned()
+                } else {
+                    status
+                        .slots
+                        .iter()
+                        .map(|(pool, slots)| format!("{pool} {slots}\n"))
+                        .collect()
+                };
+                out.stdout(text);
+                return InvokeResult {
+                    exit_code: 0,
+                    result: Some(result),
+                };
+            }
+            ("guard", [command @ ("ledger" | "space" | "hold" | "yield"), ..]) => {
                 format!("guard {command} is not available yet")
             }
-            _ => "Usage: oxidepm guard status [--json] | explain".to_string(),
+            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json]".to_string(),
         };
         out.stderr(format!("{message}\n"));
         InvokeResult {

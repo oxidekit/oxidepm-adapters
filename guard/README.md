@@ -3,12 +3,15 @@
 Guard is a Linux service adapter that monitors machine resources.
 
 - `oxidepm guard status` prints a JSON object with `schema_version` set to 2.
-  It includes the combined `state` and a `metrics` object keyed by metric name.
+  It includes the combined `state`, a `metrics` object keyed by metric name,
+  the `slots` map keyed by pool name, and the latest changes in `slot_reasons`.
   With `--json`, the CLI places the status object under `result`.
 - `oxidepm guard explain` prints one reason per metric, including the last
   value and the applicable threshold when available.
+- `oxidepm guard gate` prints one pool name and slot count per line. With
+  `--json`, the CLI returns the counts under `result.slots`.
 
-The `gate`, `ledger`, `space`, `hold`, and `yield` subcommands are declared and
+The `ledger`, `space`, `hold`, and `yield` subcommands are declared and
 return an unavailable message.
 
 ## Configuration
@@ -57,7 +60,7 @@ freeze_slots = 0
 | `floors.thresholds` | Metric names mapped to explicit enter and exit thresholds | Empty |
 | `mounts` | Mount names mapped to absolute paths | Empty |
 | `tags` | OxidePM app names mapped to lists of distinct Guard tags | Empty |
-| `slot_rules` | Named pools with required `min_slots` and `max_slots` and optional `throttle_slots` and `freeze_slots` | Empty |
+| `slot_rules` | Named pools with bounds, optional state limits, and optional metric rules | Empty |
 | `protected_paths` | List of absolute literal paths | Empty |
 
 Mount names, pool names, and tag segments use 1 to 64 ASCII letters, digits,
@@ -65,9 +68,6 @@ underscores, or hyphens and cannot begin with a hyphen. Colons may separate
 segments within a Guard tag of up to 64 bytes. Paths may not contain `..`
 components or control characters. Paths are validated as text at startup.
 
-Slot counts are unsigned 32-bit integers. Each rule must satisfy
-`min_slots <= freeze_slots <= throttle_slots <= max_slots`. An omitted
-`freeze_slots` uses `min_slots` and an omitted `throttle_slots` uses `max_slots`.
 Unknown keys and invalid values prevent startup.
 
 Guard may write only its own state directory. It may read that directory and
@@ -129,12 +129,65 @@ misses set `sampler_stale` and the reason reports the value as unknown.
 A successful read clears the flag. Failed reads of configured metrics
 delay combined recovery.
 
+## Slot rules
+
+Each pool has a floor (`min_slots`) and a ceiling (`max_slots`). The ceiling
+applies in the `ok` state. In `throttle` and `freeze`, the pool uses
+`throttle_slots` and `freeze_slots`, which default to the ceiling and floor
+respectively. Slot counts are unsigned 32-bit integers and must satisfy
+`min_slots <= freeze_slots <= throttle_slots <= max_slots`.
+
+This configuration defines two pools. Swap pressure can limit the build pool
+to one slot independently of the combined guard state.
+
+```toml
+[slot_rules.build]
+min_slots = 0
+max_slots = 4
+throttle_slots = 2
+freeze_slots = 0
+
+[slot_rules.build.metrics.swap]
+metric = "swap_used_bytes"
+enter = 805306368
+exit = 536870912
+slots = 1
+recover_after_seconds = 120
+
+[slot_rules.agents]
+min_slots = 1
+max_slots = 3
+throttle_slots = 2
+```
+
+A metric rule uses a name from status, even if the metric has no machine
+floor. Rule names follow the same rules as pool names. The limit takes effect
+when a reading crosses `enter` in the direction of higher pressure. Swap,
+load, and PSI cross above the threshold. Available RAM and disk space cross
+below it. The `exit` threshold must be on the lower-pressure side of
+`enter`. Guard lifts the limit after readings meet or pass `exit` in the
+recovery direction for `recover_after_seconds`, which defaults to
+`minimum_dwell_seconds`. Missing readings restart this recovery timer.
+
+Guard applies the lowest state or active metric limit in each pool. Counts
+drop to that limit on the current sample and rise by one at intervals of at
+least `release_spacing_seconds`. A missing reading for a pool rule pauses
+increases for that pool. Pools with state limits also pause increases when a
+configured machine floor misses a reading.
+
+Each count change adds a record with the pool, previous count, new count,
+and a reason naming the metric, value, and rule. Guard keeps the latest 64
+changes in chronological order in both the state file and `status`.
+Guard publishes counts for callers to consume through `gate`.
+
 ## State
 
 Guard creates `state.json` alongside `config.toml` with owner-only permissions.
-Version 2 stores the last combined state, metric readings and levels, and miss
-counts. Guard upgrades version 1 state files on the next save. Guard restores
-saved levels on startup and starts new dwell and release timers from that point.
+Version 2 stores the last combined state, metric readings and levels, miss
+counts, and any slot counts, active rules, and change history. Earlier version
+2 files may omit slot data. Guard upgrades version 1 state files on the next
+save. Guard restores saved levels and slot counts on startup, applies the
+configured bounds, and starts fresh dwell and release timers.
 Guard syncs a temporary file in the same directory, renames it over the
 destination, and syncs the directory. Startup reads the committed file.
 Invalid state or an unsupported schema version prevents startup and leaves

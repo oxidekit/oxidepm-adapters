@@ -100,6 +100,8 @@ fn serves_status_and_explain_in_the_sandbox() {
         assert_eq!(status["schema_version"], 2, "{status}");
         assert_eq!(status["state"], "ok", "{status}");
         assert_eq!(status["metrics"].as_object().unwrap().len(), 11, "{status}");
+        assert_eq!(status["slots"], json!({}), "{status}");
+        assert_eq!(status["slot_reasons"], json!([]), "{status}");
     }
 
     let explain = env.cli(&["guard", "explain"]);
@@ -113,7 +115,11 @@ fn serves_status_and_explain_in_the_sandbox() {
     }
     assert_eq!(explain.stdout.lines().count(), 11, "{}", explain.all());
 
-    for command in ["gate", "ledger", "space", "hold", "yield"] {
+    let gate = env.cli(&["guard", "gate"]);
+    assert_eq!(gate.code, 0, "{}", gate.all());
+    assert_eq!(gate.stdout, "No slot pools configured.\n");
+
+    for command in ["ledger", "space", "hold", "yield"] {
         let reply = env.cli(&["guard", command]);
         assert_eq!(reply.code, 2, "{}", reply.all());
         assert!(
@@ -124,6 +130,46 @@ fn serves_status_and_explain_in_the_sandbox() {
             reply.all()
         );
     }
+}
+
+#[test]
+fn publishes_configured_slot_counts_through_gate() {
+    let mut env = Env::bare(&[]);
+    let state = env.adapter_state_dir("guard");
+    fs::write(
+        state.join("config.toml"),
+        r#"
+        [slot_rules.build]
+        min_slots = 1
+        max_slots = 4
+
+        [slot_rules.agents]
+        min_slots = 2
+        max_slots = 2
+        "#,
+    )
+    .unwrap();
+    env.install(&adapter());
+
+    let gate = env.cli(&["guard", "gate"]);
+    assert_eq!(gate.code, 0, "{}", gate.all());
+    assert_eq!(gate.stdout, "agents 2\nbuild 4\n");
+
+    let expected = json!({"agents": 2, "build": 4});
+    for args in [
+        ["guard", "gate", "--json"],
+        ["--json", "guard", "gate"],
+        ["guard", "status", "--json"],
+    ] {
+        let output = env.cli(&args);
+        assert_eq!(output.code, 0, "{}", output.all());
+        let envelope: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(envelope["exit_code"], 0, "{envelope}");
+        assert_eq!(envelope["result"]["slots"], expected, "{envelope}");
+    }
+
+    let extra = env.cli(&["guard", "gate", "extra"]);
+    assert_eq!(extra.code, 2, "{}", extra.all());
 }
 
 #[test]

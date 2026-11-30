@@ -16,7 +16,7 @@
         "summary": "Show Guard status and explanations.",
         "tier": "safe",
         "mode": "relayed",
-        "args_summary": "status [--json] | explain | gate | ledger | space | hold | yield"
+        "args_summary": "status [--json] | explain | gate [--json] | ledger | space | hold | yield"
       }
     ]
   },
