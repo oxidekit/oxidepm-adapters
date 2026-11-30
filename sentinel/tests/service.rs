@@ -153,6 +153,16 @@ fn result(env: &Env, args: &[&str]) -> Option<Value> {
     (run.code == 0).then(|| serde_json::from_str::<Value>(&run.stdout).unwrap()["result"].clone())
 }
 
+#[test]
+fn live_log_access_is_listed_and_requires_consent() {
+    let (env, fingerprint) = setup();
+    let refused = env.cli_raw(&["adapter", "enable", "sentinel", "--yes"]);
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    assert!(refused.all().contains("live app log"), "{}", refused.all());
+    assert!(refused.all().contains(&fingerprint), "{}", refused.all());
+    enable(&env, &fingerprint);
+}
+
 fn start_app(env: &Env, name: &str, script: &str, opted_in: bool) {
     let mut spec = AppSpec::new(name.into(), Runtime::CMD, "/bin/sh".into(), env.project());
     spec.args = vec!["-c".into(), script.into()];

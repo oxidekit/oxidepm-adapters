@@ -18,6 +18,13 @@ In the app's TOML configuration, add the opt-in table under the app entry.
 [apps.adapters.sentinel]
 ```
 
+Live stdout and stderr access requires OxidePM 0.5.0-rc.4 or later and explicit consent
+to the `log` permission. Check the grant with `oxidepm adapter info sentinel`, then
+accept the fingerprint when enabling Sentinel. An upgrade that adds live log access
+requires fresh consent. Opt in each app by applying its configuration with
+`log_stream = true` in `[apps.adapters.sentinel]`. Omit `log_levels` to receive all levels,
+including unclassified output. The daemon starts delivery at a new line boundary.
+
 For an optional configuration, place `config.toml` in
 `<OXIDEPM_HOME>/adapters/state/sentinel/` and restart the adapter. The following settings are the defaults.
 
