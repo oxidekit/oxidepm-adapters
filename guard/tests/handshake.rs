@@ -136,7 +136,7 @@ fn invalid_config_keeps_guard_disabled() {
 
     let state = env.adapter_state_dir("guard");
     fs::write(state.join("config.toml"), "[floors]\nload_1m_max = 0.0\n").unwrap();
-    let enabled = env.cli_raw(&[
+    let enabled = env.cli(&[
         "adapter",
         "enable",
         "guard",
@@ -153,6 +153,7 @@ fn invalid_config_keeps_guard_disabled() {
     assert_ne!(env.cli(&["guard", "status"]).code, 0);
     assert!(!state.join("state.json").exists());
 
-    let log = fs::read_to_string(env.home.join("adapter-logs/guard/stderr.log")).unwrap();
+    let log = fs::read_to_string(env.home.join("adapter-logs/guard/stderr.log"))
+        .unwrap_or_else(|error| panic!("missing Guard startup log: {error}\n{}", enabled.all()));
     assert!(log.contains("E_GUARD_CONFIG_LOAD"), "{log}");
 }
