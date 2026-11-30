@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::Utc;
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::{Evaluator, Status};
 use oxidepm_adapter_guard::sample::ProcSampler;
@@ -39,6 +40,9 @@ impl Monitor {
             timer.tick().await;
             // Mount queries and state writes may block. Keep the protocol responsive.
             match task::spawn_blocking(move || {
+                if let Err(error) = self.state.expire_holds(&self.state_dir, Utc::now()) {
+                    eprintln!("guard: could not record hold expiry: {error}");
+                }
                 self.evaluator.refresh(&SystemClock, &self.sampler);
                 if let Err(error) = self.state.save(&self.state_dir, self.evaluator.snapshot()) {
                     eprintln!("guard: could not save state.json: {error}");

@@ -1,0 +1,143 @@
+use std::fs;
+use std::io;
+
+use chrono::{TimeDelta, TimeZone, Utc};
+use oxidepm_adapter_guard::{floors::Snapshot, holds::HoldRule, state::State};
+use oxidepm_adapter_proto::messages::ActorView;
+use oxidepm_core::fsutil::write_atomic;
+use oxidepm_runtime_testkit::{wait_for, Adapter, Env};
+use serde_json::{json, Value};
+
+fn hold() -> HoldRule {
+    HoldRule {
+        tag: "agent:x".into(),
+        reason: "Waiting for maintenance".into(),
+        owner: ActorView {
+            class: "human".into(),
+            label: "cli".into(),
+        },
+        expires_at: Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap(),
+    }
+}
+
+#[test]
+fn refuses_expiry_at_or_before_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::open(dir.path()).unwrap();
+    let file = dir.path().join("state.json");
+    let before = fs::read(&file).unwrap();
+    let hold = hold();
+
+    for now in [hold.expires_at, hold.expires_at + TimeDelta::seconds(1)] {
+        let error = state.add_hold(dir.path(), hold.clone(), now).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("expiry must be in the future"));
+    }
+    assert_eq!(fs::read(file).unwrap(), before);
+}
+
+#[test]
+fn holds_survive_reopening_and_resource_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::open(dir.path()).unwrap();
+    let hold = hold();
+    let now = hold.expires_at - TimeDelta::seconds(1);
+    state.add_hold(dir.path(), hold.clone(), now).unwrap();
+
+    let mut state = State::open(dir.path()).unwrap();
+    let snapshot: Snapshot =
+        serde_json::from_value(json!({ "state": "freeze", "metrics": {} })).unwrap();
+    state.save(dir.path(), snapshot.clone()).unwrap();
+    let reopened = State::open(dir.path()).unwrap();
+    assert_eq!(reopened.snapshot(), snapshot);
+    assert_eq!(reopened.active_holds(now).collect::<Vec<_>>(), [&hold]);
+    assert!(reopened.active_holds(hold.expires_at).next().is_none());
+}
+
+#[test]
+fn keeps_only_the_latest_expiries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::open(dir.path()).unwrap();
+    let hold = hold();
+    let first_expiry = hold.expires_at;
+    let now = first_expiry - TimeDelta::seconds(1);
+    for sec in (0..70).rev() {
+        let mut rule = hold.clone();
+        rule.expires_at += TimeDelta::seconds(sec);
+        state.add_hold(dir.path(), rule, now).unwrap();
+    }
+    state
+        .expire_holds(dir.path(), first_expiry + TimeDelta::seconds(69))
+        .unwrap();
+
+    let file = dir.path().join("state.json");
+    let bytes = fs::read(file).unwrap();
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved["holds"]["active"], json!([]));
+    let expired = saved["holds"]["expired"].as_array().unwrap();
+    assert_eq!(expired.len(), 64);
+    assert_eq!(
+        expired[0]["expires_at"],
+        json!(first_expiry + TimeDelta::seconds(6))
+    );
+    assert_eq!(
+        expired[63]["expires_at"],
+        json!(first_expiry + TimeDelta::seconds(69))
+    );
+}
+
+#[test]
+fn failed_hold_write_leaves_previous_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::open(dir.path()).unwrap();
+    let file = dir.path().join("state.json");
+    let before = fs::read(&file).unwrap();
+    let hold = hold();
+    let now = hold.expires_at - TimeDelta::seconds(1);
+
+    assert!(state.add_hold(&file, hold, now).is_err());
+    assert!(state.active_holds(now).next().is_none());
+    assert_eq!(fs::read(file).unwrap(), before);
+}
+
+#[test]
+fn records_expiry_when_guard_starts() {
+    let mut env = Env::bare(&[]);
+    let state_file = env.adapter_state_dir("guard").join("state.json");
+    let mut active = hold();
+    active.expires_at = Utc::now() + TimeDelta::hours(1);
+    let mut expired = hold();
+    expired.expires_at = Utc::now() - TimeDelta::hours(1);
+    let state = json!({
+        "schema_version": 2,
+        "snapshot": { "state": "ok", "metrics": {} },
+        "holds": { "active": [expired, active] }
+    });
+    write_atomic(&state_file, &serde_json::to_vec(&state).unwrap(), true).unwrap();
+
+    let package = Adapter::new(
+        env!("CARGO_MANIFEST_DIR"),
+        env!("CARGO_BIN_EXE_oxidepm-guard"),
+    );
+    env.install(&package);
+
+    let mut saved = Value::Null;
+    assert!(
+        wait_for(5, || {
+            saved = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+            saved["holds"]["expired"] == json!([expired])
+        }),
+        "{saved}"
+    );
+    assert_eq!(saved["holds"]["active"], json!([active]));
+
+    let info = env.adapter_info();
+    let fingerprint = info["fingerprint"].as_str().unwrap();
+    let disabled = env.cli(&["adapter", "disable", "guard"]);
+    assert_eq!(disabled.code, 0, "{}", disabled.all());
+    let enabled = env.cli(&["adapter", "enable", "guard", "--accept", fingerprint]);
+    assert_eq!(enabled.code, 0, "{}", enabled.all());
+    assert!(wait_for(5, || env.adapter_info()["state"] == "ready"));
+    let reopened: Value = serde_json::from_slice(&fs::read(state_file).unwrap()).unwrap();
+    assert_eq!(reopened["holds"], saved["holds"]);
+}

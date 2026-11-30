@@ -3,18 +3,22 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
 
 use crate::floors::Snapshot;
+use crate::holds::{HoldRule, Holds};
 
 const STATE_FILE: &str = "state.json";
 const SCHEMA_VERSION: u64 = 2;
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct State {
     schema_version: u64,
     snapshot: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Holds::is_empty")]
+    holds: Holds,
 }
 
 impl State {
@@ -50,6 +54,7 @@ impl State {
                 let state = Self {
                     schema_version: SCHEMA_VERSION,
                     snapshot: Some(Snapshot::default()),
+                    holds: Holds::default(),
                 };
                 state.write(&path)?;
                 Ok(state)
@@ -63,14 +68,48 @@ impl State {
     }
 
     pub fn save(&mut self, state_dir: &Path, snapshot: Snapshot) -> io::Result<()> {
-        let next = Self {
-            schema_version: SCHEMA_VERSION,
-            snapshot: Some(snapshot),
-        };
-        if *self != next {
-            next.write(&state_dir.join(STATE_FILE))?;
-            *self = next;
+        if self.schema_version == SCHEMA_VERSION && self.snapshot.as_ref() == Some(&snapshot) {
+            return Ok(());
         }
+        let mut next = self.clone();
+        next.snapshot = Some(snapshot);
+        self.commit(state_dir, next)
+    }
+
+    pub fn add_hold(
+        &mut self,
+        state_dir: &Path,
+        mut hold: HoldRule,
+        now: DateTime<Utc>,
+    ) -> io::Result<()> {
+        hold.validate(now)?;
+        hold.reason = hold.reason.trim().to_owned();
+        let mut next = self.clone();
+        next.holds.active.push(hold);
+        self.commit(state_dir, next)
+    }
+
+    pub fn active_holds(&self, now: DateTime<Utc>) -> impl Iterator<Item = &HoldRule> {
+        self.holds
+            .active
+            .iter()
+            .filter(move |hold| hold.expires_at > now)
+    }
+
+    pub fn expire_holds(&mut self, state_dir: &Path, now: DateTime<Utc>) -> io::Result<()> {
+        if self.holds.active.iter().any(|hold| hold.expires_at <= now) {
+            let mut next = self.clone();
+            next.holds.expire(now);
+            self.commit(state_dir, next)?;
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, state_dir: &Path, mut next: Self) -> io::Result<()> {
+        next.schema_version = SCHEMA_VERSION;
+        next.snapshot.get_or_insert_with(Snapshot::default);
+        next.write(&state_dir.join(STATE_FILE))?;
+        *self = next;
         Ok(())
     }
 

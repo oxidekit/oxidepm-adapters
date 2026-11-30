@@ -170,10 +170,7 @@ impl Config {
             }
             let mut seen = BTreeSet::new();
             for tag in tags {
-                if tag.len() > MAX_NAME_LEN
-                    || tag.split(':').any(|part| check_tag(part).is_err())
-                    || !seen.insert(tag)
-                {
+                if !valid_tag(tag) || !seen.insert(tag) {
                     return Err(ConfigError::new(
                         "E_GUARD_CONFIG_TAG",
                         format!("invalid or repeated tag {tag:?} for {app:?}"),
@@ -193,6 +190,10 @@ impl Config {
         }
         Ok(())
     }
+}
+
+pub(crate) fn valid_tag(tag: &str) -> bool {
+    tag.len() <= MAX_NAME_LEN && tag.split(':').all(|part| check_tag(part).is_ok())
 }
 
 fn valid_path(path: &Path) -> bool {
