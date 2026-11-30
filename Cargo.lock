@@ -1796,6 +1796,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidepm-adapter-unreal"
+version = "0.5.0-rc.3"
+dependencies = [
+ "async-trait",
+ "libc",
+ "oxidepm-adapter-proto",
+ "oxidepm-adapter-sdk",
+ "oxidepm-runtime-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "oxidepm-adapter-watch"
 version = "0.5.0-rc.3"
 dependencies = [

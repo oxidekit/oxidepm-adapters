@@ -1,0 +1,24 @@
+[package]
+name = "oxidepm-adapter-unreal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "OxidePM adapter: run Unreal Engine build tools, commandlets and packaged games"
+
+[[bin]]
+name = "oxidepm-unreal"
+path = "src/main.rs"
+
+[dependencies]
+oxidepm-adapter-sdk = { path = "../sdk" }
+oxidepm-adapter-proto = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = "0.2"
+
+[dev-dependencies]
+oxidepm-runtime-testkit = { path = "../runtime-testkit" }
+tempfile = "3.10"

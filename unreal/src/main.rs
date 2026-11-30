@@ -1,0 +1,22 @@
+//! Run Unreal Engine build tools, commandlets and packaged games.
+//!
+//! Two parts: the `unreal` runtime (the daemon runs what this program describes) and the
+//! `unreal` verb (this program runs one engine program in a sandbox and reports the result).
+
+mod flags;
+mod result;
+mod run;
+mod runtime;
+mod service;
+
+use oxidepm_adapter_sdk::Exit;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    if let Exit::Refused(why) =
+        oxidepm_adapter_sdk::run("unreal", env!("CARGO_PKG_VERSION"), |_| service::Adapter).await
+    {
+        eprintln!("unreal: {why}");
+        std::process::exit(2);
+    }
+}
