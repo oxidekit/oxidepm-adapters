@@ -1577,6 +1577,7 @@ dependencies = [
  "oxidepm-adapter-sdk",
  "oxidepm-core",
  "oxidepm-runtime-testkit",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
