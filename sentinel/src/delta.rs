@@ -103,6 +103,12 @@ pub struct Policy {
     pub value_step: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Timed {
+    pub expires_at: u64,
+    pub notify: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Alert {
     pub transition: Transition,
@@ -123,11 +129,17 @@ struct Track {
     published: Option<Sample>,
     last_sent: Option<u64>,
     pending: Option<Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timed: Option<Timed>,
 }
 
 impl Track {
     fn candidate(&self, policy: Policy) -> Option<Transition> {
-        match (&self.published, self.present && self.feedback.is_none()) {
+        let notify = self.timed.is_none_or(|timed| timed.notify);
+        match (
+            &self.published,
+            self.present && self.feedback.is_none() && notify,
+        ) {
             (Some(_), false) => Some(Transition::Resolved),
             (None, true) => Some(Transition::New),
             (Some(previous), true)
@@ -212,6 +224,7 @@ impl Engine {
                             transition: Transition::New,
                             since: now,
                         }),
+                        timed: None,
                     },
                 );
             }
@@ -222,9 +235,29 @@ impl Engine {
         }
     }
 
+    pub fn observe_timed(
+        &mut self,
+        key: Key,
+        sample: Sample,
+        now: u64,
+        policy: Policy,
+        timed: Timed,
+    ) {
+        let id = key.id();
+        self.observe(key, Some(sample), now, policy);
+        let track = self.tracks.get_mut(&id).expect("observed item");
+        track.timed = Some(timed);
+        track.reconsider(now, policy);
+    }
+
     pub fn due(&mut self, now: u64, policy: Policy) -> Vec<Alert> {
         let mut alerts = Vec::new();
         self.tracks.retain(|_, track| {
+            if track.present && track.timed.is_some_and(|timed| timed.expires_at <= now) {
+                track.present = false;
+                track.feedback = None;
+                track.reconsider(now, policy);
+            }
             if let Some(pending) = track.pending.filter(|_| {
                 track
                     .deadline(policy)
@@ -247,7 +280,13 @@ impl Engine {
     pub fn deadline(&self, policy: Policy) -> Option<u64> {
         self.tracks
             .values()
-            .filter_map(|t| t.deadline(policy))
+            .flat_map(|track| {
+                let expires = track
+                    .timed
+                    .filter(|_| track.present)
+                    .map(|timed| timed.expires_at);
+                [track.deadline(policy), expires].into_iter().flatten()
+            })
             .min()
     }
 

@@ -178,6 +178,9 @@ fn reading(item: &Item) -> String {
     let Some(value) = item.sample.value.numeric() else {
         return "unknown".into();
     };
+    if item.key.kind.starts_with("log_pattern:") {
+        return format!("{value} matching log lines");
+    }
     match item.key.kind.as_str() {
         "crash_loop" => format!("{value} restarts"),
         "stuck" => format!("{value} s since output"),

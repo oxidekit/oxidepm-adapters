@@ -5,6 +5,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use oxidepm_adapter_proto::messages::LogLine;
+use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::delta::{Alert, Engine, Policy};
@@ -15,6 +17,43 @@ const CHECKPOINT: &str = "items.json";
 const STAGING: &str = "items.json.new";
 const ACTIVE: &str = "sent.jsonl";
 const PREVIOUS: &str = "sent.jsonl.1";
+const EVIDENCE: &str = "log-evidence.jsonl";
+const EVIDENCE_PREVIOUS: &str = "log-evidence.jsonl.1";
+const EVIDENCE_BYTES: u64 = 256 * 1024;
+
+#[derive(Serialize)]
+pub struct LogEvidence {
+    pub id: String,
+    #[serde(skip)]
+    pub captured_ms: u64,
+    snippet: &'static str,
+}
+
+impl LogEvidence {
+    pub(crate) fn new(app: u32, line: &LogLine, captured_ms: u64) -> Self {
+        // The daemon scrubs known environment values. Keep only fixed diagnostic phrases here,
+        // since any other part of the line can still contain secrets or terminal controls.
+        let snippet = [
+            (
+                "Waiting for authentication",
+                "Waiting for authentication [redacted]",
+            ),
+            ("Open this URL", "Open this URL [redacted]"),
+            ("Please log in", "Please log in [redacted]"),
+            ("rate limit", "rate limit [redacted]"),
+            ("429", "429 [redacted]"),
+            ("Waiting for input", "Waiting for input [redacted]"),
+        ]
+        .into_iter()
+        .find_map(|(phrase, snippet)| line.line.contains(phrase).then_some(snippet))
+        .unwrap_or("[redacted]");
+        Self {
+            id: format!("log:{app}:{}:{captured_ms}", line.seq),
+            captured_ms,
+            snippet,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Record {
@@ -73,6 +112,31 @@ impl Store {
 
     pub fn records(&self) -> &[Record] {
         &self.ledger.records
+    }
+
+    pub fn write_log_evidence<'a>(
+        &self,
+        evidence: impl IntoIterator<Item = &'a LogEvidence>,
+    ) -> io::Result<()> {
+        let mut evidence = evidence.into_iter().peekable();
+        if evidence.peek().is_none() {
+            return Ok(());
+        }
+        let path = self.dir.join(EVIDENCE);
+        let (mut file, mut bytes) = open_evidence(&path)?;
+        for record in evidence {
+            let mut line = serde_json::to_vec(record)?;
+            line.push(b'\n');
+            if bytes.saturating_add(line.len() as u64) > EVIDENCE_BYTES {
+                file.sync_data()?;
+                fs::rename(&path, self.dir.join(EVIDENCE_PREVIOUS))?;
+                (file, bytes) = open_evidence(&path)?;
+            }
+            file.write_all(&line)?;
+            bytes += line.len() as u64;
+        }
+        file.sync_data()?;
+        File::open(&self.dir)?.sync_all()
     }
 
     pub fn update<T>(
@@ -142,6 +206,30 @@ impl Store {
         self.checkpoint = checkpoint;
         Ok(())
     }
+}
+
+fn open_evidence(path: &Path) -> io::Result<(File, u64)> {
+    let file = File::from(rustix::fs::open(
+        path,
+        OFlags::RDWR | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(invalid("log evidence must be a private regular file"));
+    }
+    let mut bytes = meta.len();
+    if bytes != 0 && bytes < EVIDENCE_BYTES {
+        use std::os::unix::fs::FileExt as _;
+        let mut last = [0];
+        file.read_exact_at(&mut last, bytes - 1)?;
+        if last[0] != b'\n' {
+            // Keep an interrupted record from joining the next complete one.
+            (&file).write_all(b"\n")?;
+            bytes += 1;
+        }
+    }
+    Ok((file, bytes))
 }
 
 struct Ledger {

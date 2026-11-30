@@ -24,7 +24,7 @@
     ]
   },
   "permissions": {
-    "host": {"level": "read", "scope": "opted-in"},
+    "host": {"level": "read", "scope": "opted-in", "admission": true},
     "events": ["lifecycle", "log"],
     "env_pass": [],
     "network": {"mode": "none"},

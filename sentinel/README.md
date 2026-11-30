@@ -88,6 +88,58 @@ Each failed host probe produces an `unknown` item with the error kind. Disk item
 the number of MiB below the configured floor. Set `enabled = true` in `[rules.load]` or
 `[rules.swap]` to turn those probes on.
 
+## Live log rules
+
+Add `[[log_rules]]` entries to the same `config.toml`. Select exact app names and supply
+one case-sensitive `literal` substring or one `regex`. Regexes use Rust's `regex` crate.
+Sentinel ignores lines over 1,024 UTF-8 bytes and matches each line independently.
+
+```toml
+[[log_rules]]
+name = "queue-pressure"
+regex = 'queue depth [0-9]+ exceeds limit'
+apps = ["worker"]
+window_secs = 60
+count = 3
+debounce_secs = 120
+action = "notify"
+```
+
+Each rule counts distinct matching lines per app within `window_secs` using the daemon's
+capture timestamps. A report stays visible for at least one window. The rule starts
+counting fresh lines after the longer of `window_secs` and `debounce_secs`. Omit
+`debounce_secs` to use a single window. Sentinel accepts up to 32 custom rules, 32 app names
+per rule and counts from 1 to 32. Durations are in seconds and at most 86,400. Patterns
+are limited to 512 bytes.
+
+| Action | Effect |
+| --- | --- |
+| `flag` | Show the match in `oxidepm sentinel items`. |
+| `notify` | Show the item and record transitions in the local would-publish ledger under its debounce and rate limit. |
+| `hold` | Show the item and request an app hold with expiry. Set `hold_secs` to override the default of 300 seconds. The hold gates future starts and crash restarts. The current process keeps running. |
+
+The hold action needs the manifest's admission grant, which the enable fingerprint covers.
+The daemon authorizes each request and keeps any hold owned by another actor. Cluster
+instances can raise items. The daemon's admission API accepts holds at the cluster level,
+so Sentinel reports a refusal when the emitting instance is the hold target.
+
+The built-in rules all start disabled. To enable a rule, set `enabled = true` and provide
+`apps` in the corresponding table. Built-in rules use `flag`, a 60-second window and a
+300-second debounce. Set `action` and `hold_secs` in the same table to override them.
+
+| Table | Matches | Count |
+| --- | --- | --- |
+| `[log_pack.authentication]` | Waiting for authentication | 1 |
+| `[log_pack.login_loop]` | Login requests and prompts to open a URL | 3 |
+| `[log_pack.quota]` | Quota, HTTP 429 or rate-limit text | 1 |
+| `[log_pack.stuck_prompt]` | Waiting for input, prompt timeout or a request to press Enter | 1 |
+
+Items and ledger records show `log:<app-id>:<line-sequence>:<capture-ms>` evidence IDs.
+Only the private `log-evidence.jsonl` file stores snippets. It retains a fixed diagnostic
+phrase when recognized and redacts the rest of each line, including control characters
+and newlines. Snippets have a 120-character limit. The file rotates at 256 KiB and keeps
+one previous segment. Live delivery is best effort and may omit lines under load.
+
 ## Commands
 
 All commands support the global `--json` flag.

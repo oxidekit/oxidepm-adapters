@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::delta::Policy;
+use crate::rules::logpat::{PackConfig, PackRule, RuleConfig};
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -15,6 +16,8 @@ pub struct Config {
     pub rate_limit_secs: u32,
     pub value_step: u64,
     pub rules: Rules,
+    pub log_rules: Vec<RuleConfig>,
+    pub log_pack: BTreeMap<PackRule, PackConfig>,
 }
 
 impl Default for Config {
@@ -25,6 +28,8 @@ impl Default for Config {
             rate_limit_secs: 300,
             value_step: 1,
             rules: Rules::default(),
+            log_rules: Vec::new(),
+            log_pack: BTreeMap::new(),
         }
     }
 }

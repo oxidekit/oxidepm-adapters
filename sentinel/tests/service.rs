@@ -1,40 +1,26 @@
 use std::fs;
 
 use oxidepm_core::{AppSpec, Runtime};
-use oxidepm_runtime_testkit::{wait_for, Adapter, Env};
+use oxidepm_runtime_testkit::{wait_for, Env};
 use serde_json::{json, Value};
+
+mod support;
+
+use support::{install, result};
 
 const CONFIG: &str = "poll_interval_secs = 60\ndebounce_ms = 100\nrate_limit_secs = 0\n";
 
 fn setup() -> (Env, String) {
-    setup_with_config(CONFIG)
+    install(CONFIG)
 }
 
-fn setup_with_config(config: &str) -> (Env, String) {
-    let env = Env::bare(&[]);
-    let adapter = Adapter::new(
-        env!("CARGO_MANIFEST_DIR"),
-        env!("CARGO_BIN_EXE_oxidepm-sentinel"),
-    );
-    let package = adapter.package();
-    let archive = env.dir.path().join("sentinel.tar.gz");
-    fs::write(&archive, package.archive).unwrap();
-    let imported = env.cli_raw(&[
-        "adapter",
-        "import",
-        archive.to_str().unwrap(),
-        "--sha256",
-        &package.archive_sha,
-    ]);
-    assert_eq!(imported.code, 0, "{}", imported.all());
-    let path = env.adapter_state_dir("sentinel");
-    fs::write(path.join("config.toml"), config).unwrap();
-    (env, package.fingerprint)
+fn enable(env: &Env, fingerprint: &str) -> bool {
+    support::enable(env, fingerprint, &[])
 }
 
 #[test]
 fn a_running_app_past_its_output_threshold_has_one_stuck_item() {
-    let (env, fingerprint) = setup_with_config("poll_interval_secs = 1\ndebounce_ms = 0\n");
+    let (env, fingerprint) = install("poll_interval_secs = 1\ndebounce_ms = 0\n");
     if !enable(&env, &fingerprint) {
         return;
     }
@@ -81,7 +67,7 @@ fn host_probes_report_load_swap_disk_space_and_unavailable_readings() {
          [rules.disk.mounts.\"/\"]\nthreshold = 9223372036854775807\n[rules.disk.mounts.\"{}\"]\n",
         missing.display()
     );
-    let (env, fingerprint) = setup_with_config(&config);
+    let (env, fingerprint) = install(&config);
     if !enable(&env, &fingerprint) {
         return;
     }
@@ -120,39 +106,6 @@ fn host_probes_report_load_swap_disk_space_and_unavailable_readings() {
     );
 }
 
-fn enable(env: &Env, fingerprint: &str) -> bool {
-    let grant = env.rpc(json!({"type": "daemon_status"}));
-    let unix_enforced = grant["sandbox"]["landlock_unix_connect"].as_bool().unwrap();
-    let run = env.cli_raw(&["adapter", "enable", "sentinel", "--accept", fingerprint]);
-    if !unix_enforced {
-        assert_ne!(run.code, 0, "{}", run.all());
-        assert!(
-            run.all()
-                .contains("requires the sandbox to enforce network"),
-            "{}",
-            run.all()
-        );
-        return false;
-    }
-    assert_eq!(run.code, 0, "{}\n{}", run.all(), env.daemon_stderr());
-    assert!(
-        wait_for(15, || {
-            result(env, &["status"]).is_some_and(|value| value["source"] == "ready")
-        }),
-        "Sentinel did not get its first snapshot: {}\n{}",
-        env.cli_raw(&["sentinel", "status"]).all(),
-        env.daemon_stderr()
-    );
-    true
-}
-
-fn result(env: &Env, args: &[&str]) -> Option<Value> {
-    let mut command = vec!["--json", "sentinel"];
-    command.extend_from_slice(args);
-    let run = env.cli_raw(&command);
-    (run.code == 0).then(|| serde_json::from_str::<Value>(&run.stdout).unwrap()["result"].clone())
-}
-
 #[test]
 fn live_log_access_is_listed_and_requires_consent() {
     let (env, fingerprint) = setup();
@@ -164,16 +117,77 @@ fn live_log_access_is_listed_and_requires_consent() {
 }
 
 fn start_app(env: &Env, name: &str, script: &str, opted_in: bool) {
+    start_app_with_options(env, name, script, opted_in.then(|| json!({})));
+}
+
+fn start_app_with_options(env: &Env, name: &str, script: &str, options: Option<Value>) {
     let mut spec = AppSpec::new(name.into(), Runtime::CMD, "/bin/sh".into(), env.project());
     spec.args = vec!["-c".into(), script.into()];
     spec.restart_policy.max_restarts = 1;
     spec.restart_policy.restart_delay_ms = 20;
     spec.restart_policy.max_restart_delay_ms = 50;
-    if opted_in {
-        spec.adapters.insert("sentinel".into(), json!({}));
+    if let Some(options) = options {
+        spec.adapters.insert("sentinel".into(), options);
     }
     let started = env.rpc(json!({"type": "start", "spec": spec}));
     assert_eq!(started["type"], "started", "{started}");
+}
+
+#[test]
+fn a_log_rule_holds_only_the_app_that_opted_in_to_logs() {
+    let (env, fingerprint) = install(
+        "[[log_rules]]\nname = 'queue'\nliteral = 'queue is full'\n\
+         apps = ['subscribed', 'not-subscribed']\ncount = 1\nwindow_secs = 60\n\
+         action = 'hold'\nhold_secs = 30\n",
+    );
+    if !enable(&env, &fingerprint) {
+        return;
+    }
+    let script = "printf '%s\\n' 'queue is full'; exec sleep 60";
+    start_app(&env, "not-subscribed", script, true);
+    assert!(wait_for(5, || env
+        .app_log("not-subscribed", "out")
+        .contains("queue is full")));
+    start_app_with_options(&env, "subscribed", script, Some(json!({"log_stream":true})));
+    assert!(
+        wait_for(10, || result(&env, &["items"]).is_some_and(|items| {
+            items.as_array().unwrap().iter().any(|item| {
+                item["kind"] == "log_pattern:queue"
+                    && item["detail"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Hold set until "))
+            })
+        })),
+        "{}\n{}",
+        env.cli_raw(&["sentinel", "items"]).all(),
+        env.daemon_stderr()
+    );
+    let items = result(&env, &["items"]).unwrap();
+    let items: Vec<_> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "log_pattern:queue")
+        .collect();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["label"], "subscribed");
+    assert!(items[0]["evidence_ids"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("log:"));
+    let snapshot = env.rpc(json!({"type":"status_snapshot"}));
+    for app in snapshot["apps"].as_array().unwrap() {
+        assert_eq!(app["state"], "running", "{snapshot}");
+        if app["name"] == "subscribed" {
+            assert_eq!(
+                app["hold_reason"], "Sentinel log rule matched",
+                "{snapshot}"
+            );
+            assert!(app["hold_until"].is_string(), "{snapshot}");
+        } else {
+            assert!(app["hold_reason"].is_null(), "{snapshot}");
+        }
+    }
 }
 
 fn wait_for_crash_loop(env: &Env, name: &str) {

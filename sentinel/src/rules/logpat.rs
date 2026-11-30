@@ -1,0 +1,350 @@
+//! Evaluate bounded live log batches. Only evidence records carry snippets.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
+
+use oxidepm_adapter_proto::messages::{EventParams, LogBatchData, LogLine};
+use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::config::Config;
+use crate::delta::{Engine, Key, Policy, Reading, Sample, Severity, Subject, Timed};
+use crate::store::LogEvidence;
+
+const MAX_LINE_BYTES: usize = 1024;
+const MAX_RULES: usize = 32;
+const MAX_APPS: usize = 32;
+const MAX_HITS: usize = 32;
+pub const MAX_HOLD_SECS: u64 = 86_400;
+
+const AUTHENTICATION: &str = r"(?i)\bwaiting for authentication\b";
+const LOGIN: &str = r"(?i)\b(?:please log in|log in at|open (?:this|the following) url)\b";
+const QUOTA: &str = r"(?i)\b(?:quota|429|rate[ -]limit(?:ed)?)\b";
+const PROMPT: &str =
+    r"(?i)\b(?:waiting for input|prompt (?:stuck|timed out)|press enter to continue)\b";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    #[default]
+    Flag,
+    Notify,
+    Hold,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleConfig {
+    name: String,
+    literal: Option<String>,
+    regex: Option<String>,
+    apps: BTreeSet<String>,
+    window_secs: u64,
+    count: usize,
+    #[serde(default)]
+    debounce_secs: u64,
+    action: Action,
+    #[serde(default = "default_hold_secs")]
+    hold_secs: u64,
+}
+
+fn default_hold_secs() -> u64 {
+    300
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum PackRule {
+    Authentication,
+    LoginLoop,
+    Quota,
+    StuckPrompt,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackConfig {
+    enabled: bool,
+    apps: BTreeSet<String>,
+    action: Action,
+    hold_secs: u64,
+}
+
+impl Default for PackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            apps: BTreeSet::new(),
+            action: Action::Flag,
+            hold_secs: default_hold_secs(),
+        }
+    }
+}
+
+impl PackRule {
+    fn rule(self, config: &PackConfig) -> RuleConfig {
+        let (name, regex, count) = match self {
+            Self::Authentication => ("authentication", AUTHENTICATION, 1),
+            Self::LoginLoop => ("login-loop", LOGIN, 3),
+            Self::Quota => ("quota", QUOTA, 1),
+            Self::StuckPrompt => ("stuck-prompt", PROMPT, 1),
+        };
+        RuleConfig {
+            name: name.into(),
+            literal: None,
+            regex: Some(regex.into()),
+            apps: config.apps.clone(),
+            window_secs: 60,
+            count,
+            debounce_secs: 300,
+            action: config.action,
+            hold_secs: config.hold_secs,
+        }
+    }
+}
+
+enum Pattern {
+    Literal(String),
+    Regex(Regex),
+}
+
+impl Pattern {
+    fn compile(rule: &RuleConfig) -> io::Result<Self> {
+        match (&rule.literal, &rule.regex) {
+            (Some(text), None) if (1..=512).contains(&text.len()) => {
+                Ok(Self::Literal(text.clone()))
+            }
+            (None, Some(text)) if (1..=512).contains(&text.len()) => RegexBuilder::new(text)
+                .nest_limit(32)
+                .size_limit(128 * 1024)
+                .dfa_size_limit(64 * 1024)
+                .build()
+                .map(Self::Regex)
+                .map_err(io::Error::other),
+            _ => Err(io::Error::other(
+                "set one literal or regex of 1 to 512 bytes",
+            )),
+        }
+    }
+
+    fn matches(&self, line: &str) -> bool {
+        match self {
+            Self::Literal(text) => line.contains(text),
+            Self::Regex(regex) => regex.is_match(line),
+        }
+    }
+}
+
+struct Rule {
+    kind: String,
+    pattern: Pattern,
+    apps: BTreeSet<String>,
+    window_ms: u64,
+    cooldown_ms: u64,
+    count: usize,
+    action: Action,
+    hold_secs: u64,
+    progress: BTreeMap<String, Progress>,
+}
+
+#[derive(Default)]
+struct Progress {
+    app: u32,
+    hits: VecDeque<LogEvidence>,
+    next_report_at: u64,
+    last_seq: u64,
+}
+
+impl Rule {
+    fn new(config: &RuleConfig) -> io::Result<Self> {
+        if !(1..=48).contains(&config.name.len())
+            || !config.name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+            })
+        {
+            return Err(io::Error::other(
+                "log rule names must contain 1 to 48 lowercase ASCII letters, digits, hyphens or underscores",
+            ));
+        }
+        if !(1..=MAX_APPS).contains(&config.apps.len())
+            || config.apps.iter().any(|app| app.trim().is_empty())
+        {
+            return Err(io::Error::other(format!(
+                "log rule {} needs 1 to {MAX_APPS} app names",
+                config.name
+            )));
+        }
+        if !(1..=MAX_HITS).contains(&config.count)
+            || !(1..=86_400).contains(&config.window_secs)
+            || config.debounce_secs > 86_400
+            || !(1..=MAX_HOLD_SECS).contains(&config.hold_secs)
+        {
+            return Err(io::Error::other(format!(
+                "log rule {} has a count or duration outside the supported range",
+                config.name
+            )));
+        }
+
+        Ok(Self {
+            kind: format!("log_pattern:{}", config.name),
+            pattern: Pattern::compile(config)
+                .map_err(|error| io::Error::other(format!("log rule {}: {error}", config.name)))?,
+            apps: config.apps.clone(),
+            window_ms: config.window_secs * 1000,
+            cooldown_ms: config.window_secs.max(config.debounce_secs) * 1000,
+            count: config.count,
+            action: config.action,
+            hold_secs: config.hold_secs,
+            progress: BTreeMap::new(),
+        })
+    }
+
+    fn prune(&mut self, now: u64) {
+        let start = now.saturating_sub(self.window_ms);
+        self.progress.retain(|_, progress| {
+            progress.hits.retain(|line| line.captured_ms >= start);
+            !progress.hits.is_empty() || progress.next_report_at > now
+        });
+    }
+
+    fn observe(&mut self, app: u32, label: &str, line: &LogLine, now: u64) -> Option<LogMatch> {
+        let captured_ms = u64::try_from(line.ts.timestamp_millis()).ok()?;
+        if captured_ms > now
+            || now - captured_ms > self.window_ms
+            || !self.pattern.matches(&line.line)
+        {
+            return None;
+        }
+        let progress = self.progress.entry(label.into()).or_default();
+        if progress.app != app {
+            *progress = Progress {
+                app,
+                ..Progress::default()
+            };
+        }
+        if line.seq <= progress.last_seq || captured_ms < progress.next_report_at {
+            return None;
+        }
+        progress.last_seq = line.seq;
+        progress
+            .hits
+            .push_back(LogEvidence::new(app, line, captured_ms));
+        if progress.hits.len() < self.count {
+            return None;
+        }
+        progress.next_report_at = now.saturating_add(self.cooldown_ms);
+        Some(LogMatch {
+            key: Key {
+                kind: self.kind.clone(),
+                subject: Subject::App(app),
+            },
+            label: label.into(),
+            expires_at: now.saturating_add(self.window_ms),
+            evidence: progress.hits.drain(..).collect(),
+            action: self.action,
+            hold_secs: self.hold_secs,
+        })
+    }
+}
+
+pub struct LogRules(Vec<Rule>);
+
+impl LogRules {
+    pub fn new(config: &Config) -> io::Result<Self> {
+        if config.log_rules.len() > MAX_RULES {
+            return Err(io::Error::other(format!(
+                "at most {MAX_RULES} custom log rules are supported"
+            )));
+        }
+        let pack = config
+            .log_pack
+            .iter()
+            .filter(|(_, value)| value.enabled)
+            .map(|(name, value)| name.rule(value));
+        let mut names = BTreeSet::new();
+        let rules = config
+            .log_rules
+            .iter()
+            .chain(pack.collect::<Vec<_>>().iter())
+            .map(|rule| {
+                if !names.insert(rule.name.clone()) {
+                    return Err(io::Error::other(format!(
+                        "duplicate log rule {}",
+                        rule.name
+                    )));
+                }
+                Rule::new(rule)
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self(rules))
+    }
+
+    pub fn batch(&mut self, event: EventParams, now: u64) -> Vec<LogMatch> {
+        let Some(app) = event
+            .app
+            .filter(|_| event.family == "log" && event.kind == "lines")
+        else {
+            return Vec::new();
+        };
+        if !self.0.iter().any(|rule| rule.apps.contains(&app.name)) {
+            return Vec::new();
+        }
+        if event
+            .data
+            .get("lines")
+            .and_then(Value::as_array)
+            .is_none_or(|lines| lines.len() > 16)
+        {
+            return Vec::new();
+        }
+        let Ok(batch) = serde_json::from_value::<LogBatchData>(Value::Object(event.data)) else {
+            return Vec::new();
+        };
+        let mut matches = Vec::new();
+        for rule in &mut self.0 {
+            rule.prune(now);
+            if rule.apps.contains(&app.name) {
+                matches.extend(
+                    batch
+                        .lines
+                        .iter()
+                        .filter(|line| line.untrusted && line.line.len() <= MAX_LINE_BYTES)
+                        .filter_map(|line| rule.observe(app.id, &app.name, line, now)),
+                );
+            }
+        }
+        matches
+    }
+}
+
+pub struct LogMatch {
+    pub key: Key,
+    label: String,
+    pub expires_at: u64,
+    pub evidence: Vec<LogEvidence>,
+    pub action: Action,
+    pub hold_secs: u64,
+}
+
+impl LogMatch {
+    pub fn observe(&self, engine: &mut Engine, now: u64, policy: Policy, detail: Option<String>) {
+        let sample = Sample {
+            label: super::clean(&self.label),
+            severity: Severity::Warning,
+            value: Reading::Value(self.evidence.len() as u64),
+            evidence_ids: self.evidence.iter().map(|line| line.id.clone()).collect(),
+            detail,
+        };
+        engine.observe_timed(
+            self.key.clone(),
+            sample,
+            now,
+            policy,
+            Timed {
+                expires_at: self.expires_at,
+                notify: self.action == Action::Notify,
+            },
+        );
+    }
+}

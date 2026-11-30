@@ -10,20 +10,25 @@ use async_trait::async_trait;
 use oxidepm_adapter_proto::messages::{EventParams, InitializeParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{Host, Output, Service};
 use oxidepm_adapter_sentinel::config::Config;
+use oxidepm_adapter_sentinel::delta::Subject;
 use oxidepm_adapter_sentinel::probes::Linux;
+use oxidepm_adapter_sentinel::rules::logpat::{Action, LogMatch, LogRules};
 use oxidepm_adapter_sentinel::rules::{self, heartbeat, AppPoll};
 use oxidepm_adapter_sentinel::store::Store;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::verbs::{Command, Reply, Source};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const LOG_QUEUE: usize = 64;
+const MAX_LOG_ACTIONS: usize = 8;
 
 pub struct Sentinel {
     input: mpsc::Sender<Input>,
+    logs: mpsc::Sender<EventParams>,
     task: Mutex<Option<JoinHandle<()>>>,
     stopped: Arc<Mutex<String>>,
 }
@@ -44,10 +49,11 @@ impl Sentinel {
             .unwrap_or(1024)
             .clamp(1, 1024);
         let (input, rx) = mpsc::channel(capacity);
+        let (logs, log_rx) = mpsc::channel(LOG_QUEUE);
         let stopped = Arc::new(Mutex::new("Sentinel is stopping".into()));
         let error = Arc::clone(&stopped);
         let task = tokio::spawn(async move {
-            if let Err(problem) = run(&path, host, rx).await {
+            if let Err(problem) = run(&path, host, rx, log_rx).await {
                 let message = format!("Sentinel could not use its state: {problem}");
                 eprintln!("{message}");
                 *error.lock().expect("Sentinel error lock") = message;
@@ -55,6 +61,7 @@ impl Sentinel {
         });
         Self {
             input,
+            logs,
             task: Mutex::new(Some(task)),
             stopped,
         }
@@ -64,7 +71,9 @@ impl Sentinel {
 #[async_trait]
 impl Service for Sentinel {
     async fn event(self: Arc<Self>, event: EventParams) {
-        if event.family == "lifecycle" && event.app.is_some() {
+        if event.family == "log" {
+            let _ = self.logs.try_send(event);
+        } else if event.family == "lifecycle" && event.app.is_some() {
             // Preserve per-app options carried by lifecycle events.
             let _ = self
                 .input
@@ -104,8 +113,16 @@ impl Service for Sentinel {
     }
 }
 
-async fn run(path: &Path, host: Host, mut input: mpsc::Receiver<Input>) -> io::Result<()> {
+async fn run(
+    path: &Path,
+    host: Host,
+    mut input: mpsc::Receiver<Input>,
+    mut logs: mpsc::Receiver<EventParams>,
+) -> io::Result<()> {
     let config = Config::load(path)?;
+    let mut log_rules = LogRules::new(&config)?;
+    let mut log_actions = JoinSet::<(u32, LogMatch, String)>::new();
+    let mut hold_pending = BTreeSet::new();
     let mut store = Store::open(path)?;
     let policy = config.policy();
     let mut source = Source::Waiting;
@@ -183,6 +200,37 @@ async fn run(path: &Path, host: Host, mut input: mpsc::Receiver<Input>) -> io::R
                 tokio::time::sleep(Duration::from_millis(remaining)).await;
             }, if deadline.is_some() && !matches!(source, Source::Waiting) => {
                 store.update(now_ms(), policy, |_| ())?;
+            }
+            Some(done) = log_actions.join_next(), if !log_actions.is_empty() => {
+                let (app, hit, detail) = done.map_err(io::Error::other)?;
+                hold_pending.remove(&app);
+                let now = now_ms();
+                store.update(now, policy, |engine| hit.observe(engine, now, policy, Some(detail)))?;
+            }
+            Some(event) = logs.recv() => {
+                let now = now_ms();
+                let hits = log_rules.batch(event, now);
+                store.write_log_evidence(hits.iter().flat_map(|hit| &hit.evidence))?;
+                for mut hit in hits {
+                    let Subject::App(app) = hit.key.subject else { continue };
+                    if request.is_some() {
+                        changed_during_poll.insert(app);
+                    }
+                    let start = hit.action == Action::Hold && hold_pending.len() < MAX_LOG_ACTIONS
+                        && hold_pending.insert(app);
+                    let detail = match hit.action {
+                        Action::Hold if start => {
+                            hit.expires_at = hit.expires_at.max(now + 6_000);
+                            Some("Requesting app hold".into())
+                        }
+                        Action::Hold => Some("App hold request could not be queued".into()),
+                        _ => None,
+                    };
+                    store.update(now, policy, |engine| hit.observe(engine, now, policy, detail))?;
+                    if start {
+                        log_actions.spawn(crate::log_action::hold(host.clone(), hit));
+                    }
+                }
             }
         }
     }
