@@ -59,7 +59,7 @@ fn undo_appends_and_restores_the_previous_row() {
     assert!(all.starts_with(&prefix));
     let previous_line = prefix
         .split_inclusive(|byte| *byte == b'\n')
-        .last()
+        .next_back()
         .unwrap();
     let undo: serde_json::Value = serde_json::from_slice(&all[prefix.len()..]).unwrap();
     assert_eq!(
