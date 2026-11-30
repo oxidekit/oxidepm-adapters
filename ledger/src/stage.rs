@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::deps::check_stage_closable;
 use crate::files::invalid;
 use crate::lock::is_human;
 use crate::{Record, Snapshot, Store};
@@ -150,6 +151,7 @@ impl Binding {
         if rows.peek().is_none() {
             return Err(input("the stage has no rows in this ledger"));
         }
+        check_stage_closable(snapshot, stage)?;
         let mut hasher = Sha256::new();
         serde_json::to_writer(&mut hasher, &(name, stage, snapshot.road_version))?;
         for row in rows {

@@ -5,6 +5,7 @@ use std::path::Path;
 use oxidepm_adapter_ledger::decisions::{no_decision, number_arg, DecisionStatus, DecisionView};
 use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceLink};
 use oxidepm_adapter_ledger::lint::removed_decisions;
+use oxidepm_adapter_ledger::roads::RoadRequest;
 use oxidepm_adapter_ledger::stage::StageApprovals;
 use oxidepm_adapter_ledger::stale;
 use oxidepm_adapter_ledger::{Change, Operation, RowState, Store};
@@ -18,6 +19,8 @@ const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     stale [NAME] [--after LEDGER/ROW]\n\
     stage request NAME STAGE\n\
     stage sign-off NAME STAGE APPROVAL_ID\n\
+    road new NAME --reason TEXT [--rows ROWS_JSON]\n\
+    road undo NAME\n\
     add NAME ROW_JSON\n\
     set NAME ROW_JSON\n\
     undo NAME ID [--evidence LINK_JSON]\n\
@@ -59,6 +62,9 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
     }
     if let ["stale", rest @ ..] = args.as_slice() {
         return stale_rows(state, rest);
+    }
+    if let ["road", rest @ ..] = args.as_slice() {
+        return road(state, rest, dry_run, actor);
     }
     if let ["stage", rest @ ..] = args.as_slice() {
         return stage(
@@ -145,6 +151,57 @@ fn stage(state: &Path, approvals: &StageApprovals<'_>, args: &[&str]) -> io::Res
         }
         _ => Err(usage()),
     }
+}
+
+fn road(state: &Path, args: &[&str], dry_run: bool, actor: &ActorView) -> io::Result<Reply> {
+    let (name, record) = match args {
+        ["new", name, options @ ..] => {
+            let mut request = RoadRequest::default();
+            let mut reason = None;
+            let (pairs, remainder) = options.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return Err(usage());
+            }
+            for &[option, value] in pairs {
+                match option {
+                    "--reason" if reason.is_none() => reason = Some(value),
+                    "--rows" if request.rows.is_none() => {
+                        request.rows = Some(parse_json(value, "rows")?);
+                    }
+                    _ => return Err(usage()),
+                }
+            }
+            request.reason = reason
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a new road requires --reason TEXT",
+                    )
+                })?
+                .into();
+            (
+                *name,
+                Store::open(state, name)?.road_new(request, dry_run, actor)?,
+            )
+        }
+        ["undo", name] => (*name, Store::open(state, name)?.road_undo(dry_run, actor)?),
+        _ => return Err(usage()),
+    };
+    let road = record.entry.road.as_ref().expect("road record");
+    let verb = if record.entry.operation == Operation::RoadNew {
+        "start road"
+    } else {
+        "undo road creation, back to road"
+    };
+    let action = if dry_run { "would" } else { "did" };
+    let text = format!(
+        "{name}: {action} {verb} {}: {}% to {}%.\n",
+        road.to_version, road.before_percent, road.after_percent
+    );
+    Ok(Reply::ok(
+        text,
+        json!({"name": name, "dry_run": dry_run, "record": record}),
+    ))
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(input: &str, label: &str) -> io::Result<T> {
@@ -316,6 +373,21 @@ fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
         "{name}: {progress}% complete (road {})\n",
         snapshot.road_version
     );
+    let jump = ledger.road_jump();
+    if let Some(jump) = &jump {
+        let reason: String = jump
+            .reason
+            .chars()
+            .flat_map(char::escape_debug)
+            .take(200)
+            .collect();
+        writeln!(
+            text,
+            "Road {} started: {}% to {}% ({reason}), approved by {}",
+            jump.road_version, jump.before_percent, jump.after_percent, jump.approved_by
+        )
+        .expect("write to string");
+    }
     let now = stale::now_ms();
     let mut stale_rows = Vec::new();
     for row in &rows {
@@ -364,7 +436,7 @@ fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
         text,
         json!({
             "name": name, "road_version": snapshot.road_version, "percent": progress,
-            "rows": rows, "stale_rows": stale_rows, "next_after": next_after
+            "road_jump": jump, "rows": rows, "stale_rows": stale_rows, "next_after": next_after
         }),
     ))
 }
@@ -418,6 +490,19 @@ fn history(store: &Store, name: &str, after: u64) -> io::Result<Reply> {
                 entry.sequence,
                 sign_off.stage.escape_debug(),
                 sign_off.approval_id,
+            )
+            .expect("write to string");
+            continue;
+        }
+        if let Some(road) = &entry.road {
+            writeln!(
+                text,
+                "#{}  {}  road {}: {}% to {}%",
+                entry.sequence,
+                operation(entry.operation),
+                road.to_version,
+                road.before_percent,
+                road.after_percent,
             )
             .expect("write to string");
             continue;
@@ -476,6 +561,8 @@ fn operation(op: Operation) -> &'static str {
         Operation::Set => "set",
         Operation::Undo => "undo",
         Operation::SignOff => "sign-off",
+        Operation::RoadNew => "road-new",
+        Operation::RoadUndo => "road-undo",
     }
 }
 

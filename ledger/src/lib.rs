@@ -1,11 +1,13 @@
 //! Roadmap rows, weighted progress and an append-only journal.
 
 pub mod decisions;
+mod deps;
 pub mod evidence;
 mod files;
 mod journal;
 pub mod lint;
 mod lock;
+pub mod roads;
 mod row;
 pub mod stage;
 pub mod stale;

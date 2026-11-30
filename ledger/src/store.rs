@@ -8,10 +8,12 @@ use std::path::{Path, PathBuf};
 use oxidepm_adapter_proto::messages::ActorView;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::deps::check_acyclic;
 use crate::evidence::{validate_move, Evidence, EvidenceLink};
 use crate::files::{invalid, open_private, private_dir, write_atomic};
 use crate::journal::{hash, Journal};
 use crate::lock::check_locked;
+use crate::roads::RoadRecord;
 use crate::row::check_id;
 use crate::stage::StageSignOff;
 use crate::stale::{is_stale, moved, now_ms, StaleRow, DEFAULT_STALE_AFTER_DAYS};
@@ -51,6 +53,8 @@ pub enum Operation {
     Set,
     Undo,
     SignOff,
+    RoadNew,
+    RoadUndo,
 }
 
 pub enum Change {
@@ -99,6 +103,8 @@ pub struct Entry {
     pub moved_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_sign_off: Option<StageSignOff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub road: Option<RoadRecord>,
 }
 
 pub type Record = crate::journal::Record<Entry>;
@@ -115,8 +121,10 @@ struct Road {
 pub struct Ledger {
     pub snapshot: Snapshot,
     pub records: Vec<Record>,
-    active_changes: BTreeMap<String, Vec<usize>>,
-    last_moves: BTreeMap<String, u64>,
+    pub(crate) active_changes: BTreeMap<String, Vec<usize>>,
+    pub(crate) last_moves: BTreeMap<String, u64>,
+    pub(crate) road_stack: Vec<(BTreeMap<String, Vec<usize>>, BTreeMap<String, u64>)>,
+    pub(crate) road_jumps: Vec<usize>,
 }
 
 impl Ledger {
@@ -133,6 +141,8 @@ impl Ledger {
             records: Vec::new(),
             active_changes: BTreeMap::new(),
             last_moves: BTreeMap::new(),
+            road_stack: Vec::new(),
+            road_jumps: Vec::new(),
         }
     }
 
@@ -156,14 +166,14 @@ impl Ledger {
         Ok(&self.records[*index].entry.before)
     }
 
-    fn next_sequence(&self) -> io::Result<u64> {
+    pub(crate) fn next_sequence(&self) -> io::Result<u64> {
         self.snapshot
             .history_len
             .checked_add(1)
             .ok_or_else(|| invalid("history sequence exhausted"))
     }
 
-    fn apply(&mut self, record: Record, line: &[u8]) -> io::Result<()> {
+    pub(crate) fn apply(&mut self, record: Record, line: &[u8]) -> io::Result<()> {
         let entry = &record.entry;
         if Some(entry.sequence) != self.snapshot.history_len.checked_add(1)
             || entry.previous_sha256 != self.snapshot.history_sha256
@@ -180,9 +190,12 @@ impl Ledger {
                         && entry.after.is_none()
                         && entry.evidence.is_none()
                         && entry.moved_at.is_none()
+                        && entry.road.is_none()
                 })
                 .ok_or_else(|| invalid("invalid stage history entry"))?;
             sign_off.validate()?;
+        } else if matches!(entry.operation, Operation::RoadNew | Operation::RoadUndo) {
+            self.apply_road(entry)?;
         } else {
             self.apply_row(entry)?;
         }
@@ -195,6 +208,9 @@ impl Ledger {
     fn apply_row(&mut self, entry: &Entry) -> io::Result<()> {
         if entry.stage_sign_off.is_some() {
             return Err(invalid("a row change cannot contain a stage sign-off"));
+        }
+        if entry.road.is_some() {
+            return Err(invalid("a row change cannot contain a road record"));
         }
         let id = &entry.row_id;
         if self.snapshot.rows.get(id) != entry.before.as_ref() {
@@ -327,6 +343,9 @@ impl Store {
             }
             _ => {}
         }
+        if let (Operation::Add | Operation::Set, Some(row)) = (operation, &after) {
+            check_acyclic(&ledger.snapshot.rows, Some(row))?;
+        }
         self.verify_evidence(
             after
                 .iter_mut()
@@ -357,6 +376,7 @@ impl Store {
             after,
             evidence,
             stage_sign_off: None,
+            road: None,
         })?;
         if dry_run {
             ledger.apply(record.clone(), &record.line()?)?;
@@ -386,12 +406,13 @@ impl Store {
             evidence: None,
             moved_at: None,
             stage_sign_off: Some(sign_off),
+            road: None,
         })?;
         self.append(&mut ledger, &record)?;
         Ok(record)
     }
 
-    fn append(&self, ledger: &mut Ledger, record: &Record) -> io::Result<()> {
+    pub(crate) fn append(&self, ledger: &mut Ledger, record: &Record) -> io::Result<()> {
         let line = record.line()?;
         ledger.apply(record.clone(), &line)?;
         self.ensure_initial_road()?;
@@ -453,7 +474,7 @@ impl Store {
         }
     }
 
-    fn replay(&self, recover: bool) -> io::Result<Ledger> {
+    pub(crate) fn replay(&self, recover: bool) -> io::Result<Ledger> {
         let road = self.road()?;
         let mut ledger = Ledger::new(road.unwrap_or(INITIAL_ROAD));
         let journal = self.journal();
@@ -471,7 +492,7 @@ impl Store {
             return Ok(());
         };
         let current = &ledger.snapshot;
-        if saved.schema_version != SCHEMA_VERSION || saved.road_version != current.road_version {
+        if saved.schema_version != SCHEMA_VERSION {
             return Err(invalid("unsupported snapshot version"));
         }
         if saved.history_len > current.history_len {
