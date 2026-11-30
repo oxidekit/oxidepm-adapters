@@ -1,6 +1,7 @@
 # Guard
 
-Guard is a Linux service adapter that monitors machine resources.
+Guard is a Linux service adapter that monitors machine resources and applies
+launch holds by tag.
 
 - `oxidepm guard status` prints a JSON object with `schema_version` set to 2.
   It includes the combined `state`, a `metrics` object keyed by metric name,
@@ -11,8 +12,7 @@ Guard is a Linux service adapter that monitors machine resources.
 - `oxidepm guard gate` prints one pool name and slot count per line. With
   `--json`, the CLI returns the counts under `result.slots`.
 
-The `ledger`, `space`, `hold`, and `yield` subcommands are declared and
-return an unavailable message.
+The `ledger`, `space`, and `yield` subcommands return an unavailable message.
 
 ## Configuration
 
@@ -24,6 +24,7 @@ stderr log at `$OXIDEPM_HOME/adapter-logs/guard/stderr.log`.
 ```toml
 protected_paths = ["/srv/build/evidence"]
 sample_interval_seconds = 10
+hold_sync_interval_ms = 500
 minimum_dwell_seconds = 30
 release_spacing_seconds = 30
 
@@ -51,6 +52,7 @@ freeze_slots = 0
 | Key | Accepted values | Default |
 | --- | --- | --- |
 | `sample_interval_seconds` | Positive integer seconds | 10 |
+| `hold_sync_interval_ms` | Positive integer milliseconds between hold checks | 500 |
 | `minimum_dwell_seconds` | Positive integer seconds | 30 |
 | `release_spacing_seconds` | Positive integer seconds | 30 |
 | `floors.load_1m_max` | Finite positive one-minute load threshold | Unset |
@@ -180,14 +182,72 @@ and a reason naming the metric, value, and rule. Guard keeps the latest 64
 changes in chronological order in both the state file and `status`.
 Guard publishes counts for callers to consume through `gate`.
 
+## Holds
+
+`oxidepm guard hold add` creates a rule for an exact tag. Use a short reason
+and a future RFC 3339 timestamp. Guard records the person identified by the
+daemon and stores the deadline in UTC.
+
+```sh
+oxidepm guard hold add agent:build --reason 'Build maintenance' --until 2030-06-01T12:00:00Z
+oxidepm guard hold list
+oxidepm guard hold lift agent:build
+```
+
+`hold lift` removes all active rules for that tag. Add `--dry-run` before
+`guard` to preview an addition or lift. When several rules match an app,
+Guard uses the one with the latest expiry. The most recently added rule
+wins a tie.
+
+Guard matches registered apps by their OxidePM tags and the tags assigned
+by app name in Guard's `[tags]` configuration. It checks after lifecycle
+events and at the configured interval, at most once every 50 milliseconds.
+For clusters, the hold applies to the parent and its instances. Guard sets
+daemon holds with the rule's reason and deadlines of at most 24 hours. It
+renews them while the rule remains active and clears its own holds when
+they are no longer needed. The daemon honours already committed holds
+until they are cleared or expire, even if Guard is down. It may take
+longer to apply or lift a large batch because the daemon limits the rate
+of app hold changes.
+
+The daemon checks committed holds before launching apps. A held start waits
+until release or expiry. Holds never stop running processes. If an app is
+created and started in one command before Guard sees it, that first start
+can proceed. Callers that need a first-start check can consult slot counts
+with `oxidepm guard gate` or use a wrapper that checks the intended tags
+against `oxidepm guard hold list` before starting the app.
+
+`oxidepm status --json` shows an app's effective `hold_reason` and
+`hold_until`. `oxidepm guard status` reports `active_holds`, `app_holds`
+keyed by app ID, any `hold_issues`, and `hold_sync_error`. `oxidepm guard
+explain` includes the rules, applied holds, and any conflicts. When an app
+already has a hold from a person or another adapter, Guard leaves it in
+place and reports the conflict. Keep reasons free of secrets.
+
+### Admission consent
+
+Enable Guard with the fingerprint shown by `oxidepm adapter info guard`.
+The grant requires OxidePM 0.5.0-rc.3 or later. It grants Guard read access
+and the ability to set or clear holds on opted-in, unprotected apps. An app
+opts in by declaring `adapters.guard` in its app configuration. The daemon
+checks ownership on each hold change and sends Guard lifecycle events for
+opted-in apps. The grant gives Guard no authority to start, stop, restart,
+or delete apps.
+
+Only people can add or lift Guard hold rules. The daemon refuses AI calls
+to adapter verbs when the adapter has admission access. Allowing an AI to
+set holds for its own tag requires a future daemon path.
+
 ## State
 
 Guard creates `state.json` alongside `config.toml` with owner-only permissions.
 Version 2 stores the last combined state, metric readings and levels, miss
-counts, and any slot counts, active rules, and change history. Earlier version
-2 files may omit slot data. Guard upgrades version 1 state files on the next
-save. Guard restores saved levels and slot counts on startup, applies the
-configured bounds, and starts fresh dwell and release timers.
+counts, slot counts, and change history. It also stores active hold rules,
+the last 64 expired rules, and the app holds Guard tracks across restarts.
+Earlier version 2 files may omit slot and hold data. Guard upgrades version
+1 state files on the next save. Guard restores saved levels and slot counts
+on startup, applies the configured bounds, and starts fresh dwell and
+release timers.
 Guard syncs a temporary file in the same directory, renames it over the
 destination, and syncs the directory. Startup reads the committed file.
 Invalid state or an unsupported schema version prevents startup and leaves
