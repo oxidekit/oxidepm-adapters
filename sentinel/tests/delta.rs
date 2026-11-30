@@ -84,3 +84,80 @@ fn rate_limit_is_per_item() {
     assert_eq!(engine.due(39, POLICY).len(), 0);
     assert_eq!(engine.due(40, POLICY).len(), 1);
 }
+
+#[test]
+fn reopening_the_ledger_does_not_repeat_an_alert() {
+    use oxidepm_adapter_sentinel::store::Store;
+
+    let dir = tempfile::tempdir().unwrap();
+    for now in [10, 100] {
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .update(now, POLICY, |engine| {
+                engine.observe(key(1), Some(sample(1, Warning, 10)), now - 10, POLICY);
+            })
+            .unwrap();
+        assert_eq!(store.records().len(), 1);
+        assert_eq!(store.records()[0].alert.transition, New);
+        assert_eq!(store.engine().items().next().unwrap().0.first_seen, 0);
+    }
+}
+
+#[test]
+fn reopening_finishes_an_interrupted_record() {
+    use oxidepm_adapter_sentinel::store::Store;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sent.jsonl");
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .update(10, POLICY, |engine| {
+            engine.observe(key(1), Some(sample(1, Warning, 10)), 0, POLICY);
+        })
+        .unwrap();
+    drop(store);
+    let line = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &line[..line.len() / 2]).unwrap();
+
+    for _ in 0..2 {
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.records().len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), line);
+    }
+}
+
+#[test]
+fn rotating_history_keeps_live_items_deduplicated() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use oxidepm_adapter_sentinel::store::Store;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .update(10, POLICY, |engine| {
+            for subject in 1..=120 {
+                let mut reading = sample(subject, Critical, 10);
+                reading.evidence_ids.push("x".repeat(1200));
+                engine.observe(key(subject), Some(reading), 0, POLICY);
+            }
+        })
+        .unwrap();
+    assert!(store.records()[0].sequence > 1);
+    let last = store.records().last().unwrap().sequence;
+    drop(store);
+    for file in ["sent.jsonl", "sent.jsonl.1", "items.json"] {
+        let meta = std::fs::metadata(dir.path().join(file)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        if file.starts_with("sent.jsonl") {
+            assert!(meta.len() <= 64 * 1024);
+        }
+    }
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .update(101, POLICY, |engine| {
+            engine.observe(key(1), Some(sample(1, Critical, 10)), 101, POLICY);
+        })
+        .unwrap();
+    assert_eq!(store.records().last().unwrap().sequence, last);
+}
