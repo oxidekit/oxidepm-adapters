@@ -25,6 +25,28 @@ pub struct State {
 impl State {
     /// Read the committed state, creating an empty state on first startup.
     pub fn open(state_dir: &Path) -> io::Result<Self> {
+        if let Some(state) = Self::load(state_dir)? {
+            return Ok(state);
+        }
+        let mut state = Self::empty();
+        state.save(state_dir, Snapshot::default())?;
+        Ok(state)
+    }
+
+    /// Read the committed state without changing the state directory.
+    pub fn read(state_dir: &Path) -> io::Result<Self> {
+        Ok(Self::load(state_dir)?.unwrap_or_else(Self::empty))
+    }
+
+    fn empty() -> Self {
+        Self {
+            schema_version: 1,
+            snapshot: None,
+            holds: Holds::default(),
+        }
+    }
+
+    fn load(state_dir: &Path) -> io::Result<Option<Self>> {
         let path = state_dir.join(STATE_FILE);
         match fs::symlink_metadata(&path) {
             Ok(metadata) => {
@@ -36,8 +58,8 @@ impl State {
                 }
                 let state: Self = serde_json::from_reader(BufReader::new(File::open(&path)?))?;
                 match state.schema_version {
-                    1 if state.snapshot.is_none() => Ok(state),
-                    SCHEMA_VERSION if state.snapshot.is_some() => Ok(state),
+                    1 if state.snapshot.is_none() => Ok(Some(state)),
+                    SCHEMA_VERSION if state.snapshot.is_some() => Ok(Some(state)),
                     SCHEMA_VERSION => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "state is missing its resource snapshot",
@@ -51,15 +73,7 @@ impl State {
                     )),
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let state = Self {
-                    schema_version: SCHEMA_VERSION,
-                    snapshot: Some(Snapshot::default()),
-                    holds: Holds::default(),
-                };
-                state.write(&path)?;
-                Ok(state)
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -104,6 +118,23 @@ impl State {
             self.commit(state_dir, next)?;
         }
         Ok(())
+    }
+
+    pub fn lift_holds(
+        &mut self,
+        state_dir: &Path,
+        tag: &str,
+        now: DateTime<Utc>,
+    ) -> io::Result<usize> {
+        let mut next = self.clone();
+        next.holds.expire(now);
+        let before = next.holds.active.len();
+        next.holds.active.retain(|hold| hold.tag != tag);
+        let lifted = before - next.holds.active.len();
+        if lifted != 0 {
+            self.commit(state_dir, next)?;
+        }
+        Ok(lifted)
     }
 
     pub fn app_holds(&self) -> &BTreeMap<u32, AppHold> {

@@ -64,11 +64,22 @@ fn answers_initialize_ping_and_shutdown() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let replies: Vec<Value> = String::from_utf8(output.stdout)
+    let frames: Vec<Value> = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    let (requests, replies): (Vec<_>, Vec<_>) = frames
+        .into_iter()
+        .partition(|frame| frame.get("method").is_some());
+    assert!(requests.len() <= 1, "{requests:?}");
+    if let Some(request) = requests.first() {
+        assert_eq!(request["method"], "host.request");
+        assert_eq!(
+            request["params"]["request"],
+            json!({"type":"clear_hold", "app":{"by":"all"}})
+        );
+    }
     assert_eq!(
         replies,
         [
@@ -129,6 +140,7 @@ fn serves_status_and_explain_in_the_sandbox() {
     let env = Env::new(&adapter());
     assert_eq!(env.adapter_info()["state"], "ready");
     let path = env.adapter_state_dir("guard").join("state.json");
+    assert!(wait_for(5, || path.exists()));
     let state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(state["schema_version"], 2, "{state}");
     assert_eq!(state["snapshot"]["state"], "ok", "{state}");
@@ -164,7 +176,15 @@ fn serves_status_and_explain_in_the_sandbox() {
     assert_eq!(gate.code, 0, "{}", gate.all());
     assert_eq!(gate.stdout, "No slot pools configured.\n");
 
-    for command in ["ledger", "space", "hold", "yield"] {
+    let hold = env.cli(&["guard", "hold"]);
+    assert_eq!(hold.code, 2, "{}", hold.all());
+    assert!(
+        hold.stderr.contains("Usage: oxidepm guard hold add"),
+        "{}",
+        hold.all()
+    );
+
+    for command in ["ledger", "space", "yield"] {
         let reply = env.cli(&["guard", command]);
         assert_eq!(reply.code, 2, "{}", reply.all());
         assert!(

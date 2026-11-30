@@ -18,7 +18,7 @@ pub struct HoldRule {
 }
 
 impl HoldRule {
-    pub(crate) fn validate(&self, now: DateTime<Utc>) -> io::Result<()> {
+    pub fn validate(&self, now: DateTime<Utc>) -> io::Result<()> {
         if self.expires_at <= now {
             return Err(invalid("hold expiry must be in the future"));
         }

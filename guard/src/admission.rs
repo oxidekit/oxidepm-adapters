@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -100,6 +101,43 @@ pub struct Admission {
 }
 
 impl Admission {
+    pub async fn acquire_state(&self) -> Result<Option<File>, String> {
+        let dir = File::open(&self.store.dir).map_err(|error| error.to_string())?;
+        loop {
+            match dir.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(TryLockError::Error(error)) => return Err(error.to_string()),
+            }
+            // Rehearsals have the same initialize grant fields as the service. The daemon
+            // denies admission on their channel. A hold request for "all" is always invalid,
+            // even on a writable channel, so this check cannot change any app.
+            match self
+                .request(json!({"type":"clear_hold", "app":{"by":"all"}}))
+                .await
+            {
+                Ok(reply) if reply["code"] == "E_INVALID_SELECTOR" => {
+                    *self.store.state.lock().unwrap() =
+                        State::read(&self.store.dir).map_err(|error| error.to_string())?;
+                    return Ok(Some(dir));
+                }
+                Ok(reply) if reply["code"] == "E_POLICY_DENIED" => return Ok(None),
+                Ok(reply) if reply["code"] == "E_RATE_LIMITED" => {
+                    dir.unlock().map_err(|error| error.to_string())?;
+                    time::sleep(RATE_LIMIT_DELAY).await;
+                }
+                Ok(reply) => return Err(format!("unexpected admission check response: {reply}")),
+                Err(_) => {
+                    dir.unlock().map_err(|error| error.to_string())?;
+                    time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+
     pub async fn run(self, interval: Duration) {
         let mut timer = time::interval(interval);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);

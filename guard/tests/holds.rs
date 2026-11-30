@@ -174,6 +174,86 @@ fn applies_saved_rules_to_registered_apps() {
     assert!(until <= Utc::now() + TimeDelta::hours(24));
 }
 
+#[test]
+fn hold_commands_report_rules_and_the_daemon_actor() {
+    let env = guard_env();
+    let expires = (Utc::now() + TimeDelta::hours(1)).to_rfc3339();
+    let bad = env.cli(&[
+        "guard",
+        "hold",
+        "add",
+        "build",
+        "--reason",
+        "Maintenance",
+        "--until",
+        &expires,
+        "--actor",
+        "human:someone-else",
+    ]);
+    assert_ne!(bad.code, 0, "{}", bad.all());
+    assert_eq!(
+        guard_result(&env, &["guard", "hold", "list"])["active_holds"],
+        json!([])
+    );
+
+    let added = guard_result(
+        &env,
+        &[
+            "guard",
+            "hold",
+            "add",
+            "build",
+            "--reason",
+            "Maintenance",
+            "--until",
+            &expires,
+        ],
+    );
+    assert_eq!(
+        added["hold"]["owner"],
+        json!({"class":"human", "label":"cli"})
+    );
+    let list = guard_result(&env, &["guard", "hold", "list"]);
+    assert_eq!(list["active_holds"], json!([added["hold"]]));
+    assert_eq!(
+        guard_result(&env, &["guard", "status"])["active_holds"],
+        list["active_holds"]
+    );
+    let explain = env.cli(&["guard", "explain"]);
+    assert_eq!(explain.code, 0, "{}", explain.all());
+    assert!(explain.stdout.contains("build") && explain.stdout.contains("Maintenance"));
+
+    let lifted = guard_result(&env, &["guard", "hold", "lift", "build"]);
+    assert_eq!(lifted["lifted"], 1);
+    assert_eq!(
+        guard_result(&env, &["guard", "hold", "list"])["active_holds"],
+        json!([])
+    );
+}
+
+fn guard_env() -> Env {
+    let mut env = Env::bare(&[]);
+    fs::write(
+        env.adapter_state_dir("guard").join("config.toml"),
+        "hold_sync_interval_ms = 50\n",
+    )
+    .unwrap();
+    env.install(&Adapter::new(
+        env!("CARGO_MANIFEST_DIR"),
+        env!("CARGO_BIN_EXE_oxidepm-guard"),
+    ));
+    env
+}
+
+fn guard_result(env: &Env, args: &[&str]) -> Value {
+    let mut command = vec!["--json"];
+    command.extend_from_slice(args);
+    let output = env.cli(&command);
+    assert_eq!(output.code, 0, "{}", output.all());
+    let response: Value = serde_json::from_str(&output.stdout).unwrap();
+    response["result"].clone()
+}
+
 fn start_app(env: &Env, name: &str, tags: &[&str]) -> u32 {
     let mut spec = AppSpec::new(
         name.into(),
