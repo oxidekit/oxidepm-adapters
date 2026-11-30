@@ -1,6 +1,6 @@
 //! Sentinel watches opted-in apps through the daemon's adapter protocol.
 
-mod log_action;
+mod breaker;
 mod service;
 mod verbs;
 

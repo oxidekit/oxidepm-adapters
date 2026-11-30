@@ -8,7 +8,7 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::config::Config;
+use crate::config::{BreakerConfig, Config};
 use crate::delta::{Engine, Key, Policy, Reading, Sample, Severity, Subject, Timed};
 use crate::store::LogEvidence;
 
@@ -31,6 +31,8 @@ pub enum Action {
     Flag,
     Notify,
     Hold,
+    #[serde(skip)]
+    Breaker,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +102,22 @@ impl PackRule {
             debounce_secs: 300,
             action: config.action,
             hold_secs: config.hold_secs,
+        }
+    }
+}
+
+impl BreakerConfig {
+    fn rule(&self) -> RuleConfig {
+        RuleConfig {
+            name: "login-breaker".into(),
+            literal: None,
+            regex: Some(format!("{AUTHENTICATION}|{LOGIN}")),
+            apps: self.apps.clone(),
+            window_secs: self.window_minutes.saturating_mul(60),
+            count: self.count,
+            debounce_secs: self.hold_secs,
+            action: Action::Breaker,
+            hold_secs: self.hold_secs,
         }
     }
 }
@@ -187,7 +205,11 @@ impl Rule {
         }
 
         Ok(Self {
-            kind: format!("log_pattern:{}", config.name),
+            kind: if config.action == Action::Breaker {
+                "login_breaker".into()
+            } else {
+                format!("log_pattern:{}", config.name)
+            },
             pattern: Pattern::compile(config)
                 .map_err(|error| io::Error::other(format!("log rule {}: {error}", config.name)))?,
             apps: config.apps.clone(),
@@ -261,22 +283,22 @@ impl LogRules {
             .log_pack
             .iter()
             .filter(|(_, value)| value.enabled)
-            .map(|(name, value)| name.rule(value));
+            .map(|(name, value)| name.rule(value))
+            .collect::<Vec<_>>();
         let mut names = BTreeSet::new();
-        let rules = config
-            .log_rules
-            .iter()
-            .chain(pack.collect::<Vec<_>>().iter())
-            .map(|rule| {
-                if !names.insert(rule.name.clone()) {
-                    return Err(io::Error::other(format!(
-                        "duplicate log rule {}",
-                        rule.name
-                    )));
-                }
-                Rule::new(rule)
-            })
-            .collect::<io::Result<_>>()?;
+        let mut rules = Vec::new();
+        if let Some(breaker) = &config.login_breaker {
+            rules.push(Rule::new(&breaker.rule())?);
+        }
+        for rule in config.log_rules.iter().chain(&pack) {
+            if !names.insert(&rule.name) {
+                return Err(io::Error::other(format!(
+                    "duplicate log rule {}",
+                    rule.name
+                )));
+            }
+            rules.push(Rule::new(rule)?);
+        }
         Ok(Self(rules))
     }
 
@@ -328,10 +350,21 @@ pub struct LogMatch {
 }
 
 impl LogMatch {
+    pub fn app_id(&self) -> u32 {
+        let Subject::App(id) = self.key.subject else {
+            unreachable!("log matches identify an app");
+        };
+        id
+    }
+
     pub fn observe(&self, engine: &mut Engine, now: u64, policy: Policy, detail: Option<String>) {
         let sample = Sample {
             label: super::clean(&self.label),
-            severity: Severity::Warning,
+            severity: if self.action == Action::Breaker {
+                Severity::Critical
+            } else {
+                Severity::Warning
+            },
             value: Reading::Value(self.evidence.len() as u64),
             evidence_ids: self.evidence.iter().map(|line| line.id.clone()).collect(),
             detail,

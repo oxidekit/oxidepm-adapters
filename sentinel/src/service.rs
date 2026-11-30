@@ -1,6 +1,6 @@
 //! A single worker orders lifecycle events, snapshots and operator feedback.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,9 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use oxidepm_adapter_proto::messages::{EventParams, InitializeParams, InvokeParams, InvokeResult};
+use oxidepm_adapter_proto::permissions::HostLevel;
 use oxidepm_adapter_sdk::{Host, Output, Service};
 use oxidepm_adapter_sentinel::config::Config;
-use oxidepm_adapter_sentinel::delta::Subject;
 use oxidepm_adapter_sentinel::probes::Linux;
 use oxidepm_adapter_sentinel::rules::logpat::{Action, LogMatch, LogRules};
 use oxidepm_adapter_sentinel::rules::{self, heartbeat, AppPoll};
@@ -25,6 +25,7 @@ use crate::verbs::{Command, Reply, Source};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_QUEUE: usize = 64;
 const MAX_LOG_ACTIONS: usize = 8;
+const LOG_ACTION_QUEUE: usize = 64;
 
 pub struct Sentinel {
     input: mpsc::Sender<Input>,
@@ -52,8 +53,9 @@ impl Sentinel {
         let (logs, log_rx) = mpsc::channel(LOG_QUEUE);
         let stopped = Arc::new(Mutex::new("Sentinel is stopping".into()));
         let error = Arc::clone(&stopped);
+        let lifecycle_granted = init.grant.level >= HostLevel::Lifecycle;
         let task = tokio::spawn(async move {
-            if let Err(problem) = run(&path, host, rx, log_rx).await {
+            if let Err(problem) = run(&path, host, lifecycle_granted, rx, log_rx).await {
                 let message = format!("Sentinel could not use its state: {problem}");
                 eprintln!("{message}");
                 *error.lock().expect("Sentinel error lock") = message;
@@ -116,13 +118,15 @@ impl Service for Sentinel {
 async fn run(
     path: &Path,
     host: Host,
+    lifecycle_granted: bool,
     mut input: mpsc::Receiver<Input>,
     mut logs: mpsc::Receiver<EventParams>,
 ) -> io::Result<()> {
     let config = Config::load(path)?;
     let mut log_rules = LogRules::new(&config)?;
-    let mut log_actions = JoinSet::<(u32, LogMatch, String)>::new();
+    let mut log_actions = JoinSet::<(LogMatch, String)>::new();
     let mut hold_pending = BTreeSet::new();
+    let mut queued_actions = VecDeque::<LogMatch>::new();
     let mut store = Store::open(path)?;
     let policy = config.policy();
     let mut source = Source::Waiting;
@@ -135,6 +139,19 @@ async fn run(
     let mut heartbeat_raised = false;
     let heartbeat_threshold = heartbeat::threshold(&config);
     loop {
+        while log_actions.len() < MAX_LOG_ACTIONS {
+            let Some(index) = queued_actions
+                .iter()
+                .position(|hit| !hold_pending.contains(&hit.app_id()))
+            else {
+                break;
+            };
+            let hit = queued_actions.remove(index).expect("queued hold action");
+            if hit.expires_at > now_ms() {
+                hold_pending.insert(hit.app_id());
+                log_actions.spawn(crate::breaker::apply(host.clone(), hit));
+            }
+        }
         let deadline = store.engine().deadline(policy);
         let heartbeat_deadline = heartbeat_threshold
             .filter(|_| !heartbeat_raised)
@@ -202,33 +219,35 @@ async fn run(
                 store.update(now_ms(), policy, |_| ())?;
             }
             Some(done) = log_actions.join_next(), if !log_actions.is_empty() => {
-                let (app, hit, detail) = done.map_err(io::Error::other)?;
-                hold_pending.remove(&app);
+                let (hit, detail) = done.map_err(io::Error::other)?;
+                hold_pending.remove(&hit.app_id());
                 let now = now_ms();
-                store.update(now, policy, |engine| hit.observe(engine, now, policy, Some(detail)))?;
+                store.update(now, policy, |engine| {
+                    let current = engine.items().find(|(item, _)| item.key == hit.key);
+                    let first = hit.evidence.first().map(|line| &line.id);
+                    if current.is_none_or(|(item, _)| item.sample.evidence_ids.first() == first) {
+                        hit.observe(engine, now, policy, Some(detail));
+                    }
+                })?;
             }
             Some(event) = logs.recv() => {
                 let now = now_ms();
                 let hits = log_rules.batch(event, now);
                 store.write_log_evidence(hits.iter().flat_map(|hit| &hit.evidence))?;
-                for mut hit in hits {
-                    let Subject::App(app) = hit.key.subject else { continue };
+                for hit in hits {
                     if request.is_some() {
-                        changed_during_poll.insert(app);
+                        changed_during_poll.insert(hit.app_id());
                     }
-                    let start = hit.action == Action::Hold && hold_pending.len() < MAX_LOG_ACTIONS
-                        && hold_pending.insert(app);
-                    let detail = match hit.action {
-                        Action::Hold if start => {
-                            hit.expires_at = hit.expires_at.max(now + 6_000);
-                            Some("Requesting app hold".into())
-                        }
-                        Action::Hold => Some("App hold request could not be queued".into()),
-                        _ => None,
+                    let (enqueue, detail) = match hit.action {
+                        Action::Breaker if !lifecycle_granted => (false, Some("Login circuit breaker requires the lifecycle host grant")),
+                        Action::Hold | Action::Breaker if queued_actions.len() < LOG_ACTION_QUEUE =>
+                            (true, Some("Requesting app hold")),
+                        Action::Hold | Action::Breaker => (false, Some("App hold request could not be queued")),
+                        Action::Flag | Action::Notify => (false, None),
                     };
-                    store.update(now, policy, |engine| hit.observe(engine, now, policy, detail))?;
-                    if start {
-                        log_actions.spawn(crate::log_action::hold(host.clone(), hit));
+                    store.update(now, policy, |engine| hit.observe(engine, now, policy, detail.map(str::to_owned)))?;
+                    if enqueue {
+                        queued_actions.push_back(hit);
                     }
                 }
             }

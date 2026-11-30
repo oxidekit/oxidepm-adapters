@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -18,6 +18,7 @@ pub struct Config {
     pub rules: Rules,
     pub log_rules: Vec<RuleConfig>,
     pub log_pack: BTreeMap<PackRule, PackConfig>,
+    pub login_breaker: Option<BreakerConfig>,
 }
 
 impl Default for Config {
@@ -30,8 +31,18 @@ impl Default for Config {
             rules: Rules::default(),
             log_rules: Vec::new(),
             log_pack: BTreeMap::new(),
+            login_breaker: None,
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BreakerConfig {
+    pub apps: BTreeSet<String>,
+    pub count: usize,
+    pub window_minutes: u64,
+    pub hold_secs: u64,
 }
 
 impl Config {

@@ -6,7 +6,7 @@ adapter state and labels each entry **would publish**. The ledger is local and h
 ## Enable and configure
 
 Import a Sentinel adapter package, then enable it with the permission fingerprint shown by
-`oxidepm adapter info sentinel`. Sentinel asks the daemon for read-only status and receives
+`oxidepm adapter info sentinel`. Sentinel requests status and receives
 lifecycle events for opted-in apps. It may write only its state directory, and may read that directory, `/proc/loadavg` and
 `/proc/meminfo`.
 It requires sandbox enforcement for filesystem access, networking and process spawning.
@@ -139,6 +139,43 @@ Only the private `log-evidence.jsonl` file stores snippets. It retains a fixed d
 phrase when recognized and redacts the rest of each line, including control characters
 and newlines. Snippets have a 120-character limit. The file rotates at 256 KiB and keeps
 one previous segment. Live delivery is best effort and may omit lines under load.
+
+## Login circuit breaker
+
+The breaker is off until you add `[login_breaker]`. It counts authentication, login and
+URL-open lines per listed app, using the same text as the built-in authentication and
+login-loop rules. Enable `log_stream = true` for each app that the breaker should watch.
+
+```toml
+[login_breaker]
+apps = ["worker"]
+count = 3
+window_minutes = 2
+hold_secs = 300
+```
+
+When an app reaches `count` within `window_minutes`, Sentinel asks the daemon for a hold
+with an expiry `hold_secs` into the future. After the daemon confirms the hold, Sentinel
+requests a stop for the same numeric app ID. The daemon stops that app's process group.
+If the hold is refused or unconfirmed, Sentinel reports the outcome and leaves the process
+running. If the stop is refused or unconfirmed, the hold remains until cleared or expired.
+
+`oxidepm sentinel items` shows the trip, the action outcome and the contributing line IDs.
+`oxidepm status --json` shows the effective hold expiry. The breaker counts fresh lines
+after the longer of the window and hold duration. The daemon accepts holds for standalone
+apps and cluster parents, and supplies log lines for the individual instances of a cluster.
+Sentinel keeps the action scoped to the emitting app ID, so cluster instance trips report
+a hold refusal and leave the cluster running.
+
+### Lifecycle grant
+
+The `lifecycle` host level includes all read requests and allows stopping, restarting and
+reloading unprotected apps that list Sentinel. The breaker uses this level for its stop
+request. Holds use the separate `admission` grant. Review both capabilities with
+`oxidepm adapter info sentinel` and approve the fingerprint when enabling the adapter.
+Use `oxidepm adapter enable sentinel --level read --accept <fingerprint>` to retain live
+log access and admission with a read host level. In that mode a configured breaker reports
+that it requires the lifecycle grant and makes no hold or stop request.
 
 ## Commands
 

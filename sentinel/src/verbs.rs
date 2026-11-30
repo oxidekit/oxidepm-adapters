@@ -178,7 +178,7 @@ fn reading(item: &Item) -> String {
     let Some(value) = item.sample.value.numeric() else {
         return "unknown".into();
     };
-    if item.key.kind.starts_with("log_pattern:") {
+    if item.key.kind.starts_with("log_pattern:") || item.key.kind == "login_breaker" {
         return format!("{value} matching log lines");
     }
     match item.key.kind.as_str() {
