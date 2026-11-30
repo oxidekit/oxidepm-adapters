@@ -16,7 +16,7 @@ enforced.
 | `oxidepm ledger set NAME ROW_JSON` | Replace the full contents of an existing row with the same ID. |
 | `oxidepm ledger undo NAME ID` | Revert the most recent add or set for that row that is still in effect. Undoing an add removes the row. |
 | `oxidepm ledger history NAME [--after SEQUENCE]` | Show journal entries in ascending sequence order. |
-| `oxidepm ledger verify NAME` | Check the full history and return an error naming the first bad line if the chain fails verification. |
+| `oxidepm ledger verify NAME` | Check the row and decision journals and report the first invalid record. |
 
 The global `--dry-run` flag previews an add, set or undo without writing.
 Use the global `--json` flag for complete row and history data. These results
@@ -55,6 +55,58 @@ with a letter or digit. Timestamps use Unix milliseconds. Encoded rows are
 limited to 64 KiB. The caller supplies update metadata. The `locked`,
 `depends_on`, `evidence` and `feeder` fields are stored as metadata.
 
+## Decisions and brief lint
+
+Decision numbers belong to a named ledger. `decision add` assigns the next
+number after the largest number in that ledger. Supply a date such as
+`2026-11-26` and the decision text. Repeat `--link LINK` to attach references.
+A new decision is active unless it has one or more `--removed TERM` options.
+Each term is a word, phrase or ID to check and is stored in the decision's
+links as `removed: TERM`.
+
+| Command | Result |
+| --- | --- |
+| `oxidepm ledger decision add NAME DATE TEXT [--link LINK]... [--removed TERM]...` | Append a decision. |
+| `oxidepm ledger decision list NAME [--after NUMBER]` | List decisions in number order. |
+| `oxidepm ledger decision show NAME NUMBER` | Show the full text, links, status and any successor. |
+| `oxidepm ledger decision supersede NAME NUMBER SUCCESSOR` | Append a record pointing to an existing current decision in the same ledger. |
+| `oxidepm ledger decision import NAME [--] MARKDOWN_TEXT` | Import numbered Markdown decisions. |
+| `oxidepm ledger lint NAME --decisions [--after NUMBER] [--] BRIEF_TEXT` | Report the number and text of each matching removed decision. |
+
+To revise a decision, add its successor and supersede the original. The
+original text and links stay in the journal. Row evidence can refer to a
+decision by including a string such as `"decision: 34"` in `evidence`.
+`ledger show` prints the reference beneath the row.
+
+Pass the full Markdown or brief as one quoted argument. To read a file in
+the calling shell, use command substitution.
+
+```sh
+oxidepm ledger decision import release -- "$(cat decisions.md)"
+oxidepm ledger decision add release 2026-11-26 'Retire the legacy runner' --removed legacy-runner
+oxidepm ledger lint release --decisions -- "$(cat brief.md)"
+```
+
+An import accepts single-line list items such as `29. Keep the package index.`
+and table rows such as
+`` | 34 | 2026-11-26 | Remove `legacy-runner` from builds. | removed | ``
+(the backticks around the term are part of the Markdown).
+Numbered list items are active and undated. Table rows may be active, removed
+or superseded. Imported superseded rows have no successor information.
+In removed table rows, single-backtick spans mark the terms to check. A
+removed row with no such spans uses its full text as one phrase. Import
+preserves numbers, skips identical entries, and refuses conflicting contents
+for a number. A repeat import of the same Markdown adds zero decisions.
+
+Lint ignores case and matches whole words and phrases. Letters, digits,
+hyphens and underscores count as part of a word. A superseded decision
+no longer produces findings. Lint exits with code 1 when it finds a removed
+term and 0 when it finds none. It reads the decision journal without writing
+state. Decision lists and lint results support `--json` and include
+`next_after` when there are more results. The global `--dry-run` flag previews
+decision additions, imports and supersessions without writing. Encoded
+decisions are limited to 16 KiB.
+
 ## Progress
 
 Every finished row contributes one unit to both the numerator and denominator.
@@ -90,6 +142,8 @@ owner-only. A shared or exclusive lock on `ledger.lock` coordinates access.
   in order. Each record includes a SHA-256 checksum of its compact `entry` and
   the SHA-256 of the previous complete line, including its line ending.
   An undo appends a record with both row states.
+- `decisions.jsonl` uses the same checksums for decision additions and
+  supersessions. `decisions.head.json` records the latest sequence and checksum.
 - [`roads/1.json`](schemas/ledger-road.schema.json) records the initial road
   version and its finished-row count. The available commands work on this
   initial road.

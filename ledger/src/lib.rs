@@ -1,7 +1,9 @@
 //! Roadmap rows, weighted progress and an append-only journal.
 
+pub mod decisions;
 mod files;
 mod journal;
+pub mod lint;
 mod row;
 mod store;
 

@@ -2,17 +2,25 @@ use std::fmt::Write;
 use std::io;
 use std::path::Path;
 
+use oxidepm_adapter_ledger::decisions::{no_decision, number_arg, DecisionStatus, DecisionView};
+use oxidepm_adapter_ledger::lint::removed_decisions;
 use oxidepm_adapter_ledger::{Change, Operation, RowState, Store};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-const HELP: &str = "Usage: oxidepm ledger COMMAND NAME [ARGUMENTS]\n\
+const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     show NAME [--after ID]\n\
     add NAME ROW_JSON\n\
     set NAME ROW_JSON\n\
     undo NAME ID\n\
     history NAME [--after SEQUENCE]\n\
-    verify NAME\n";
+    verify NAME\n\
+    decision add NAME DATE TEXT [--link LINK]... [--removed TERM]...\n\
+    decision list NAME [--after NUMBER]\n\
+    decision show NAME NUMBER\n\
+    decision supersede NAME NUMBER SUCCESSOR\n\
+    decision import NAME [--] MARKDOWN_TEXT\n\
+    lint NAME --decisions [--after NUMBER] [--] BRIEF_TEXT\n";
 
 // Leave room for the response envelope under the adapter protocol's frame limit.
 const PAGE_BYTES: usize = 192 * 1024;
@@ -21,19 +29,33 @@ const PAGE_ITEMS: usize = 100;
 pub struct Reply {
     pub text: String,
     pub data: Value,
+    pub exit_code: i32,
+}
+
+impl Reply {
+    fn ok(text: String, data: Value) -> Self {
+        Self {
+            text,
+            data,
+            exit_code: 0,
+        }
+    }
 }
 
 pub fn execute(state: &Path, argv: &[String], dry_run: bool) -> io::Result<Reply> {
     let args: Vec<_> = argv.iter().map(String::as_str).collect();
     if matches!(args.as_slice(), [] | ["help" | "-h" | "--help"]) {
-        return Ok(Reply {
-            text: HELP.into(),
-            data: json!({"usage": HELP}),
-        });
+        return Ok(Reply::ok(HELP.into(), json!({"usage": HELP})));
     }
     let [command, name, rest @ ..] = args.as_slice() else {
         return Err(usage());
     };
+    if *command == "decision" {
+        let [ledger, options @ ..] = rest else {
+            return Err(usage());
+        };
+        return decision(&Store::open(state, ledger)?, ledger, name, options, dry_run);
+    }
     let store = Store::open(state, name)?;
     match (*command, rest) {
         ("add" | "set", [input]) => {
@@ -65,14 +87,142 @@ pub fn execute(state: &Path, argv: &[String], dry_run: bool) -> io::Result<Reply
             history(&store, name, after)
         }
         ("verify", []) => {
-            let records = store.read()?.snapshot.history_len;
-            Ok(Reply {
-                text: format!("{name}: verified {records} history records.\n"),
-                data: json!({"name": name, "verified": true, "records": records}),
-            })
+            let (records, decision_records) = store.verify()?;
+            Ok(Reply::ok(
+                format!("{name}: verified {records} history records and {decision_records} decision history records.\n"),
+                json!({"name": name, "verified": true, "records": records, "decision_records": decision_records}),
+            ))
+        }
+        ("lint", ["--decisions", rest @ ..]) => lint(&store, name, rest),
+        _ => Err(usage()),
+    }
+}
+
+fn decision(
+    store: &Store,
+    name: &str,
+    command: &str,
+    args: &[&str],
+    dry_run: bool,
+) -> io::Result<Reply> {
+    match (command, args) {
+        ("add", [date, text, options @ ..]) => {
+            let mut links = Vec::new();
+            let mut terms = Vec::new();
+            let pairs = options.chunks_exact(2);
+            if !pairs.remainder().is_empty() {
+                return Err(usage());
+            }
+            for pair in pairs {
+                let target = match pair[0] {
+                    "--link" => &mut links,
+                    "--removed" => &mut terms,
+                    _ => return Err(usage()),
+                };
+                target.push(pair[1].to_owned());
+            }
+            let decision =
+                store.add_decision((*date).into(), (*text).into(), links, terms, dry_run)?;
+            let action = if dry_run { "would add" } else { "added" };
+            Ok(Reply::ok(
+                format!("{name}: {action} decision {}.\n", decision.n),
+                json!({"name": name, "decision": decision, "dry_run": dry_run}),
+            ))
+        }
+        ("list", [] | ["--after", _]) => {
+            let after = args.get(1).map_or(Ok(0), |n| number_arg(n))?;
+            let decisions = store.read_decisions()?;
+            let (page, more) = page(decisions.iter().filter(|decision| decision.n > after))?;
+            let mut text = format!("{name}: decisions\n");
+            let next_after = write_decisions(&mut text, &page, more);
+            Ok(Reply::ok(
+                text,
+                json!({"name": name, "decisions": page, "next_after": next_after}),
+            ))
+        }
+        ("show", [n]) => {
+            let n = number_arg(n)?;
+            let decisions = store.read_decisions()?;
+            let decision = decisions.get(n).ok_or_else(|| no_decision(n))?;
+            let mut text = String::new();
+            write_decision(&mut text, decision);
+            for link in decision.links {
+                writeln!(text, "  {link}").expect("write to string");
+            }
+            Ok(Reply::ok(text, json!({"name": name, "decision": decision})))
+        }
+        ("supersede", [n, successor]) => {
+            let (n, successor) = (number_arg(n)?, number_arg(successor)?);
+            store.supersede_decision(n, successor, dry_run)?;
+            let action = if dry_run {
+                "would supersede"
+            } else {
+                "superseded"
+            };
+            Ok(Reply::ok(
+                format!("{name}: {action} decision {n} with decision {successor}.\n"),
+                json!({"name": name, "n": n, "successor": successor, "dry_run": dry_run}),
+            ))
+        }
+        ("import", [text] | ["--", text]) => {
+            let added = store.import_decisions(text, dry_run)?;
+            let action = if dry_run { "would add" } else { "added" };
+            Ok(Reply::ok(
+                format!("{name}: {action} {added} decisions.\n"),
+                json!({"name": name, "added": added, "dry_run": dry_run}),
+            ))
         }
         _ => Err(usage()),
     }
+}
+
+fn lint(store: &Store, name: &str, args: &[&str]) -> io::Result<Reply> {
+    let (after, brief) = match args {
+        [brief] | ["--", brief] => (0, *brief),
+        ["--after", after, brief] | ["--after", after, "--", brief] => (number_arg(after)?, *brief),
+        _ => return Err(usage()),
+    };
+    let decisions = store.read_decisions()?;
+    let (findings, more) =
+        page(removed_decisions(&decisions, brief).filter(|decision| decision.n > after))?;
+    let mut text = if findings.is_empty() {
+        format!("{name}: no removed decision terms found.\n")
+    } else {
+        format!("{name}: removed decision terms found.\n")
+    };
+    let next_after = write_decisions(&mut text, &findings, more);
+    Ok(Reply {
+        text,
+        data: json!({"name": name, "findings": findings, "next_after": next_after}),
+        exit_code: i32::from(!findings.is_empty()),
+    })
+}
+
+fn write_decisions(text: &mut String, decisions: &[DecisionView<'_>], more: bool) -> Option<u64> {
+    for &decision in decisions {
+        write_decision(text, decision);
+    }
+    let next = more.then(|| decisions.last().expect("nonempty page").n);
+    if let Some(next) = next {
+        writeln!(text, "More decisions available with --after {next}.").expect("write to string");
+    }
+    next
+}
+
+fn write_decision(text: &mut String, decision: DecisionView<'_>) {
+    let status = match decision.status {
+        DecisionStatus::Active => "active",
+        DecisionStatus::Superseded => "superseded",
+        DecisionStatus::Removed => "removed",
+    };
+    write!(text, "Decision {} ({status}", decision.n).expect("write to string");
+    if let Some(successor) = decision.successor {
+        write!(text, " by {successor}").expect("write to string");
+    }
+    if let Some(date) = decision.date {
+        write!(text, ", {date}").expect("write to string");
+    }
+    writeln!(text, ") {}", decision.text).expect("write to string");
 }
 
 fn update(store: &Store, name: &str, change: Change, dry_run: bool) -> io::Result<Reply> {
@@ -86,10 +236,10 @@ fn update(store: &Store, name: &str, change: Change, dry_run: bool) -> io::Resul
             record.entry.row_id
         )
     };
-    Ok(Reply {
+    Ok(Reply::ok(
         text,
-        data: json!({"name": name, "dry_run": dry_run, "record": record}),
-    })
+        json!({"name": name, "dry_run": dry_run, "record": record}),
+    ))
 }
 
 fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
@@ -115,17 +265,25 @@ fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
             .take(100)
             .collect();
         writeln!(text, "{}  {state}  {}/10  {title}", row.id, row.steps).expect("write to string");
+        for n in row
+            .evidence
+            .iter()
+            .filter_map(|link| link.strip_prefix("decision:"))
+            .filter_map(|n| number_arg(n.trim()).ok())
+        {
+            writeln!(text, "  decision: {n}").expect("write to string");
+        }
     }
     if let Some(next) = next_after {
         writeln!(text, "More rows available with --after {next}.").expect("write to string");
     }
-    Ok(Reply {
+    Ok(Reply::ok(
         text,
-        data: json!({
+        json!({
             "name": name, "road_version": snapshot.road_version, "percent": progress,
             "rows": rows, "next_after": next_after
         }),
-    })
+    ))
 }
 
 fn history(store: &Store, name: &str, after: u64) -> io::Result<Reply> {
@@ -152,19 +310,17 @@ fn history(store: &Store, name: &str, after: u64) -> io::Result<Reply> {
     if let Some(next) = next_after {
         writeln!(text, "More records available with --after {next}.").expect("write to string");
     }
-    Ok(Reply {
+    Ok(Reply::ok(
         text,
-        data: json!({"name": name, "records": records, "next_after": next_after}),
-    })
+        json!({"name": name, "records": records, "next_after": next_after}),
+    ))
 }
 
-fn page<'a, T: Serialize + 'a>(
-    values: impl Iterator<Item = &'a T>,
-) -> io::Result<(Vec<&'a T>, bool)> {
+fn page<T: Serialize>(values: impl Iterator<Item = T>) -> io::Result<(Vec<T>, bool)> {
     let mut page = Vec::new();
     let mut bytes = 0;
     for value in values {
-        bytes += serde_json::to_vec(value)?.len() + 1;
+        bytes += serde_json::to_vec(&value)?.len() + 1;
         if page.len() == PAGE_ITEMS || bytes > PAGE_BYTES {
             return Ok((page, true));
         }

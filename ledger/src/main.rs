@@ -33,7 +33,7 @@ impl Service for LedgerService {
             Ok(reply) => {
                 out.stdout(reply.text);
                 InvokeResult {
-                    exit_code: 0,
+                    exit_code: reply.exit_code,
                     result: Some(reply.data),
                 }
             }

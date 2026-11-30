@@ -3,8 +3,8 @@
   "name": "ledger",
   "version": "0.5.0-rc.3",
   "kind": "service",
-  "summary": "Tracks roadmap progress and row history.",
-  "description": "Maintains named roadmaps and their append-only history in the adapter state directory.",
+  "summary": "Tracks roadmap progress and decisions.",
+  "description": "Maintains named roadmaps, decisions and their append-only history in the adapter state directory.",
   "tags": ["ledger"],
   "protocol": [1],
   "min_daemon": "0.5.0-rc.4",
@@ -13,13 +13,13 @@
     "verbs": [
       {
         "name": "ledger",
-        "summary": "Show and update a roadmap, or check its history.",
+        "summary": "Track roadmap rows and decisions, verify history, or lint a brief.",
         "tier": "caution",
         "mode": "relayed",
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 30,
-        "args_summary": "show NAME | add NAME ROW_JSON | set NAME ROW_JSON | undo NAME ID | history NAME | verify NAME"
+        "args_summary": "show NAME | add NAME ROW_JSON | set NAME ROW_JSON | undo NAME ID | history NAME | verify NAME | decision ... | lint ..."
       }
     ]
   },

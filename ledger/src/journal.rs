@@ -110,7 +110,11 @@ impl Journal<'_> {
         sync_dir(self.dir)
     }
 
-    pub fn bad_line(&self, number: usize, detail: impl std::fmt::Display) -> io::Error {
+    pub fn bad_line(
+        &self,
+        number: impl std::fmt::Display,
+        detail: impl std::fmt::Display,
+    ) -> io::Error {
         invalid(format!("{} line {number}: {detail}", self.label))
     }
 

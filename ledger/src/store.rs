@@ -169,7 +169,7 @@ impl Ledger {
 
 pub struct Store {
     root: PathBuf,
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
 }
 
 impl Store {
@@ -185,6 +185,16 @@ impl Store {
             return Ok(Ledger::new(INITIAL_ROAD));
         };
         self.replay(false)
+    }
+
+    /// Verify both journals under the same shared lock and return their record counts.
+    pub fn verify(&self) -> io::Result<(u64, u64)> {
+        let Some(_lock) = self.lock(false, false)? else {
+            return Ok((0, 0));
+        };
+        let rows = self.replay(false)?.snapshot.history_len;
+        let decisions = self.replay_decisions(false)?.record_count();
+        Ok((rows, decisions))
     }
 
     /// Apply a change under an exclusive lock. A dry run validates the same operation under a
@@ -231,7 +241,7 @@ impl Store {
         Ok(record)
     }
 
-    fn lock(&self, create: bool, exclusive: bool) -> io::Result<Option<File>> {
+    pub(crate) fn lock(&self, create: bool, exclusive: bool) -> io::Result<Option<File>> {
         if !private_dir(&self.root, create)? || !private_dir(&self.dir, create)? {
             return Ok(None);
         }
@@ -331,7 +341,7 @@ impl Store {
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     open_private(path, OpenOptions::new().read(true))?
         .map(|file| serde_json::from_reader(BufReader::new(file)).map_err(io::Error::from))
         .transpose()
