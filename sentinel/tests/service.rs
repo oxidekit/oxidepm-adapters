@@ -73,11 +73,11 @@ fn a_running_app_past_its_output_threshold_has_one_stuck_item() {
 }
 
 #[test]
-fn host_probes_report_disk_space_and_unavailable_readings() {
+fn host_probes_report_load_swap_disk_space_and_unavailable_readings() {
     let scratch = tempfile::tempdir().unwrap();
     let missing = scratch.path().join("missing");
     let config = format!(
-        "debounce_ms = 0\n[rules.load]\nenabled = true\n[rules.swap]\nenabled = true\n\
+        "debounce_ms = 0\n[rules.load]\nenabled = true\nthreshold = 1\n[rules.swap]\nenabled = true\nthreshold = 1\n\
          [rules.disk.mounts.\"/\"]\nthreshold = 9223372036854775807\n[rules.disk.mounts.\"{}\"]\n",
         missing.display()
     );
@@ -87,7 +87,14 @@ fn host_probes_report_disk_space_and_unavailable_readings() {
     }
     let items = result(&env, &["items"]).unwrap();
     let items = items.as_array().unwrap();
-    assert_eq!(items.len(), 4, "{items:?}");
+    // Load and swap appear only at or above their threshold, and never as unknown readings.
+    assert!(
+        items
+            .iter()
+            .filter(|item| item["kind"] == "load" || item["kind"] == "swap")
+            .all(|item| item["value"].as_u64().is_some()),
+        "{items:?}"
+    );
     let item = |kind, subject: &str| {
         items
             .iter()
@@ -98,11 +105,6 @@ fn host_probes_report_disk_space_and_unavailable_readings() {
     let missing = item("disk", missing.to_str().unwrap());
     assert_eq!(missing["value"], "unknown");
     assert_eq!(missing["detail"], "NotFound");
-    for kind in ["load", "swap"] {
-        let denied = item(kind, "host");
-        assert_eq!(denied["value"], "unknown");
-        assert_eq!(denied["detail"], "PermissionDenied");
-    }
     let output = env.cli_raw(&["sentinel", "items"]);
     assert!(
         output.stdout.contains("unknown (NotFound)"),

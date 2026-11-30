@@ -7,7 +7,8 @@ adapter state and labels each entry **would publish**. The ledger is local and h
 
 Import a Sentinel adapter package, then enable it with the permission fingerprint shown by
 `oxidepm adapter info sentinel`. Sentinel asks the daemon for read-only status and receives
-lifecycle events for opted-in apps. Its filesystem grant is limited to its state directory.
+lifecycle events for opted-in apps. It may write only its state directory, and may read that directory, `/proc/loadavg` and
+`/proc/meminfo`.
 It requires sandbox enforcement for filesystem access, networking and process spawning.
 A Linux host must support pathname Unix socket restrictions to enable this grant.
 
@@ -78,8 +79,7 @@ threshold = 4096
 
 Each failed host probe produces an `unknown` item with the error kind. Disk item values are
 the number of MiB below the configured floor. Set `enabled = true` in `[rules.load]` or
-`[rules.swap]` to request those probes. The state-only filesystem grant denies access to
-their proc files, which produces `unknown (PermissionDenied)` when enabled.
+`[rules.swap]` to turn those probes on.
 
 ## Commands
 
