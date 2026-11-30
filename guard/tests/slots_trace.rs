@@ -88,6 +88,32 @@ impl Trace {
 }
 
 #[test]
+fn replays_recorded_load_with_paced_recovery() {
+    let config = r#"
+        minimum_dwell_seconds = 2
+        release_spacing_seconds = 3
+
+        [slot_rules.build]
+        min_slots = 1
+        max_slots = 4
+
+        [slot_rules.build.metrics.load]
+        metric = "load_1m"
+        enter = 12.5
+        exit = 12.0
+        slots = 1
+    "#;
+    let mut trace = Trace::new(config, Snapshot::default());
+    let mut timeline = String::new();
+    for line in include_str!("fixtures/slots_load.csv").lines().skip(1) {
+        let (second, load) = line.split_once(',').unwrap();
+        let status = trace.sample(second.parse().unwrap(), load.parse().unwrap(), None, None);
+        writeln!(timeline, "{second}: {}", status["slots"]["build"]).unwrap();
+    }
+    assert_eq!(timeline, include_str!("fixtures/slots_load_timeline.txt"));
+}
+
+#[test]
 fn replays_the_slot_timeline_and_records_each_change() {
     let mut trace = Trace::new(TRACE_CONFIG, Snapshot::default());
     let mut timeline = String::new();
