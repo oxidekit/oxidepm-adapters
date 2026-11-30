@@ -22,7 +22,7 @@ impl Service for LedgerService {
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
         let reply = if call.verb == "ledger" {
             tokio::task::spawn_blocking(move || {
-                verbs::execute(&self.state, &call.argv, call.dry_run)
+                verbs::execute(&self.state, &call.argv, call.dry_run, &call.actor)
             })
             .await
             .unwrap_or_else(|error| Err(io::Error::other(error)))

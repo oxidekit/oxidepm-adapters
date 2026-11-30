@@ -6,6 +6,7 @@ use oxidepm_adapter_ledger::decisions::{no_decision, number_arg, DecisionStatus,
 use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceLink};
 use oxidepm_adapter_ledger::lint::removed_decisions;
 use oxidepm_adapter_ledger::{Change, Operation, RowState, Store};
+use oxidepm_adapter_proto::messages::ActorView;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -43,7 +44,12 @@ impl Reply {
     }
 }
 
-pub fn execute(state: &Path, argv: &[String], dry_run: bool) -> io::Result<Reply> {
+pub fn execute(
+    state: &Path,
+    argv: &[String],
+    dry_run: bool,
+    actor: &ActorView,
+) -> io::Result<Reply> {
     let args: Vec<_> = argv.iter().map(String::as_str).collect();
     if matches!(args.as_slice(), [] | ["help" | "-h" | "--help"]) {
         return Ok(Reply::ok(HELP.into(), json!({"usage": HELP})));
@@ -66,9 +72,9 @@ pub fn execute(state: &Path, argv: &[String], dry_run: bool) -> io::Result<Reply
             } else {
                 Change::Set(row)
             };
-            update(&store, name, change, dry_run)
+            update(&store, name, change, dry_run, actor)
         }
-        ("undo", [id]) => update(&store, name, Change::Undo((*id).into()), dry_run),
+        ("undo", [id]) => update(&store, name, Change::Undo((*id).into()), dry_run, actor),
         ("undo", [id, "--evidence", input]) => {
             let evidence = parse_json(input, "evidence link")?;
             update(
@@ -76,6 +82,7 @@ pub fn execute(state: &Path, argv: &[String], dry_run: bool) -> io::Result<Reply
                 name,
                 Change::UndoWithEvidence((*id).into(), evidence),
                 dry_run,
+                actor,
             )
         }
         ("show", [] | ["--after", _]) => show(&store, name, rest.get(1).copied().unwrap_or("")),
@@ -239,8 +246,14 @@ fn write_decision(text: &mut String, decision: DecisionView<'_>) {
     writeln!(text, ") {}", decision.text).expect("write to string");
 }
 
-fn update(store: &Store, name: &str, change: Change, dry_run: bool) -> io::Result<Reply> {
-    let record = store.change(change, dry_run)?;
+fn update(
+    store: &Store,
+    name: &str,
+    change: Change,
+    dry_run: bool,
+    actor: &ActorView,
+) -> io::Result<Reply> {
+    let record = store.change_as(change, dry_run, actor)?;
     let action = operation(record.entry.operation);
     let text = if dry_run {
         format!("{name}: would {action} row {}.\n", record.entry.row_id)

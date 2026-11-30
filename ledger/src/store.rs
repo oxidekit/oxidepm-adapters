@@ -5,11 +5,13 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
+use oxidepm_adapter_proto::messages::ActorView;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::evidence::{validate_move, Evidence, EvidenceLink};
 use crate::files::{invalid, open_private, private_dir, write_atomic};
 use crate::journal::{hash, Journal};
+use crate::lock::check_locked;
 use crate::row::check_id;
 use crate::{percent, Row};
 
@@ -206,15 +208,36 @@ impl Store {
     }
 
     /// Apply a change under an exclusive lock. A dry run validates the same operation under a
-    /// shared lock and returns the proposed record without creating files.
+    /// shared lock and returns the proposed record without creating files. Locked rows require
+    /// an attributed change through [Self::change_as].
     pub fn change(&self, change: Change, dry_run: bool) -> io::Result<Record> {
+        self.change_inner(change, dry_run, None)
+    }
+
+    pub fn change_as(
+        &self,
+        change: Change,
+        dry_run: bool,
+        actor: &ActorView,
+    ) -> io::Result<Record> {
+        self.change_inner(change, dry_run, Some(actor))
+    }
+
+    fn change_inner(
+        &self,
+        change: Change,
+        dry_run: bool,
+        actor: Option<&ActorView>,
+    ) -> io::Result<Record> {
         let (operation, row_id, mut after, mut evidence) = change.parts()?;
+        check_locked(after.as_ref(), actor)?;
         let lock = self.lock(!dry_run && operation == Operation::Add, !dry_run)?;
         let mut ledger = match &lock {
             Some(_) => self.replay(!dry_run)?,
             None => Ledger::new(INITIAL_ROAD),
         };
         let before = ledger.snapshot.rows.get(&row_id).cloned();
+        check_locked(before.as_ref(), actor)?;
         match (operation, &before) {
             (Operation::Add, Some(_)) => {
                 return Err(invalid(format!("row {row_id:?} already exists")))
@@ -236,6 +259,7 @@ impl Store {
         )?;
         if operation == Operation::Undo {
             after = ledger.undo_target(&row_id)?.clone();
+            check_locked(after.as_ref(), actor)?;
         }
         validate_move(
             before.as_ref(),

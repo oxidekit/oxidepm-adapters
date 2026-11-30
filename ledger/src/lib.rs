@@ -5,6 +5,7 @@ pub mod evidence;
 mod files;
 mod journal;
 pub mod lint;
+mod lock;
 mod row;
 mod store;
 

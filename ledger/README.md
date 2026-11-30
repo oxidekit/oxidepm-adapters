@@ -56,10 +56,14 @@ oxidepm ledger verify release
 See [the row schema](schemas/ledger-row.schema.json) for field types. Names and
 row IDs use up to 64 ASCII letters, digits, hyphens or underscores and start
 with a letter or digit. Timestamps use Unix milliseconds. Encoded rows are
-limited to 64 KiB. The caller supplies update metadata. The `locked`,
-`depends_on` and `feeder` fields are stored as metadata.
+limited to 64 KiB. The caller supplies update metadata. The `depends_on` and
+`feeder` fields are stored as metadata.
 
 ## Rules of the ledger
+
+Only a human actor may create, edit, unlock, or undo a locked row. Ledger
+checks the calling actor reported by the daemon. OxidePM refuses Ledger row
+writes from the agent socket.
 
 Adding a row with steps already recorded, changing its steps, or moving it
 into or out of `done` requires a new structured link in its `evidence` array.
