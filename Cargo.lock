@@ -1684,6 +1684,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidepm-adapter-runs"
+version = "0.5.0-rc.3"
+dependencies = [
+ "async-trait",
+ "libc",
+ "oxidepm-adapter-proto",
+ "oxidepm-adapter-sdk",
+ "oxidepm-runtime-testkit",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "oxidepm-adapter-runtime-go"
 version = "0.5.0-rc.3"
 dependencies = [

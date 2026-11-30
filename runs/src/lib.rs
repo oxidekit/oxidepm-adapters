@@ -1,0 +1,12 @@
+//! Runs work under caps and keeps an append-only run record.
+
+pub mod caps;
+mod files;
+pub mod record;
+pub mod skeleton;
+pub mod verbs;
+
+use std::sync::atomic::AtomicBool;
+
+/// Set when the adapter is stopping: running programs are ended by group.
+pub static STOPPING: AtomicBool = AtomicBool::new(false);
