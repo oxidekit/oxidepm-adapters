@@ -83,6 +83,11 @@ fn answers_initialize_ping_and_shutdown() {
 fn serves_status_and_explain_in_the_sandbox() {
     let env = Env::new(&adapter());
     assert_eq!(env.adapter_info()["state"], "ready");
+    let state = env.adapter_state_dir("guard").join("state.json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&state).unwrap()).unwrap(),
+        json!({ "schema_version": 1 })
+    );
 
     let status = env.cli(&["guard", "status"]);
     assert_eq!(status.code, 0, "{}", status.all());
@@ -146,6 +151,7 @@ fn invalid_config_keeps_guard_disabled() {
     assert_eq!(info["enabled"], false, "{info}");
     assert_eq!(info["state"], "disabled", "{info}");
     assert_ne!(env.cli(&["guard", "status"]).code, 0);
+    assert!(!state.join("state.json").exists());
 
     let log = fs::read_to_string(env.home.join("adapter-logs/guard/stderr.log")).unwrap();
     assert!(log.contains("E_GUARD_CONFIG_LOAD"), "{log}");

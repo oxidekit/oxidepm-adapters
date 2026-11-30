@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oxidepm_adapter_guard::config::Config;
+use oxidepm_adapter_guard::state::State;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{run, Exit, Output, Service};
 use serde_json::json;
@@ -49,8 +50,12 @@ impl Service for Guard {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let exit = run("guard", env!("CARGO_PKG_VERSION"), |init| {
-        if let Err(error) = Config::load(Path::new(&init.paths.state)) {
+        let state_dir = Path::new(&init.paths.state);
+        if let Err(error) = Config::load(state_dir) {
             refuse(error);
+        }
+        if let Err(error) = State::open(state_dir) {
+            refuse(format_args!("state.json: {error}"));
         }
         Guard
     })

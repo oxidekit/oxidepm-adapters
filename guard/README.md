@@ -65,3 +65,12 @@ Unknown keys and invalid values prevent startup.
 Guard's filesystem grant covers its own state directory. Configured paths
 are declarations and do not change that grant. The manifest requests no
 network, process spawning, or admission permission.
+
+## State
+
+On its first startup, Guard creates `state.json` alongside `config.toml` with
+owner-only permissions. The initial state contains `"schema_version": 1`.
+Guard syncs a temporary file in the same directory, renames it over the
+destination, and syncs the directory. Startup reads only the committed file.
+Invalid state or an unsupported schema version prevents startup and leaves the
+file intact.
