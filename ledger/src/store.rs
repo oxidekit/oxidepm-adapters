@@ -2,22 +2,19 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::files::{invalid, open_private, private_dir, remove_if_present, sync_dir, write_atomic};
-use crate::row::{check_id, MAX_ROW_BYTES};
+use crate::files::{invalid, open_private, private_dir, write_atomic};
+use crate::journal::{hash, Journal};
+use crate::row::check_id;
 use crate::{percent, Row};
 
 const SCHEMA_VERSION: u32 = 1;
 const CURRENT: &str = "current.json";
-const HISTORY: &str = "history.jsonl";
-const PENDING: &str = "history.pending";
 const INITIAL_ROAD_FILE: &str = "1.json";
-const MAX_LINE_BYTES: usize = 2 * MAX_ROW_BYTES + 1024;
 const INITIAL_ROAD: Road = Road {
     schema_version: SCHEMA_VERSION,
     version: 1,
@@ -85,33 +82,7 @@ pub struct Entry {
     pub after: Option<Row>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Record {
-    pub entry: Entry,
-    pub sha256: String,
-}
-
-impl Record {
-    fn new(entry: Entry) -> io::Result<Self> {
-        let sha256 = hash(&serde_json::to_vec(&entry)?);
-        Ok(Self { entry, sha256 })
-    }
-
-    fn line(&self) -> io::Result<Vec<u8>> {
-        let mut line = serde_json::to_vec(self)?;
-        line.push(b'\n');
-        Ok(line)
-    }
-
-    fn decode(line: &[u8]) -> io::Result<Self> {
-        let record: Self = serde_json::from_slice(line)?;
-        if record.line()? != line || record.sha256 != hash(&serde_json::to_vec(&record.entry)?) {
-            return Err(invalid("record checksum or encoding mismatch"));
-        }
-        Ok(record)
-    }
-}
+pub type Record = crate::journal::Record<Entry>;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -252,10 +223,10 @@ impl Store {
         ledger.apply(record.clone(), &line)?;
         if !dry_run {
             self.ensure_initial_road()?;
-            write_atomic(&self.dir, PENDING, &line)?;
-            self.append(&line)?;
+            let journal = self.journal();
+            journal.stage_and_append(&line)?;
             write_atomic(&self.dir, CURRENT, &serde_json::to_vec(&ledger.snapshot)?)?;
-            remove_if_present(&self.dir.join(PENDING))?;
+            journal.clear_stage()?;
         }
         Ok(record)
     }
@@ -303,65 +274,26 @@ impl Store {
         Ok(())
     }
 
+    fn journal(&self) -> Journal<'_> {
+        Journal {
+            dir: &self.dir,
+            file: "history.jsonl",
+            pending: "history.pending",
+            label: "history",
+        }
+    }
+
     fn replay(&self, recover: bool) -> io::Result<Ledger> {
         let road = self.road()?;
         let mut ledger = Ledger::new(road.unwrap_or(INITIAL_ROAD));
-        let mut suffix = Vec::new();
-        if let Some(file) = open_private(&self.dir.join(HISTORY), OpenOptions::new().read(true))? {
-            let mut reader = BufReader::new(file);
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                if reader
-                    .by_ref()
-                    .take((MAX_LINE_BYTES + 1) as u64)
-                    .read_until(b'\n', &mut line)?
-                    == 0
-                {
-                    break;
-                }
-                let number = ledger.records.len() + 1;
-                if line.len() > MAX_LINE_BYTES {
-                    return Err(bad_line(number, "record too large"));
-                }
-                if !line.ends_with(b"\n") {
-                    let pending = self
-                        .pending(&line, recover)?
-                        .ok_or_else(|| bad_line(number, "incomplete record"))?;
-                    suffix.extend_from_slice(&pending[line.len()..]);
-                    line = pending;
-                }
-                let record = Record::decode(&line).map_err(|error| bad_line(number, error))?;
-                ledger
-                    .apply(record, &line)
-                    .map_err(|error| bad_line(number, error))?;
-            }
-        }
+        let journal = self.journal();
+        let suffix = journal.replay(recover, |record, line| ledger.apply(record, line))?;
         if !ledger.records.is_empty() && road.is_none() {
             return Err(invalid("initial road is missing"));
         }
         self.check_snapshot(&ledger)?;
-        if !suffix.is_empty() {
-            self.append(&suffix)?;
-        }
+        journal.append(&suffix)?;
         Ok(ledger)
-    }
-
-    fn pending(&self, prefix: &[u8], recover: bool) -> io::Result<Option<Vec<u8>>> {
-        if !recover {
-            return Ok(None);
-        }
-        let Some(file) = open_private(&self.dir.join(PENDING), OpenOptions::new().read(true))?
-        else {
-            return Ok(None);
-        };
-        let mut pending = Vec::new();
-        file.take((MAX_LINE_BYTES + 1) as u64)
-            .read_to_end(&mut pending)?;
-        Ok((pending.len() <= MAX_LINE_BYTES
-            && pending.ends_with(b"\n")
-            && pending.starts_with(prefix))
-        .then_some(pending))
     }
 
     fn check_snapshot(&self, ledger: &Ledger) -> io::Result<()> {
@@ -373,14 +305,15 @@ impl Store {
             return Err(invalid("unsupported snapshot version"));
         }
         if saved.history_len > current.history_len {
-            return Err(bad_line(
-                ledger.records.len() + 1,
-                "record missing from history",
-            ));
+            return Err(self
+                .journal()
+                .bad_line(ledger.records.len() + 1, "record missing from history"));
         }
         if saved.history_len == current.history_len {
             if saved.history_sha256 != current.history_sha256 {
-                return Err(bad_line(ledger.records.len(), "snapshot checksum mismatch"));
+                return Err(self
+                    .journal()
+                    .bad_line(ledger.records.len(), "snapshot checksum mismatch"));
             }
             if saved != *current {
                 return Err(invalid("current.json does not match history"));
@@ -389,21 +322,12 @@ impl Store {
             let at = saved.history_len as usize - 1;
             let digest = ledger.records[at + 1].entry.previous_sha256.as_ref();
             if saved.history_sha256.as_ref() != digest {
-                return Err(bad_line(at + 1, "snapshot checksum mismatch"));
+                return Err(self
+                    .journal()
+                    .bad_line(at + 1, "snapshot checksum mismatch"));
             }
         }
         Ok(())
-    }
-
-    fn append(&self, bytes: &[u8]) -> io::Result<()> {
-        let mut file = open_private(
-            &self.dir.join(HISTORY),
-            OpenOptions::new().append(true).create(true),
-        )?
-        .ok_or_else(|| invalid("ledger directory was removed"))?;
-        file.write_all(bytes)?;
-        file.sync_data()?;
-        sync_dir(&self.dir)
     }
 }
 
@@ -411,12 +335,4 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     open_private(path, OpenOptions::new().read(true))?
         .map(|file| serde_json::from_reader(BufReader::new(file)).map_err(io::Error::from))
         .transpose()
-}
-
-fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn bad_line(number: usize, detail: impl std::fmt::Display) -> io::Error {
-    invalid(format!("history line {number}: {detail}"))
 }

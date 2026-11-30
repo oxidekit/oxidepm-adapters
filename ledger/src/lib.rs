@@ -1,6 +1,7 @@
 //! Roadmap rows, weighted progress and an append-only journal.
 
 mod files;
+mod journal;
 mod row;
 mod store;
 
