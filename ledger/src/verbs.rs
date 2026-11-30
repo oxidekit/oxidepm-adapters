@@ -109,17 +109,17 @@ fn decision(
         ("add", [date, text, options @ ..]) => {
             let mut links = Vec::new();
             let mut terms = Vec::new();
-            let pairs = options.chunks_exact(2);
-            if !pairs.remainder().is_empty() {
+            let (pairs, remainder) = options.as_chunks::<2>();
+            if !remainder.is_empty() {
                 return Err(usage());
             }
-            for pair in pairs {
-                let target = match pair[0] {
+            for &[option, value] in pairs {
+                let target = match option {
                     "--link" => &mut links,
                     "--removed" => &mut terms,
                     _ => return Err(usage()),
                 };
-                target.push(pair[1].to_owned());
+                target.push(value.to_owned());
             }
             let decision =
                 store.add_decision((*date).into(), (*text).into(), links, terms, dry_run)?;
