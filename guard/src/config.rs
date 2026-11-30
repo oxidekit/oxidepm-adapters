@@ -7,14 +7,34 @@ use std::path::{Component, Path, PathBuf};
 use oxidepm_core::validate::{check_app_name, check_tag, MAX_NAME_LEN};
 use serde::Deserialize;
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
+use crate::floors::{metric_rules, Thresholds};
+
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub sample_interval_seconds: u32,
+    pub minimum_dwell_seconds: u32,
+    pub release_spacing_seconds: u32,
     pub floors: Floors,
     pub mounts: BTreeMap<String, PathBuf>,
     pub tags: BTreeMap<String, Vec<String>>,
     pub slot_rules: BTreeMap<String, SlotRule>,
     pub protected_paths: Vec<PathBuf>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            sample_interval_seconds: 10,
+            minimum_dwell_seconds: 30,
+            release_spacing_seconds: 30,
+            floors: Floors::default(),
+            mounts: BTreeMap::new(),
+            tags: BTreeMap::new(),
+            slot_rules: BTreeMap::new(),
+            protected_paths: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
@@ -24,6 +44,7 @@ pub struct Floors {
     pub ram_available_min_bytes: Option<u64>,
     pub swap_used_max_bytes: Option<u64>,
     pub disk_free_min_bytes: BTreeMap<String, u64>,
+    pub thresholds: BTreeMap<String, Thresholds>,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -42,7 +63,7 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
             detail: detail.into(),
@@ -78,6 +99,19 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        for (name, seconds) in [
+            ("sample_interval_seconds", self.sample_interval_seconds),
+            ("minimum_dwell_seconds", self.minimum_dwell_seconds),
+            ("release_spacing_seconds", self.release_spacing_seconds),
+        ] {
+            if seconds == 0 {
+                return Err(ConfigError::new(
+                    "E_GUARD_CONFIG_TIMING",
+                    format!("{name} must be greater than zero"),
+                ));
+            }
+        }
+
         if self
             .floors
             .load_1m_max
@@ -111,6 +145,7 @@ impl Config {
                 ));
             }
         }
+        metric_rules(self)?;
 
         for (app, tags) in &self.tags {
             if check_app_name(app).is_err() {
@@ -260,6 +295,55 @@ mod tests {
             "[floors]\nram_available_min_bytes = 0",
             "E_GUARD_CONFIG_RAM",
         );
+    }
+
+    #[test]
+    fn requires_positive_sampling_and_transition_intervals() {
+        for key in [
+            "sample_interval_seconds",
+            "minimum_dwell_seconds",
+            "release_spacing_seconds",
+        ] {
+            assert_error(&format!("{key} = 0"), "E_GUARD_CONFIG_TIMING");
+        }
+        let config = Config::default();
+        assert_eq!(config.sample_interval_seconds, 10);
+        assert_eq!(config.minimum_dwell_seconds, 30);
+        assert_eq!(config.release_spacing_seconds, 30);
+    }
+
+    #[test]
+    fn validates_threshold_metrics_units_and_order() {
+        let thresholds = "[floors.thresholds.load_1m]\nwarn_exit = 6\nwarn_enter = 8\nfreeze_exit = 9\nfreeze_enter = 10\n";
+        assert!(Config::parse(thresholds).is_ok());
+        assert!(Config::parse(
+            r#"
+            [mounts]
+            scratch = "/"
+            [floors.thresholds."disk_free_bytes.scratch"]
+            warn_exit = 12
+            warn_enter = 10
+            freeze_exit = 9
+            freeze_enter = 8
+            "#,
+        )
+        .is_ok());
+
+        for invalid in [
+            thresholds.replace("load_1m", "missing"),
+            thresholds.replace("warn_exit = 6", "warn_exit = 8"),
+            thresholds.replace("freeze_exit = 9", "freeze_exit = 7"),
+            thresholds.replace("freeze_enter = 10", "freeze_enter = inf"),
+            thresholds
+                .replace("load_1m", "psi_cpu_some_avg10")
+                .replace("freeze_enter = 10", "freeze_enter = 101"),
+            thresholds
+                .replace("load_1m", "swap_used_bytes")
+                .replace("warn_exit = 6", "warn_exit = 6.5"),
+            format!("[floors]\nload_1m_max = 10.0\n{thresholds}"),
+        ] {
+            assert_error(&invalid, "E_GUARD_CONFIG_THRESHOLDS");
+        }
     }
 
     #[test]
