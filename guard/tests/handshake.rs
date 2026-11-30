@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -111,4 +112,41 @@ fn serves_status_and_explain_in_the_sandbox() {
             reply.all()
         );
     }
+}
+
+#[test]
+fn invalid_config_keeps_guard_disabled() {
+    let env = Env::bare(&[]);
+    let package = adapter().package();
+    let archive = env.dir.path().join("guard.tar.gz");
+    fs::write(&archive, &package.archive).unwrap();
+    let imported = env.cli(&[
+        "adapter",
+        "import",
+        archive.to_str().unwrap(),
+        "--sha256",
+        &package.archive_sha,
+    ]);
+    assert_eq!(imported.code, 0, "{}", imported.all());
+
+    let state = env.adapter_state_dir("guard");
+    fs::write(state.join("config.toml"), "[floors]\nload_1m_max = 0.0\n").unwrap();
+    let enabled = env.cli_raw(&[
+        "adapter",
+        "enable",
+        "guard",
+        "--accept",
+        &package.fingerprint,
+    ]);
+    assert_ne!(enabled.code, 0, "{}", enabled.all());
+
+    let info = env.cli(&["--json", "adapter", "info", "guard"]);
+    assert_eq!(info.code, 0, "{}", info.all());
+    let info: Value = serde_json::from_str(&info.stdout).unwrap();
+    assert_eq!(info["enabled"], false, "{info}");
+    assert_eq!(info["state"], "disabled", "{info}");
+    assert_ne!(env.cli(&["guard", "status"]).code, 0);
+
+    let log = fs::read_to_string(env.home.join("adapter-logs/guard/stderr.log")).unwrap();
+    assert!(log.contains("E_GUARD_CONFIG_LOAD"), "{log}");
 }

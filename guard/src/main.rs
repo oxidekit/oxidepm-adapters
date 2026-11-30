@@ -1,6 +1,8 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{run, Exit, Output, Service};
 use serde_json::json;
@@ -46,8 +48,19 @@ impl Service for Guard {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Exit::Refused(reason) = run("guard", env!("CARGO_PKG_VERSION"), |_| Guard).await {
-        eprintln!("guard: {reason}");
-        std::process::exit(1);
+    let exit = run("guard", env!("CARGO_PKG_VERSION"), |init| {
+        if let Err(error) = Config::load(Path::new(&init.paths.state)) {
+            refuse(error);
+        }
+        Guard
+    })
+    .await;
+    if let Exit::Refused(reason) = exit {
+        refuse(reason);
     }
+}
+
+fn refuse(reason: impl std::fmt::Display) -> ! {
+    eprintln!("guard: {reason}");
+    std::process::exit(1)
 }

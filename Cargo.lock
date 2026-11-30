@@ -1575,10 +1575,13 @@ dependencies = [
  "async-trait",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
+ "oxidepm-core",
  "oxidepm-runtime-testkit",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]
