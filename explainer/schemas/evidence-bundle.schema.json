@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OxidePM evidence bundle",
+  "description": "The only input an explanation model is shown. Structured fields only: no log lines, no free text from apps, no environment values and no paths.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "bundle_id", "created", "truncated", "dropped_items", "scrubbed", "items", "machine", "history"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "bundle_id": { "type": "string", "pattern": "^b-[0-9a-f]{16}$" },
+    "created": { "type": "integer", "minimum": 0, "description": "Milliseconds since the Unix epoch." },
+    "truncated": { "type": "boolean" },
+    "dropped_items": { "type": "integer", "minimum": 0 },
+    "scrubbed": { "type": "integer", "minimum": 0 },
+    "items": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/item" } },
+    "machine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["load_centi", "mem_used_pct", "swap_used_pct", "disk_free_mib"],
+      "properties": {
+        "load_centi": { "type": ["integer", "null"], "minimum": 0 },
+        "mem_used_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+        "swap_used_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+        "disk_free_mib": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "history": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["item_id", "verdict", "at"],
+        "properties": {
+          "item_id": { "$ref": "#/$defs/label" },
+          "verdict": { "enum": ["resolved", "wrong"] },
+          "at": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "label": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$", "maxLength": 64 },
+    "key": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$", "maxLength": 32 },
+    "enum_value": { "type": "string", "pattern": "^[a-z0-9_]{1,24}$", "maxLength": 24 },
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "app", "severity", "first_seen", "last_seen", "facts", "evidence_ids"],
+      "properties": {
+        "id": { "$ref": "#/$defs/label" },
+        "kind": { "$ref": "#/$defs/label" },
+        "app": { "$ref": "#/$defs/label" },
+        "severity": { "enum": ["warning", "critical"] },
+        "transition": { "enum": ["new", "worsening", "resolved"] },
+        "first_seen": { "type": "integer", "minimum": 0 },
+        "last_seen": { "type": "integer", "minimum": 0 },
+        "facts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["numbers", "enums", "ages"],
+          "properties": {
+            "numbers": { "type": "object", "maxProperties": 16, "propertyNames": { "$ref": "#/$defs/key" }, "additionalProperties": { "type": "integer", "minimum": 0 } },
+            "enums": { "type": "object", "maxProperties": 16, "propertyNames": { "$ref": "#/$defs/key" }, "additionalProperties": { "$ref": "#/$defs/enum_value" } },
+            "ages": { "type": "object", "maxProperties": 16, "propertyNames": { "$ref": "#/$defs/key" }, "additionalProperties": { "type": "integer", "minimum": 0, "description": "Seconds." } }
+          }
+        },
+        "evidence_ids": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/label" } }
+      }
+    }
+  }
+}
