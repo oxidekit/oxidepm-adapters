@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-proto"
-version = "0.5.0-rc.3"
+version = "0.5.0-rc.4"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-core"
-version = "0.5.0-rc.3"
+version = "0.5.0-rc.4"
 dependencies = [
  "chrono",
  "cron",
@@ -1769,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-fetch"
-version = "0.5.0-rc.3"
+version = "0.5.0-rc.4"
 dependencies = [
  "flate2",
  "reqwest",
