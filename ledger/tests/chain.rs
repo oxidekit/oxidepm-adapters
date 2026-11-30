@@ -3,7 +3,7 @@ mod common;
 use std::fs;
 use std::sync::Barrier;
 
-use common::row;
+use common::{add_gate, gate, row};
 use oxidepm_adapter_ledger::{Change, RowState, Store};
 use sha2::{Digest, Sha256};
 
@@ -12,9 +12,9 @@ fn verify_names_the_first_edited_line_including_a_tail_edit() {
     let state = tempfile::tempdir().unwrap();
     let store = Store::open(state.path(), "release").unwrap();
     for id in ["first", "second", "third"] {
-        store
-            .change(Change::Add(row(id, 1, 1, RowState::Running)), false)
-            .unwrap();
+        let mut item = row(id, 1, 1, RowState::Running);
+        add_gate(&mut item, "initial");
+        store.change(Change::Add(item), false).unwrap();
     }
     let path = state.path().join("ledgers/release/history.jsonl");
     let original = fs::read_to_string(&path).unwrap();
@@ -42,9 +42,11 @@ fn verify_names_the_first_edited_line_including_a_tail_edit() {
 fn undo_appends_and_restores_the_previous_row() {
     let state = tempfile::tempdir().unwrap();
     let store = Store::open(state.path(), "release").unwrap();
-    let original = row("first", 2, 1, RowState::Running);
+    let mut original = row("first", 2, 1, RowState::Running);
+    add_gate(&mut original, "initial");
     let mut updated = original.clone();
     updated.steps = 4;
+    add_gate(&mut updated, "updated");
     updated.detail_private = "build notes".into();
     store.change(Change::Add(original.clone()), false).unwrap();
     store.change(Change::Set(updated), false).unwrap();
@@ -54,7 +56,12 @@ fn undo_appends_and_restores_the_previous_row() {
 
     let path = state.path().join("ledgers/release/history.jsonl");
     let prefix = fs::read(&path).unwrap();
-    store.change(Change::Undo("first".into()), false).unwrap();
+    store
+        .change(
+            Change::UndoWithEvidence("first".into(), gate("revert")),
+            false,
+        )
+        .unwrap();
     let all = fs::read(&path).unwrap();
     assert!(all.starts_with(&prefix));
     let previous_line = prefix
@@ -71,7 +78,12 @@ fn undo_appends_and_restores_the_previous_row() {
     assert_eq!(view.records.len(), 4);
     assert_eq!(view.snapshot.rows["first"], original);
 
-    store.change(Change::Undo("first".into()), false).unwrap();
+    store
+        .change(
+            Change::UndoWithEvidence("first".into(), gate("remove")),
+            false,
+        )
+        .unwrap();
     let view = store.read().unwrap();
     assert!(!view.snapshot.rows.contains_key("first"));
     assert!(view.snapshot.rows.contains_key("second"));

@@ -156,7 +156,10 @@ fn imports_markdown_once_and_shows_decision_references_on_rows() {
     assert_eq!(list["decisions"][0]["date"], "2026-11-26");
 
     let mut item = row("build", 1, 0, RowState::Open);
-    item.evidence.push("decision: 34".into());
+    item.evidence
+        .push(oxidepm_adapter_ledger::evidence::Evidence::Legacy(
+            "decision: 34".into(),
+        ));
     result(invoke(
         &env,
         &[],

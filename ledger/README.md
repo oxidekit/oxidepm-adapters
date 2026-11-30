@@ -14,7 +14,7 @@ enforced.
 | `oxidepm ledger show NAME [--after ID]` | Overall percent and active rows ordered by ID, including completed rows on the current road. |
 | `oxidepm ledger add NAME ROW_JSON` | Add a row with a new ID. The first add creates the ledger and its initial road. |
 | `oxidepm ledger set NAME ROW_JSON` | Replace the full contents of an existing row with the same ID. |
-| `oxidepm ledger undo NAME ID` | Revert the most recent add or set for that row that is still in effect. Undoing an add removes the row. |
+| `oxidepm ledger undo NAME ID [--evidence LINK_JSON]` | Revert the most recent add or set for that row that is still in effect. Undoing an add removes the row. |
 | `oxidepm ledger history NAME [--after SEQUENCE]` | Show journal entries in ascending sequence order. |
 | `oxidepm ledger verify NAME` | Check the row and decision journals and report the first invalid record. |
 
@@ -41,7 +41,11 @@ oxidepm ledger add release '{
   "updated_by": "operator",
   "updated_at": 1796054400000,
   "depends_on": [],
-  "evidence": [],
+  "evidence": [{
+    "kind": "gate",
+    "ref": "linux-build.json",
+    "checksum": "9d0dcae052b3891e0a73fc857358e796add5504f2639f010695c21c25fd1c008"
+  }],
   "feeder": null,
   "last_moved": 1796054400000
 }'
@@ -53,7 +57,33 @@ See [the row schema](schemas/ledger-row.schema.json) for field types. Names and
 row IDs use up to 64 ASCII letters, digits, hyphens or underscores and start
 with a letter or digit. Timestamps use Unix milliseconds. Encoded rows are
 limited to 64 KiB. The caller supplies update metadata. The `locked`,
-`depends_on`, `evidence` and `feeder` fields are stored as metadata.
+`depends_on` and `feeder` fields are stored as metadata.
+
+## Rules of the ledger
+
+Adding a row with steps already recorded, changing its steps, or moving it
+into or out of `done` requires a new structured link in its `evidence` array.
+Use a link with `kind` and a `ref` of up to 256 bytes. Copying the row's existing
+links into a replacement leaves the evidence for the new move missing.
+
+- A `decision` link uses the decision number as a string, such as
+  `{"kind":"decision","ref":"34"}`. The number must exist in the same ledger.
+  If supplied, the SHA-256 checksum must match the compact JSON of the
+  original decision object in its journal entry.
+- A `commit`, `gate`, or `manifest` link requires the caller's SHA-256 checksum
+  as 64 hex digits. Ledger's filesystem grant covers its own state directory.
+  It stores these references with the status `unverified: outside the grant`.
+  Compute the checksum from the evidence on the calling side before sending
+  the link.
+
+Ledger sets each structured link's verification status. `show` displays the
+status in text and JSON. Earlier string links remain readable as part of
+existing rows and history. A new move requires a structured link.
+
+When an undo changes progress, supply the link with `--evidence LINK_JSON`.
+Ledger records that link on the undo entry and restores the previous row
+contents. Use `oxidepm --json ledger history NAME` to see the full undo link
+and its checksum.
 
 ## Decisions and brief lint
 
@@ -74,9 +104,8 @@ links as `removed: TERM`.
 | `oxidepm ledger lint NAME --decisions [--after NUMBER] [--] BRIEF_TEXT` | Report the number and text of each matching removed decision. |
 
 To revise a decision, add its successor and supersede the original. The
-original text and links stay in the journal. Row evidence can refer to a
-decision by including a string such as `"decision: 34"` in `evidence`.
-`ledger show` prints the reference beneath the row.
+original text and links stay in the journal. `ledger show` prints each row's
+decision references beneath it.
 
 Pass the full Markdown or brief as one quoted argument. To read a file in
 the calling shell, use command substitution.

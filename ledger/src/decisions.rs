@@ -137,6 +137,10 @@ impl Decisions {
         self.entries.values().map(StoredDecision::view)
     }
 
+    pub(crate) fn original(&self, n: u64) -> Option<&Decision> {
+        self.entries.get(&n).map(|stored| &stored.original)
+    }
+
     pub(crate) fn record_count(&self) -> u64 {
         self.head.sequence
     }

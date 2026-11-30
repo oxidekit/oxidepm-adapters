@@ -1,3 +1,4 @@
+use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceKind, EvidenceLink, Verification};
 use oxidepm_adapter_ledger::{Row, RowState};
 
 pub fn row(id: &str, weight: u32, steps: u8, state: RowState) -> Row {
@@ -19,4 +20,19 @@ pub fn row(id: &str, weight: u32, steps: u8, state: RowState) -> Row {
         feeder: None,
         last_moved: None,
     }
+}
+
+#[allow(dead_code)]
+pub fn gate(reference: &str) -> EvidenceLink {
+    EvidenceLink {
+        kind: EvidenceKind::Gate,
+        reference: reference.into(),
+        checksum: Some("a".repeat(64)),
+        verification: Some(Verification::OutsideGrant),
+    }
+}
+
+#[allow(dead_code)]
+pub fn add_gate(row: &mut Row, reference: &str) {
+    row.evidence.push(Evidence::Link(gate(reference)));
 }

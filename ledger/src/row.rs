@@ -2,6 +2,8 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
+use crate::evidence::Evidence;
+
 pub(crate) const MAX_ROW_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -28,7 +30,7 @@ pub struct Row {
     pub updated_by: String,
     pub updated_at: u64,
     pub depends_on: Vec<String>,
-    pub evidence: Vec<String>,
+    pub evidence: Vec<Evidence>,
     pub feeder: Option<String>,
     pub last_moved: Option<u64>,
 }

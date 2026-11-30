@@ -20,7 +20,8 @@
         "operation": { "enum": ["add", "set", "undo"] },
         "row_id": { "$ref": "ledger-row.schema.json#/$defs/id" },
         "before": { "$ref": "#/$defs/row" },
-        "after": { "$ref": "#/$defs/row" }
+        "after": { "$ref": "#/$defs/row" },
+        "evidence": { "$ref": "ledger-row.schema.json#/$defs/evidence" }
       }
     },
     "sha256": { "$ref": "#/$defs/sha256" }

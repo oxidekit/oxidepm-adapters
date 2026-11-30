@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::evidence::{validate_move, Evidence, EvidenceLink};
 use crate::files::{invalid, open_private, private_dir, write_atomic};
 use crate::journal::{hash, Journal};
 use crate::row::check_id;
@@ -50,22 +51,27 @@ pub enum Change {
     Add(Row),
     Set(Row),
     Undo(String),
+    UndoWithEvidence(String, EvidenceLink),
 }
 
 impl Change {
-    fn parts(self) -> io::Result<(Operation, String, Option<Row>)> {
+    fn parts(self) -> io::Result<(Operation, String, Option<Row>, Option<EvidenceLink>)> {
         Ok(match self {
             Self::Add(row) => {
                 row.validate()?;
-                (Operation::Add, row.id.clone(), Some(row))
+                (Operation::Add, row.id.clone(), Some(row), None)
             }
             Self::Set(row) => {
                 row.validate()?;
-                (Operation::Set, row.id.clone(), Some(row))
+                (Operation::Set, row.id.clone(), Some(row), None)
             }
             Self::Undo(id) => {
                 check_id(&id)?;
-                (Operation::Undo, id, None)
+                (Operation::Undo, id, None, None)
+            }
+            Self::UndoWithEvidence(id, evidence) => {
+                check_id(&id)?;
+                (Operation::Undo, id, None, Some(evidence))
             }
         })
     }
@@ -80,6 +86,8 @@ pub struct Entry {
     pub row_id: String,
     pub before: Option<Row>,
     pub after: Option<Row>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<EvidenceLink>,
 }
 
 pub type Record = crate::journal::Record<Entry>;
@@ -200,7 +208,7 @@ impl Store {
     /// Apply a change under an exclusive lock. A dry run validates the same operation under a
     /// shared lock and returns the proposed record without creating files.
     pub fn change(&self, change: Change, dry_run: bool) -> io::Result<Record> {
-        let (operation, row_id, mut after) = change.parts()?;
+        let (operation, row_id, mut after, mut evidence) = change.parts()?;
         let lock = self.lock(!dry_run && operation == Operation::Add, !dry_run)?;
         let mut ledger = match &lock {
             Some(_) => self.replay(!dry_run)?,
@@ -214,9 +222,27 @@ impl Store {
             (Operation::Set | Operation::Undo, None) => {
                 return Err(invalid(format!("no row with ID {row_id:?}")));
             }
-            (Operation::Undo, Some(_)) => after = ledger.undo_target(&row_id)?.clone(),
             _ => {}
         }
+        self.verify_evidence(
+            after
+                .iter_mut()
+                .flat_map(|row| row.evidence.iter_mut())
+                .filter_map(|evidence| match evidence {
+                    Evidence::Legacy(_) => None,
+                    Evidence::Link(link) => Some(link),
+                })
+                .chain(evidence.iter_mut()),
+        )?;
+        if operation == Operation::Undo {
+            after = ledger.undo_target(&row_id)?.clone();
+        }
+        validate_move(
+            before.as_ref(),
+            after.as_ref(),
+            operation == Operation::Undo,
+            evidence.as_ref(),
+        )?;
         let record = Record::new(Entry {
             sequence: ledger
                 .snapshot
@@ -228,6 +254,7 @@ impl Store {
             row_id,
             before,
             after,
+            evidence,
         })?;
         let line = record.line()?;
         ledger.apply(record.clone(), &line)?;

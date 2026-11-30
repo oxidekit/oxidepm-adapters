@@ -10,7 +10,20 @@
   ],
   "$defs": {
     "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
-    "timestamp": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+    "timestamp": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "ref"],
+      "properties": {
+        "kind": { "enum": ["commit", "gate", "decision", "manifest"] },
+        "ref": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "checksum": { "type": ["string", "null"], "pattern": "^[a-fA-F0-9]{64}$" },
+        "verification": { "enum": ["verified", "unverified: outside the grant", null] }
+      },
+      "if": { "properties": { "kind": { "enum": ["commit", "gate", "manifest"] } } },
+      "then": { "required": ["checksum"], "properties": { "checksum": { "type": "string" } } }
+    }
   },
   "properties": {
     "id": { "$ref": "#/$defs/id" },
@@ -26,7 +39,9 @@
     "updated_by": { "type": "string" },
     "updated_at": { "$ref": "#/$defs/timestamp" },
     "depends_on": { "type": "array", "items": { "$ref": "#/$defs/id" } },
-    "evidence": { "type": "array", "items": { "type": "string" } },
+    "evidence": { "type": "array", "items": { "anyOf": [
+      { "$ref": "#/$defs/evidence" }, { "type": "string" }
+    ] } },
     "feeder": { "type": ["string", "null"] },
     "last_moved": { "anyOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] }
   }

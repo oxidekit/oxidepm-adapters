@@ -1,6 +1,6 @@
 mod common;
 
-use common::row;
+use common::{add_gate, row};
 use oxidepm_adapter_ledger::{Row, RowState};
 use serde_json::json;
 
@@ -41,7 +41,8 @@ use oxidepm_adapter_ledger::{Change, Store};
 fn writes_private_versioned_files_and_reopens_them() {
     let state = tempfile::tempdir().unwrap();
     let store = Store::open(state.path(), "release").unwrap();
-    let original = row("build", 5, 3, RowState::Running);
+    let mut original = row("build", 5, 3, RowState::Running);
+    add_gate(&mut original, "initial");
     assert!(store.read().unwrap().snapshot.rows.is_empty());
     assert!(!state.path().join("ledgers").exists());
     store.change(Change::Add(original.clone()), false).unwrap();
@@ -96,7 +97,8 @@ fn invalid_and_previewed_changes_leave_the_ledger_unchanged() {
     let state = tempfile::tempdir().unwrap();
     assert!(Store::open(state.path(), "bad/name").is_err());
     let store = Store::open(state.path(), "release").unwrap();
-    let original = row("build", 5, 1, RowState::Running);
+    let mut original = row("build", 5, 1, RowState::Running);
+    add_gate(&mut original, "initial");
     assert!(store.change(Change::Set(original.clone()), false).is_err());
     assert!(store
         .change(Change::Add(row("new", 1, 11, RowState::Running)), false)
@@ -108,6 +110,7 @@ fn invalid_and_previewed_changes_leave_the_ledger_unchanged() {
     assert!(store.change(Change::Add(original.clone()), false).is_err());
     let mut preview = original.clone();
     preview.steps = 2;
+    add_gate(&mut preview, "preview");
     store.change(Change::Set(preview), true).unwrap();
     assert_eq!(store.read().unwrap().snapshot.rows["build"], original);
     assert_eq!(store.read().unwrap().records.len(), 1);
@@ -118,16 +121,19 @@ fn replays_newer_history_when_the_snapshot_is_stale() {
     let state = tempfile::tempdir().unwrap();
     let store = Store::open(state.path(), "release").unwrap();
     let mut row = row("build", 1, 1, RowState::Running);
+    add_gate(&mut row, "initial");
     store.change(Change::Add(row.clone()), false).unwrap();
     let current = state.path().join("ledgers/release/current.json");
     let stale = fs::read(&current).unwrap();
     row.steps = 2;
+    add_gate(&mut row, "second");
     store.change(Change::Set(row.clone()), false).unwrap();
     fs::write(&current, stale).unwrap();
 
     let reopened = Store::open(state.path(), "release").unwrap();
     assert_eq!(reopened.read().unwrap().snapshot.rows["build"], row);
     row.steps = 3;
+    add_gate(&mut row, "third");
     reopened.change(Change::Set(row.clone()), false).unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(current).unwrap()).unwrap();
     assert_eq!(saved["history_len"], 3);

@@ -3,6 +3,7 @@ use std::io;
 use std::path::Path;
 
 use oxidepm_adapter_ledger::decisions::{no_decision, number_arg, DecisionStatus, DecisionView};
+use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceLink};
 use oxidepm_adapter_ledger::lint::removed_decisions;
 use oxidepm_adapter_ledger::{Change, Operation, RowState, Store};
 use serde::Serialize;
@@ -12,7 +13,7 @@ const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     show NAME [--after ID]\n\
     add NAME ROW_JSON\n\
     set NAME ROW_JSON\n\
-    undo NAME ID\n\
+    undo NAME ID [--evidence LINK_JSON]\n\
     history NAME [--after SEQUENCE]\n\
     verify NAME\n\
     decision add NAME DATE TEXT [--link LINK]... [--removed TERM]...\n\
@@ -59,12 +60,7 @@ pub fn execute(state: &Path, argv: &[String], dry_run: bool) -> io::Result<Reply
     let store = Store::open(state, name)?;
     match (*command, rest) {
         ("add" | "set", [input]) => {
-            let row = serde_json::from_str(input).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid row JSON: {error}"),
-                )
-            })?;
+            let row = parse_json(input, "row")?;
             let change = if *command == "add" {
                 Change::Add(row)
             } else {
@@ -73,6 +69,15 @@ pub fn execute(state: &Path, argv: &[String], dry_run: bool) -> io::Result<Reply
             update(&store, name, change, dry_run)
         }
         ("undo", [id]) => update(&store, name, Change::Undo((*id).into()), dry_run),
+        ("undo", [id, "--evidence", input]) => {
+            let evidence = parse_json(input, "evidence link")?;
+            update(
+                &store,
+                name,
+                Change::UndoWithEvidence((*id).into(), evidence),
+                dry_run,
+            )
+        }
         ("show", [] | ["--after", _]) => show(&store, name, rest.get(1).copied().unwrap_or("")),
         ("history", [] | ["--after", _]) => {
             let after = rest
@@ -96,6 +101,15 @@ pub fn execute(state: &Path, argv: &[String], dry_run: bool) -> io::Result<Reply
         ("lint", ["--decisions", rest @ ..]) => lint(&store, name, rest),
         _ => Err(usage()),
     }
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(input: &str, label: &str) -> io::Result<T> {
+    serde_json::from_str(input).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {label} JSON: {error}"),
+        )
+    })
 }
 
 fn decision(
@@ -265,13 +279,18 @@ fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
             .take(100)
             .collect();
         writeln!(text, "{}  {state}  {}/10  {title}", row.id, row.steps).expect("write to string");
-        for n in row
-            .evidence
-            .iter()
-            .filter_map(|link| link.strip_prefix("decision:"))
-            .filter_map(|n| number_arg(n.trim()).ok())
-        {
-            writeln!(text, "  decision: {n}").expect("write to string");
+        for evidence in &row.evidence {
+            match evidence {
+                Evidence::Legacy(link) => {
+                    if let Some(n) = link
+                        .strip_prefix("decision:")
+                        .and_then(|n| number_arg(n.trim()).ok())
+                    {
+                        writeln!(text, "  decision: {n}").expect("write to string");
+                    }
+                }
+                Evidence::Link(link) => write_evidence(&mut text, link),
+            }
         }
     }
     if let Some(next) = next_after {
@@ -306,6 +325,9 @@ fn history(store: &Store, name: &str, after: u64) -> io::Result<Reply> {
             entry.row_id
         )
         .expect("write to string");
+        if let Some(link) = &entry.evidence {
+            write_evidence(&mut text, link);
+        }
     }
     if let Some(next) = next_after {
         writeln!(text, "More records available with --after {next}.").expect("write to string");
@@ -314,6 +336,20 @@ fn history(store: &Store, name: &str, after: u64) -> io::Result<Reply> {
         text,
         json!({"name": name, "records": records, "next_after": next_after}),
     ))
+}
+
+fn write_evidence(text: &mut String, link: &EvidenceLink) {
+    write!(
+        text,
+        "  {}: {}",
+        link.kind.as_str(),
+        link.reference.escape_debug()
+    )
+    .expect("write to string");
+    if let Some(verification) = link.verification {
+        write!(text, " ({})", verification.as_str()).expect("write to string");
+    }
+    text.push('\n');
 }
 
 fn page<T: Serialize>(values: impl Iterator<Item = T>) -> io::Result<(Vec<T>, bool)> {
