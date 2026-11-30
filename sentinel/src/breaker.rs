@@ -3,15 +3,28 @@ use std::time::Duration;
 use chrono::{SecondsFormat, TimeDelta, Utc};
 use oxidepm_adapter_sdk::Host;
 use oxidepm_adapter_sentinel::rules::logpat::{Action, LogMatch};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
+const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const HOLD_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn apply(host: Host, mut hit: LogMatch) -> (LogMatch, String) {
     let app = hit.app_id();
-    let selector = json!({"by": "id", "value": app});
     let breaker = hit.action == Action::Breaker;
+    let hold_app = if breaker {
+        let Some(target) = breaker_hold_target(&host, app).await else {
+            return (
+                hit,
+                "Daemon status did not identify the app hold target".into(),
+            );
+        };
+        target
+    } else {
+        app
+    };
+    let cluster = hold_app != app;
     let reason = if breaker {
         "Sentinel login circuit breaker"
     } else {
@@ -23,7 +36,7 @@ pub async fn apply(host: Host, mut hit: LogMatch) -> (LogMatch, String) {
         HOLD_TIMEOUT,
         host.request(json!({
             "type": "set_hold",
-            "app": selector,
+            "app": {"by": "id", "value": hold_app},
             "reason": reason,
             "expires": expires,
             "gate_crash_restarts": true,
@@ -37,7 +50,11 @@ pub async fn apply(host: Host, mut hit: LogMatch) -> (LogMatch, String) {
     }
 
     hit.expires_at = hit.expires_at.max(until.timestamp_millis() as u64);
-    let detail = format!("Hold set until {expires}");
+    let detail = if cluster {
+        format!("Cluster held until {expires}")
+    } else {
+        format!("Hold set until {expires}")
+    };
     if !breaker {
         return (hit, detail);
     }
@@ -50,15 +67,65 @@ pub async fn apply(host: Host, mut hit: LogMatch) -> (LogMatch, String) {
 
     let outcome = match tokio::time::timeout(
         STOP_TIMEOUT,
-        host.request(json!({"type": "stop", "selector": selector})),
+        host.request(json!({"type": "stop", "selector": {"by": "id", "value": app}})),
     )
     .await
     {
-        Ok(Ok(response)) if stopped(&response, app) => "app stopped or already stopped",
+        Ok(Ok(response)) if stopped(&response, app) => {
+            if cluster {
+                "instance stopped or already stopped"
+            } else {
+                "app stopped or already stopped"
+            }
+        }
+        Ok(Ok(_)) if cluster => "instance could not be stopped on its own",
         Ok(Ok(_)) => "daemon refused the app stop",
+        _ if cluster => "daemon did not confirm the instance stop",
         _ => "daemon did not confirm the app stop",
     };
     (hit, format!("{detail}. Stop result: {outcome}"))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StatusResponse {
+    Status { apps: Vec<StatusApp> },
+}
+
+#[derive(Deserialize)]
+struct StatusApp {
+    spec: StatusSpec,
+}
+
+#[derive(Deserialize)]
+struct StatusSpec {
+    id: u32,
+    name: String,
+    instances: u32,
+    instance_id: Option<u32>,
+}
+
+async fn breaker_hold_target(host: &Host, app: u32) -> Option<u32> {
+    // Only the redacted status includes cluster membership fields.
+    let response = tokio::time::timeout(STATUS_TIMEOUT, host.request(json!({"type": "status"})))
+        .await
+        .ok()?
+        .ok()?;
+    let StatusResponse::Status { apps } = serde_json::from_value(response).ok()?;
+    let spec = &apps.iter().find(|row| row.spec.id == app)?.spec;
+    let Some(index) = spec.instance_id else {
+        return (spec.instances == 1).then_some(app);
+    };
+    let parent_name = spec.name.strip_suffix(&format!("-{index}"))?;
+    apps.iter()
+        .map(|row| &row.spec)
+        .find(|parent| {
+            parent.name == parent_name
+                && parent.instance_id.is_none()
+                && parent.instances > 1
+                && index < parent.instances
+        })
+        .map(|parent| parent.id)
 }
 
 fn stopped(response: &Value, app: u32) -> bool {

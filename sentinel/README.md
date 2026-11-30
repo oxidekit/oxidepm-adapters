@@ -156,16 +156,19 @@ hold_secs = 300
 
 When an app reaches `count` within `window_minutes`, Sentinel asks the daemon for a hold
 with an expiry `hold_secs` into the future. After the daemon confirms the hold, Sentinel
-requests a stop for the same numeric app ID. The daemon stops that app's process group.
+requests a stop for the emitting app's numeric ID. The daemon stops that app's process group.
 If the hold is refused or unconfirmed, Sentinel reports the outcome and leaves the process
 running. If the stop is refused or unconfirmed, the hold remains until cleared or expired.
 
+For a cluster, list the instance names to watch, such as `worker-0`. An instance trip sets
+the hold on its cluster parent, which gates new starts and crash restarts for every instance.
+The stop request targets only the instance that tripped. Its siblings keep running. If the
+daemon refuses to stop the instance on its own, the item reports the refusal and the cluster
+hold expiry.
+
 `oxidepm sentinel items` shows the trip, the action outcome and the contributing line IDs.
 `oxidepm status --json` shows the effective hold expiry. The breaker counts fresh lines
-after the longer of the window and hold duration. The daemon accepts holds for standalone
-apps and cluster parents, and supplies log lines for the individual instances of a cluster.
-Sentinel keeps the action scoped to the emitting app ID, so cluster instance trips report
-a hold refusal and leave the cluster running.
+after the longer of the window and hold duration.
 
 ### Lifecycle grant
 

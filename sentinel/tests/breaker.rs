@@ -64,6 +64,10 @@ fn start(env: &Env, name: &str) -> App {
         .insert("sentinel".into(), json!({"log_stream": true}));
     let started = env.rpc(json!({"type": "start", "spec": spec}));
     assert_eq!(started["type"], "started", "{started}");
+    login_app(env, name, started["id"].as_u64().unwrap() as u32)
+}
+
+fn login_app(env: &Env, name: &str, id: u32) -> App {
     let pid = env.wait_running(name);
     let child_file = env.project().join(format!("{name}.child"));
     let mut child = None;
@@ -77,7 +81,7 @@ fn start(env: &Env, name: &str) -> App {
     assert_ne!(child_state, "Z");
     assert_eq!(group, pid);
     App {
-        id: started["id"].as_u64().unwrap() as u32,
+        id,
         pid,
         child: child.unwrap(),
     }
@@ -188,6 +192,100 @@ fn breaker_holds_and_stops_only_the_app_that_reaches_the_threshold() {
     assert!(wait_for(5, || process(app.child)
         .is_none_or(|(state, _)| state == "Z")));
     running_without_hold(&env, &other);
+}
+
+#[test]
+fn breaker_holds_the_cluster_and_stops_only_the_emitting_instance() {
+    let config = format!("{OBSERVE}{BREAKER}")
+        .replace("login-worker", "login-cluster-0")
+        .replace("other-worker", "login-cluster-1");
+    let (env, fingerprint) = install(&config);
+    if !enable(&env, &fingerprint, &[]) {
+        return;
+    }
+    let mut spec = AppSpec::new(
+        "login-cluster".into(),
+        Runtime::CMD,
+        "/bin/sh".into(),
+        env.project(),
+    );
+    spec.instances = 2;
+    spec.port = Some(24101);
+    spec.args = vec![
+        "-c".into(),
+        format!("if [ \"$PORT\" != 24101 ]; then exec sleep 120; fi\n{LOGIN_LOOP}"),
+        "fixture".into(),
+        "login-cluster-0".into(),
+    ];
+    spec.adapters
+        .insert("sentinel".into(), json!({"log_stream": true}));
+    let started = env.rpc(json!({"type": "start", "spec": spec}));
+    assert_eq!(started["type"], "started", "{started}");
+    let parent = started["id"].as_u64().unwrap() as u32;
+    let app = login_app(
+        &env,
+        "login-cluster-0",
+        started["child_ids"][0].as_u64().unwrap() as u32,
+    );
+    let sibling = started["child_ids"][1].as_u64().unwrap() as u32;
+    let sibling_pid = env.wait_running("login-cluster-1");
+    let (_, sibling_group) = process(sibling_pid).unwrap();
+    assert_eq!(sibling_group, sibling_pid);
+    assert!(wait_for(10, || item(
+        &env,
+        "log_pattern:first-lines",
+        app.id
+    )
+    .is_some()));
+    running_without_hold(&env, &app);
+    assert!(snapshot(&env, parent)["hold_until"].is_null());
+
+    let tripped_after = Utc::now();
+    release_last_line(&env, "login-cluster-0");
+    assert!(
+        wait_for(10, || item(&env, "login_breaker", app.id).is_some_and(
+            |item| {
+                item["detail"].as_str().is_some_and(|detail| {
+                    detail.contains("Cluster held until") && detail.contains("instance stopped")
+                })
+            }
+        )),
+        "{}",
+        env.cli_raw(&["sentinel", "items"]).all()
+    );
+    assert!(item(&env, "login_breaker", sibling).is_none());
+    let held = snapshot(&env, parent);
+    let expires = DateTime::parse_from_rfc3339(held["hold_until"].as_str().unwrap()).unwrap();
+    let duration = chrono::TimeDelta::seconds(120);
+    assert!(expires >= tripped_after + duration, "{held}");
+    assert!(expires <= Utc::now() + duration, "{held}");
+    assert_eq!(held["hold_reason"], "Sentinel login circuit breaker");
+    let stopped = snapshot(&env, app.id);
+    assert_eq!(stopped["state"], "stopped", "{stopped}");
+    assert_eq!(stopped["hold_until"], held["hold_until"]);
+    assert!(wait_for(5, || process(app.child)
+        .is_none_or(|(state, _)| state == "Z")));
+    let running = snapshot(&env, sibling);
+    assert_eq!(running["state"], "running", "{running}");
+    assert_eq!(running["pid"], sibling_pid);
+    assert_eq!(running["hold_until"], held["hold_until"]);
+    assert!(
+        process(sibling_pid).is_some_and(|(state, group)| state != "Z" && group == sibling_group)
+    );
+
+    let audit = fs::read_to_string(env.home.join("audit/audit-security.jsonl")).unwrap();
+    let decisions: Vec<Value> = audit
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["phase"] == "decision" && line["actor"]["label"] == "sentinel")
+        .collect();
+    assert_eq!(decisions.len(), 2, "{decisions:?}");
+    assert_eq!(decisions[0]["op"], "set_hold");
+    assert_eq!(decisions[0]["selector"], parent.to_string());
+    assert_eq!(decisions[0]["hold"]["gate_crash_restarts"], true);
+    assert_eq!(decisions[1]["op"], "stop");
+    assert_eq!(decisions[1]["selector"], app.id.to_string());
 }
 
 #[test]
