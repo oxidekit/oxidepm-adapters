@@ -88,7 +88,7 @@ pub struct Request {
 #[derive(Debug)]
 pub enum RunError {
     /// Another run of the campaign is active. The refusal is recorded.
-    Busy(Record),
+    Busy(Box<Record>),
     Io(io::Error),
 }
 
@@ -120,7 +120,7 @@ pub fn execute(
             State::Refused,
             json!({"reason": "another run of this campaign is active"}),
         )?;
-        return Err(RunError::Busy(record));
+        return Err(RunError::Busy(Box::new(record)));
     };
     store.append(&run, State::Preflight, Value::Null)?;
     if let Err(reason) = phases.preflight(&run) {
