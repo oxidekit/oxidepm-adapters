@@ -110,11 +110,16 @@ fn fill(template: &str, values: &Values) -> String {
 pub fn flags_for(kind: Kind, engine_version: Option<&str>, values: &Values) -> Flags {
     let table = table();
     let key = engine_version.and_then(major_minor);
-    let (set, row, warning) = match key.as_deref().and_then(|k| table.versions.get(k).map(|s| (k, s))) {
+    let (set, row, warning) = match key
+        .as_deref()
+        .and_then(|k| table.versions.get(k).map(|s| (k, s)))
+    {
         Some((k, set)) => (set, Some(k.to_string()), None),
         None => {
             let said = match engine_version {
-                Some(v) => format!("engine version {v:?} is not in the flag table; using the conservative flags"),
+                Some(v) => format!(
+                    "engine version {v:?} is not in the flag table; using the conservative flags"
+                ),
                 None => "the engine version is not known; using the conservative flags".to_string(),
             };
             (&table.default, None, Some(said))
@@ -145,7 +150,11 @@ mod tests {
     #[test]
     fn every_known_version_has_all_four_kinds() {
         let table = table();
-        for (version, set) in table.versions.iter().chain([(&"default".to_string(), &table.default)]) {
+        for (version, set) in table
+            .versions
+            .iter()
+            .chain([(&"default".to_string(), &table.default)])
+        {
             for kind in ["ubt", "uat", "editor-cmd", "game"] {
                 assert!(
                     set.0.get(kind).is_some_and(|l| !l.is_empty()),
@@ -177,11 +186,19 @@ mod tests {
         let ubt = flags_for(Kind::Ubt, Some("5.5.0"), &values());
         assert_eq!(ubt.row.as_deref(), Some("5.5"));
         assert_eq!(ubt.warning, None);
-        for flag in ["-NoEngineChanges", "-MaxParallelActions=8", "-Project=/p/Game.uproject"] {
+        for flag in [
+            "-NoEngineChanges",
+            "-MaxParallelActions=8",
+            "-Project=/p/Game.uproject",
+        ] {
             assert!(ubt.args.contains(&flag.to_string()), "{:?}", ubt.args);
         }
         let uat = flags_for(Kind::Uat, Some("5.5.1"), &values());
-        for flag in ["-SkipZenStore", "-LocalDataCachePath=/w/ddc", "-project=/p/Game.uproject"] {
+        for flag in [
+            "-SkipZenStore",
+            "-LocalDataCachePath=/w/ddc",
+            "-project=/p/Game.uproject",
+        ] {
             assert!(uat.args.contains(&flag.to_string()), "{:?}", uat.args);
         }
         assert_eq!(uat.args[0], "BuildCookRun");

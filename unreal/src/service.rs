@@ -83,18 +83,20 @@ fn parse(call: &InvokeParams) -> Result<Request, String> {
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    for (name, text) in [
-        ("--platform", &req.platform),
-        ("--config", &req.config),
-    ] {
+    for (name, text) in [("--platform", &req.platform), ("--config", &req.config)] {
         if !text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(format!("{name} must be letters, digits and underscores"));
         }
     }
     for (name, text) in [("--target", &req.target), ("--commandlet", &req.commandlet)] {
         if let Some(text) = text {
-            if !text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
-                return Err(format!("{name} must be letters, digits, underscores and dots"));
+            if !text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+            {
+                return Err(format!(
+                    "{name} must be letters, digits, underscores and dots"
+                ));
             }
         }
     }
@@ -135,7 +137,10 @@ fn invoke_blocking(call: InvokeParams, out: &Output) -> InvokeResult {
     } else if result.ok {
         format!("ok in {:.1}s", result.wall_s)
     } else {
-        format!("failed (exit code {:?}) after {:.1}s", result.exit_code, result.wall_s)
+        format!(
+            "failed (exit code {:?}) after {:.1}s",
+            result.exit_code, result.wall_s
+        )
     };
     out.stdout(format!("unreal {}: {verdict}\n", result.kind));
     if result.dry_run {
@@ -169,10 +174,14 @@ impl Service for Adapter {
         self: Arc<Self>,
         params: PrepareParams,
     ) -> Result<PrepareResult, ErrorObject> {
-        Unreal.prepare(&params).map_err(|e| ErrorObject::new(-32602, e.0))
+        Unreal
+            .prepare(&params)
+            .map_err(|e| ErrorObject::new(-32602, e.0))
     }
 
     async fn runtime_plan(self: Arc<Self>, params: PlanParams) -> Result<PlanResult, ErrorObject> {
-        Unreal.plan(&params).map_err(|e| ErrorObject::new(-32602, e.0))
+        Unreal
+            .plan(&params)
+            .map_err(|e| ErrorObject::new(-32602, e.0))
     }
 }

@@ -140,7 +140,14 @@ mod tests {
             warnings: vec![],
         };
         let value = serde_json::to_value(&result).unwrap();
-        for key in ["ok", "exit_code", "wall_s", "log", "key_lines", "engine_version"] {
+        for key in [
+            "ok",
+            "exit_code",
+            "wall_s",
+            "log",
+            "key_lines",
+            "engine_version",
+        ] {
             assert!(value.get(key).is_some(), "{key}");
         }
     }

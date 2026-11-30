@@ -44,6 +44,22 @@ fn text<'a>(spec: &'a SpecView, key: &str) -> Result<Option<&'a str>, Refusal> {
     }
 }
 
+/// Like [`text`], for a value that ends up in a program's arguments: letters, digits, `_`, `.`.
+fn word<'a>(spec: &'a SpecView, key: &str) -> Result<Option<&'a str>, Refusal> {
+    match text(spec, key)? {
+        Some(w)
+            if !w
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') =>
+        {
+            Err(Refusal::new(format!(
+                "option {key} of the unreal runtime may only have letters, digits, _ and ."
+            )))
+        }
+        other => Ok(other),
+    }
+}
+
 fn is_project(command: &str) -> bool {
     command.ends_with(".uproject")
 }
@@ -64,7 +80,9 @@ fn kind_of(spec: &SpecView) -> Result<Kind, Refusal> {
 fn under_cwd(spec: &SpecView, path: &str, what: &str) -> Result<String, Refusal> {
     let p = Path::new(path);
     if p.components().any(|c| c == Component::ParentDir) {
-        return Err(Refusal::new(format!("{what} {path:?} must not contain '..'")));
+        return Err(Refusal::new(format!(
+            "{what} {path:?} must not contain '..'"
+        )));
     }
     let full = if p.is_absolute() {
         p.to_path_buf()
@@ -88,9 +106,13 @@ struct Job {
 
 /// The program and arguments of `kind` for this app.
 fn job(spec: &SpecView, kind: Kind) -> Result<Job, Refusal> {
-    let work = under_cwd(spec, text(spec, "work")?.unwrap_or(".oxidepm/unreal"), "work")?;
-    let platform = text(spec, "platform")?.unwrap_or("Linux");
-    let config = text(spec, "config")?.unwrap_or("Development");
+    let work = under_cwd(
+        spec,
+        text(spec, "work")?.unwrap_or(".oxidepm/unreal"),
+        "work",
+    )?;
+    let platform = word(spec, "platform")?.unwrap_or("Linux");
+    let config = word(spec, "config")?.unwrap_or("Development");
     let command = spec.command.trim();
     let project = if is_project(command) {
         under_cwd(spec, command, "project")?
@@ -121,7 +143,7 @@ fn job(spec: &SpecView, kind: Kind) -> Result<Job, Refusal> {
     let mut args = Vec::new();
     let program = match kind {
         Kind::Ubt => {
-            let target = match text(spec, "target")? {
+            let target = match word(spec, "target")? {
                 Some(t) => t.to_string(),
                 None => Path::new(&project)
                     .file_stem()
@@ -138,7 +160,7 @@ fn job(spec: &SpecView, kind: Kind) -> Result<Job, Refusal> {
     };
     args.extend(flags.args);
     if kind == Kind::EditorCmd {
-        let commandlet = text(spec, "commandlet")?
+        let commandlet = word(spec, "commandlet")?
             .ok_or_else(|| Refusal::new("an editor-cmd app needs the option commandlet"))?;
         args.push(format!("-run={commandlet}"));
     }
@@ -190,15 +212,12 @@ impl RuntimeProvider for Unreal {
         })?;
         let build_kind = match Kind::parse(build) {
             Some(k @ (Kind::Ubt | Kind::Uat)) => k,
-            _ => {
-                return Err(Refusal::new(format!(
-                    "build {build:?} is not ubt or uat"
-                )))
-            }
+            _ => return Err(Refusal::new(format!("build {build:?} is not ubt or uat"))),
         };
         // The build runs the engine program on the project named by the option `project`.
-        let project = text(spec, "project")?
-            .ok_or_else(|| Refusal::new("a game app needs the option project (the .uproject to build)"))?;
+        let project = text(spec, "project")?.ok_or_else(|| {
+            Refusal::new("a game app needs the option project (the .uproject to build)")
+        })?;
         let mut build_spec = spec.clone();
         build_spec.command = project.to_string();
         build_spec.args = Vec::new();
@@ -243,5 +262,144 @@ impl RuntimeProvider for Unreal {
             extra_env: Default::default(),
             binary_path: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidepm_adapter_proto::messages::Phase;
+    use serde_json::json;
+
+    fn spec(command: &str, options: Value) -> SpecView {
+        SpecView {
+            name: "app".into(),
+            runtime: "unreal".into(),
+            command: command.into(),
+            args: vec![],
+            cwd: "/proj".into(),
+            tags: vec![],
+            ports: vec![],
+            instances: 1,
+            env: Default::default(),
+            options: options.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    fn prepare(spec: SpecView) -> Result<PrepareResult, Refusal> {
+        Unreal.prepare(&PrepareParams {
+            spec,
+            path_hint: String::new(),
+            phase: Phase::Start,
+        })
+    }
+
+    fn plan(spec: SpecView) -> Result<PlanResult, Refusal> {
+        Unreal.plan(&PlanParams {
+            spec,
+            steps_done: vec![],
+        })
+    }
+
+    #[test]
+    fn a_project_runs_the_automation_tool_with_the_baked_flags() {
+        let s = spec("Game.uproject", json!({"engine_version": "5.5"}));
+        assert!(prepare(s.clone()).unwrap().steps.is_empty());
+        let plan = plan(s).unwrap();
+        assert_eq!(plan.program, "RunUAT.sh");
+        assert_eq!(plan.cwd, "/proj");
+        assert_eq!(plan.binary_path, None);
+        assert_eq!(plan.args[0], "BuildCookRun");
+        for flag in [
+            "-project=/proj/Game.uproject",
+            "-SkipZenStore",
+            "-LocalDataCachePath=/proj/.oxidepm/unreal/ddc",
+        ] {
+            assert!(plan.args.contains(&flag.to_string()), "{:?}", plan.args);
+        }
+    }
+
+    #[test]
+    fn ubt_names_the_target_platform_and_configuration() {
+        let s = spec(
+            "Game.uproject",
+            json!({"kind": "ubt", "engine_version": "5.6", "config": "Shipping"}),
+        );
+        let plan = plan(s).unwrap();
+        assert_eq!(plan.program, "Build.sh");
+        assert_eq!(&plan.args[..3], ["Game", "Linux", "Shipping"]);
+        assert!(plan.args.contains(&"-MaxParallelActions=8".to_string()));
+    }
+
+    #[test]
+    fn a_commandlet_runs_in_the_editor_command_line_program() {
+        let s = spec(
+            "Game.uproject",
+            json!({"kind": "editor-cmd", "commandlet": "Fixture"}),
+        );
+        let prepared = prepare(s.clone()).unwrap();
+        assert!(prepared
+            .notes
+            .iter()
+            .any(|n| n.contains("engine version is not known")));
+        let plan = plan(s).unwrap();
+        assert_eq!(plan.program, "UnrealEditor-Cmd");
+        assert!(plan.args.contains(&"-run=Fixture".to_string()));
+        let missing = plan_err(spec("Game.uproject", json!({"kind": "editor-cmd"})));
+        assert!(missing.contains("commandlet"));
+    }
+
+    fn plan_err(spec: SpecView) -> String {
+        plan(spec).expect_err("refused").0
+    }
+
+    #[test]
+    fn a_game_needs_a_build_step_and_is_started_from_inside_the_app_directory() {
+        let options = json!({"build": "uat", "project": "Game.uproject", "engine_version": "5.5"});
+        let mut s = spec("Binaries/Linux/Game", options);
+        s.args = vec!["-windowed".into()];
+        let prepared = prepare(s.clone()).unwrap();
+        assert_eq!(prepared.steps.len(), 1);
+        assert_eq!(prepared.steps[0].argv[0], "RunUAT.sh");
+        assert!(prepared.steps[0]
+            .argv
+            .contains(&"-project=/proj/Game.uproject".to_string()));
+        assert!(!prepared.steps[0].argv.contains(&"-windowed".to_string()));
+        let plan = plan(s).unwrap();
+        assert_eq!(plan.program, "/proj/Binaries/Linux/Game");
+        assert_eq!(
+            plan.binary_path.as_deref(),
+            Some("/proj/Binaries/Linux/Game")
+        );
+        assert_eq!(plan.args.last().map(String::as_str), Some("-windowed"));
+
+        let no_build = prepare(spec("Binaries/Linux/Game", json!({}))).expect_err("refused");
+        assert!(no_build.0.contains("build"));
+        let bad_build = prepare(spec(
+            "Game",
+            json!({"build": "make", "project": "G.uproject"}),
+        ))
+        .expect_err("refused");
+        assert!(bad_build.0.contains("not ubt or uat"));
+        let outside = plan_err(spec("../Game", json!({})));
+        assert!(outside.contains(".."));
+    }
+
+    #[test]
+    fn bad_options_and_other_runtimes_are_refused() {
+        let mut other = spec("Game.uproject", json!({}));
+        other.runtime = "node".into();
+        assert!(prepare(other.clone()).is_err() && plan(other).is_err());
+        assert!(plan_err(spec("Game.uproject", json!({"kind": "dotnet"}))).contains("not one of"));
+        assert!(plan_err(spec("Game.uproject", json!({"platform": 5}))).contains("platform"));
+        assert!(plan_err(spec("Game.uproject", json!({"config": "a b"}))).contains("config"));
+        assert!(plan_err(spec(
+            "Game.uproject",
+            json!({"kind": "ubt", "target": "-x/y"})
+        ))
+        .contains("target"));
+        assert!(plan_err(spec("Game.uproject", json!({"work": "../x"}))).contains(".."));
+        assert!(plan_err(spec("Game.uproject", json!({"work": "/elsewhere"}))).contains("outside"));
+        assert!(plan_err(spec("notes.txt", json!({"kind": "uat"}))).contains(".uproject"));
     }
 }

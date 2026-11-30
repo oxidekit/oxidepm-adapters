@@ -72,7 +72,10 @@ fn inside(cwd: &Path, path: &Path, what: &str) -> Result<PathBuf, Refused> {
 fn check_executable(path: &Path, what: &str) -> Result<(), Refused> {
     match fs::metadata(path) {
         Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => Ok(()),
-        Ok(_) => refuse(format!("{what} {} is not an executable file", path.display())),
+        Ok(_) => refuse(format!(
+            "{what} {} is not an executable file",
+            path.display()
+        )),
         Err(e) => refuse(format!("{what} {}: {e}", path.display())),
     }
 }
@@ -111,7 +114,10 @@ struct Prepared {
 }
 
 fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
-    let cwd = req.cwd.canonicalize().map_err(|e| Refused(format!("project directory: {e}")))?;
+    let cwd = req
+        .cwd
+        .canonicalize()
+        .map_err(|e| Refused(format!("project directory: {e}")))?;
     let work = inside(&cwd, &req.work, "work directory")?;
     let logs = work.join("logs");
     // A symbolic link on the way could lead outside the project: look before creating anything.
@@ -124,9 +130,13 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
     }
     if !req.dry_run {
         fs::create_dir_all(&logs).map_err(|e| Refused(format!("work directory: {e}")))?;
-        fs::create_dir_all(work.join("home")).map_err(|e| Refused(format!("work directory: {e}")))?;
-        fs::create_dir_all(work.join("tmp")).map_err(|e| Refused(format!("work directory: {e}")))?;
-        let real = work.canonicalize().map_err(|e| Refused(format!("work directory: {e}")))?;
+        fs::create_dir_all(work.join("home"))
+            .map_err(|e| Refused(format!("work directory: {e}")))?;
+        fs::create_dir_all(work.join("tmp"))
+            .map_err(|e| Refused(format!("work directory: {e}")))?;
+        let real = work
+            .canonicalize()
+            .map_err(|e| Refused(format!("work directory: {e}")))?;
         if !real.starts_with(&cwd) {
             return refuse("the work directory leads outside the project directory");
         }
@@ -145,7 +155,10 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
         }
         kind => {
             let Some(engine) = &req.engine else {
-                return refuse(format!("{} needs --engine, the engine directory", kind.name()));
+                return refuse(format!(
+                    "{} needs --engine, the engine directory",
+                    kind.name()
+                ));
             };
             if !engine.is_absolute() {
                 return refuse("--engine must be an absolute path");
@@ -173,7 +186,10 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
     };
 
     let values = Values {
-        project: project.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+        project: project
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
         log: engine_log.display().to_string(),
         work: work.display().to_string(),
         platform: req.platform.clone(),
@@ -249,9 +265,15 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
         return Ok(base);
     }
 
-    let work = prepared.log.parent().and_then(Path::parent).expect("log is in work/logs");
+    let work = prepared
+        .log
+        .parent()
+        .and_then(Path::parent)
+        .expect("log is in work/logs");
     let (reader, writer) = std::io::pipe().map_err(|e| Refused(format!("pipe: {e}")))?;
-    let writer2 = writer.try_clone().map_err(|e| Refused(format!("pipe: {e}")))?;
+    let writer2 = writer
+        .try_clone()
+        .map_err(|e| Refused(format!("pipe: {e}")))?;
     let mut command = Command::new(&prepared.program);
     command
         .args(&prepared.args)
@@ -371,7 +393,8 @@ mod tests {
         }
 
         fn with(mode: &str, extra_env: &str, prologue: &str) -> Fake {
-            let dir = tempfile::tempdir_in(std::env::var_os("TMPDIR").unwrap_or("/var/tmp".into())).unwrap();
+            let dir = tempfile::tempdir_in(std::env::var_os("TMPDIR").unwrap_or("/var/tmp".into()))
+                .unwrap();
             let root = dir.path().canonicalize().unwrap();
             let engine = root.join("engine");
             let project_dir = root.join("project");
@@ -439,9 +462,32 @@ mod tests {
     fn each_kind_runs_with_the_baked_flags_and_gives_the_result() {
         let fake = Fake::new("success");
         for (kind, marker, flags) in [
-            (Kind::Ubt, "Result: Succeeded", vec!["SampleGame", "Linux", "Development", "-NoEngineChanges", "-MaxParallelActions=8"]),
-            (Kind::Uat, "AutomationTool exiting with ExitCode=0", vec!["BuildCookRun", "-SkipZenStore", "-platform=Linux", "-ubtargs=-NoEngineChanges -MaxParallelActions=8"]),
-            (Kind::EditorCmd, "FIXTURE_MARKER: PASS", vec!["-run=FixtureCommandlet", "-SkipZenStore", "-unattended"]),
+            (
+                Kind::Ubt,
+                "Result: Succeeded",
+                vec![
+                    "SampleGame",
+                    "Linux",
+                    "Development",
+                    "-NoEngineChanges",
+                    "-MaxParallelActions=8",
+                ],
+            ),
+            (
+                Kind::Uat,
+                "AutomationTool exiting with ExitCode=0",
+                vec![
+                    "BuildCookRun",
+                    "-SkipZenStore",
+                    "-platform=Linux",
+                    "-ubtargs=-NoEngineChanges -MaxParallelActions=8",
+                ],
+            ),
+            (
+                Kind::EditorCmd,
+                "FIXTURE_MARKER: PASS",
+                vec!["-run=FixtureCommandlet", "-SkipZenStore", "-unattended"],
+            ),
             (Kind::Game, "FIXTURE_MARKER: PASS", vec!["-unattended"]),
         ] {
             let result = run(&fake.request(kind)).unwrap();
@@ -457,10 +503,14 @@ mod tests {
             assert!(log.contains(marker), "{kind:?}: {log}");
             let seen = fake.args().pop().unwrap();
             for flag in flags {
-                assert!(seen.contains(&flag.to_string()), "{kind:?}: {flag} not in {seen:?}");
+                assert!(
+                    seen.contains(&flag.to_string()),
+                    "{kind:?}: {flag} not in {seen:?}"
+                );
             }
             assert!(
-                seen.iter().any(|a| a.starts_with("-abslog=") && a.contains(".oxidepm/unreal/logs/")),
+                seen.iter()
+                    .any(|a| a.starts_with("-abslog=") && a.contains(".oxidepm/unreal/logs/")),
                 "{seen:?}"
             );
             if kind != Kind::Game {
@@ -480,10 +530,13 @@ mod tests {
             assert_eq!(result.exit_code, Some(7), "{kind:?}");
             assert!(!result.timed_out);
             assert!(
-                result.key_lines.iter().any(|l| l.to_lowercase().contains("error")
-                    || l.contains("Failure")
-                    || l.contains("ExitCode=7")
-                    || l.contains("error code: 7")),
+                result
+                    .key_lines
+                    .iter()
+                    .any(|l| l.to_lowercase().contains("error")
+                        || l.contains("Failure")
+                        || l.contains("ExitCode=7")
+                        || l.contains("error code: 7")),
                 "{kind:?}: {:?}",
                 result.key_lines
             );
@@ -496,7 +549,14 @@ mod tests {
         let result = run(&fake.request(Kind::Ubt)).unwrap();
         assert!(!result.ok);
         assert_eq!(result.exit_code, Some(10));
-        assert!(result.key_lines.iter().any(|l| l.contains("conflicting instance")), "{:?}", result.key_lines);
+        assert!(
+            result
+                .key_lines
+                .iter()
+                .any(|l| l.contains("conflicting instance")),
+            "{:?}",
+            result.key_lines
+        );
     }
 
     #[test]
@@ -530,11 +590,14 @@ mod tests {
         );
         let result = run(&fake.request(Kind::Ubt)).unwrap();
         assert!(result.ok);
-        let pid: i32 = fs::read_to_string(fake.engine.join("Engine/Build/BatchFiles/Linux/leftover.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let pid: i32 = fs::read_to_string(
+            fake.engine
+                .join("Engine/Build/BatchFiles/Linux/leftover.pid"),
+        )
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
         let end = Instant::now() + Duration::from_secs(5);
         while !gone(pid) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(25));
@@ -548,10 +611,17 @@ mod tests {
         std::env::set_var("UNREAL_TEST_SECRET", "x");
         let result = run(&fake.request(Kind::Ubt)).unwrap();
         assert!(result.ok);
-        let env = fs::read_to_string(fake.engine.join("Engine/Build/BatchFiles/Linux/env.txt")).unwrap();
+        let env =
+            fs::read_to_string(fake.engine.join("Engine/Build/BatchFiles/Linux/env.txt")).unwrap();
         assert!(!env.contains("UNREAL_TEST_SECRET"), "{env}");
-        assert!(env.contains("HOME=") && env.contains(".oxidepm/unreal/home"), "{env}");
-        assert!(env.contains("TMPDIR=") && env.contains("PATH=/usr/bin:/bin"), "{env}");
+        assert!(
+            env.contains("HOME=") && env.contains(".oxidepm/unreal/home"),
+            "{env}"
+        );
+        assert!(
+            env.contains("TMPDIR=") && env.contains("PATH=/usr/bin:/bin"),
+            "{env}"
+        );
     }
 
     #[test]
@@ -561,7 +631,10 @@ mod tests {
         req.dry_run = true;
         let result = run(&req).unwrap();
         assert!(result.dry_run && result.ok);
-        assert!(result.argv[0].ends_with("Build.sh") && result.argv.contains(&"-NoEngineChanges".to_string()));
+        assert!(
+            result.argv[0].ends_with("Build.sh")
+                && result.argv.contains(&"-NoEngineChanges".to_string())
+        );
         assert!(!fake.project.join(".oxidepm").exists());
         assert!(fake.args().is_empty());
     }
@@ -576,8 +649,14 @@ mod tests {
         assert!(result.ok);
         assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
         let seen = fake.args().pop().unwrap();
-        assert!(!seen.contains(&"-MaxParallelActions=8".to_string()), "{seen:?}");
-        assert!(seen.contains(&"-Project=".to_string()) || seen.iter().any(|a| a.starts_with("-Project=")));
+        assert!(
+            !seen.contains(&"-MaxParallelActions=8".to_string()),
+            "{seen:?}"
+        );
+        assert!(
+            seen.contains(&"-Project=".to_string())
+                || seen.iter().any(|a| a.starts_with("-Project="))
+        );
     }
 
     #[test]
