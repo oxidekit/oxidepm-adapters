@@ -13,13 +13,15 @@ be enforced.
 | `oxidepm ledger stale [NAME] [--after LEDGER/ROW]` | List stale rows across ledgers or in the named ledger. |
 | `oxidepm ledger stage request NAME STAGE` | Request a human approval for sign-off on the current rows of a stage. |
 | `oxidepm ledger stage sign-off NAME STAGE APPROVAL_ID` | Consume the approved request and append the sign-off to history. |
+| `oxidepm ledger road new NAME --reason TEXT [--rows ROWS_JSON]` | Start a new road. Human actors only. |
+| `oxidepm ledger road undo NAME` | Undo the latest road creation. Human actors only. |
 | `oxidepm ledger add NAME ROW_JSON` | Add a row with a new ID. The first add creates the ledger and its initial road. |
 | `oxidepm ledger set NAME ROW_JSON` | Replace the full contents of an existing row with the same ID. |
 | `oxidepm ledger undo NAME ID [--evidence LINK_JSON]` | Revert the most recent add or set for that row that is still in effect. Undoing an add removes the row. |
 | `oxidepm ledger history NAME [--after SEQUENCE]` | Show journal entries in ascending sequence order. |
 | `oxidepm ledger verify NAME` | Check the row and decision journals and report the first invalid record. |
 
-The global `--dry-run` flag previews an add, set or undo without writing.
+The global `--dry-run` flag previews an add, set, undo or road change without writing.
 Use the global `--json` flag for complete row and history data. These results
 include `detail_private`. Both `show` and `history` return pages with at most
 100 entries. Pass `next_after` to `--after` to continue when a page has more
@@ -189,6 +191,39 @@ state. Decision lists and lint results support `--json` and include
 decision additions, imports and supersessions without writing. Encoded
 decisions are limited to 16 KiB.
 
+## Roads
+
+A road is one drawing of the roadmap. `road new` ends the current road and
+starts the next one in a single history record. Only a human actor may start
+or undo a road, and the record names that approver.
+
+- Finished (`done`) rows are folded into the completed count and leave the
+  active rows. Their full contents stay in the record as the archive.
+- With `--rows ROWS_JSON` (a JSON array of rows) the new road's open rows are
+  exactly those rows. Without it the open and running rows carry over
+  unchanged. A new row follows the evidence rule: starting with steps already
+  recorded needs a structured evidence link, and no row may start `done`.
+  A dependency on a folded finished row is dropped. A dependency on any other
+  row outside the new road is refused.
+- `--reason` is required text of up to 1024 bytes. The record stores the
+  percentage before and after, the reason and the approver. `show` prints the
+  latest jump and reports it as `road_jump` in JSON; the full record is in
+  `history`. A redraw can lower the percentage, and the record says so.
+- `road undo` appends a record that restores the previous road and its
+  percentage. It works only while the road creation is the last record in the
+  history, so no later change is lost, and only once. Row undo does not reach
+  back across a road boundary.
+
+The example in [`examples/ledger/`](../examples/ledger/) reproduces a redraw from
+71% to 43%.
+
+Rows may list other row IDs in `depends_on`. A change that makes the links form
+a cycle, including a row that depends on itself, is refused. A stage cannot
+close while a row in it depends on a row that is not `done`, or on a row that
+does not exist: `stage request` and `stage sign-off` refuse and consume no
+approval. A dependency on an ID that does not exist yet is accepted when the
+row is added.
+
 ## Progress
 
 Every finished row contributes one unit to both the numerator and denominator.
@@ -223,13 +258,13 @@ owner-only. A shared or exclusive lock on `ledger.lock` coordinates access.
 - [`history.jsonl`](schemas/ledger-history.schema.json) holds compact JSON records
   in order. Each record includes a SHA-256 checksum of its compact `entry` and
   the SHA-256 of the previous complete line, including its line ending.
-  An undo appends a record with both row states. Stage sign-off records share
+  An undo appends a record with both row states. A road record holds the archived rows, the new rows, both percentages, the reason and the approver. Stage sign-off records share
   the same sequence and checksum chain.
 - `decisions.jsonl` uses the same checksums for decision additions and
   supersessions. `decisions.head.json` records the latest sequence and checksum.
 - [`roads/1.json`](schemas/ledger-road.schema.json) records the initial road
-  version and its finished-row count. The available commands work on this
-  initial road.
+  version and its finished-row count. Later roads, with their archived rows,
+  are held in the history records, which are the source of truth.
 
 Ledger reads replay history under the lock. If the journal is ahead of the
 snapshot, the next write refreshes the snapshot. A temporary staged line lets a

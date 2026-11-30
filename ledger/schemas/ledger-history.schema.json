@@ -7,6 +7,27 @@
   "required": ["entry", "sha256"],
   "$defs": {
     "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "road": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "from_version", "to_version", "before_percent", "after_percent", "reason",
+        "approved_by", "finished_before", "finished_after", "archived_rows", "rows"
+      ],
+      "properties": {
+        "from_version": { "type": "integer", "minimum": 1 },
+        "to_version": { "type": "integer", "minimum": 1 },
+        "before_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "after_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "approved_by": { "type": "string", "pattern": "^human:[A-Za-z0-9._-]{1,32}$" },
+        "finished_before": { "type": "integer", "minimum": 0 },
+        "finished_after": { "type": "integer", "minimum": 0 },
+        "archived_rows": { "type": "array", "items": { "$ref": "ledger-row.schema.json" } },
+        "rows": { "type": "array", "items": { "$ref": "ledger-row.schema.json" } },
+        "undoes": { "type": "integer", "minimum": 1 }
+      }
+    },
     "row": { "anyOf": [{ "$ref": "ledger-row.schema.json" }, { "type": "null" }] }
   },
   "properties": {
@@ -17,12 +38,13 @@
       "properties": {
         "sequence": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 },
         "previous_sha256": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
-        "operation": { "enum": ["add", "set", "undo", "sign_off"] },
+        "operation": { "enum": ["add", "set", "undo", "sign_off", "road_new", "road_undo"] },
         "row_id": { "$ref": "ledger-row.schema.json#/$defs/id" },
         "before": { "$ref": "#/$defs/row" },
         "after": { "$ref": "#/$defs/row" },
         "evidence": { "$ref": "ledger-row.schema.json#/$defs/evidence" },
         "moved_at": { "$ref": "ledger-row.schema.json#/$defs/timestamp" },
+        "road": { "$ref": "#/$defs/road" },
         "stage_sign_off": {
           "type": "object",
           "additionalProperties": false,
@@ -43,12 +65,26 @@
           "before": { "type": "null" },
           "after": { "type": "null" },
           "evidence": false,
-          "moved_at": false
+          "moved_at": false,
+          "road": false
         }
       },
       "else": {
-        "required": ["row_id"],
-        "properties": { "stage_sign_off": false }
+        "if": { "properties": { "operation": { "enum": ["road_new", "road_undo"] } } },
+        "then": {
+          "required": ["road"],
+          "properties": {
+            "row_id": false,
+            "before": { "type": "null" },
+            "after": { "type": "null" },
+            "evidence": false,
+            "stage_sign_off": false
+          }
+        },
+        "else": {
+          "required": ["row_id"],
+          "properties": { "stage_sign_off": false, "road": false }
+        }
       }
     },
     "sha256": { "$ref": "#/$defs/sha256" }

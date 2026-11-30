@@ -117,13 +117,16 @@ struct Road {
     finished_rows: u64,
 }
 
+/// Row-undo and stale-clock state saved when a road starts, restored when it is undone.
+pub(crate) type RoadSaved = (BTreeMap<String, Vec<usize>>, BTreeMap<String, u64>);
+
 #[derive(Debug)]
 pub struct Ledger {
     pub snapshot: Snapshot,
     pub records: Vec<Record>,
     pub(crate) active_changes: BTreeMap<String, Vec<usize>>,
     pub(crate) last_moves: BTreeMap<String, u64>,
-    pub(crate) road_stack: Vec<(BTreeMap<String, Vec<usize>>, BTreeMap<String, u64>)>,
+    pub(crate) road_stack: Vec<RoadSaved>,
     pub(crate) road_jumps: Vec<usize>,
 }
 
