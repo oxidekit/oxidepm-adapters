@@ -6,12 +6,15 @@ use std::path::Path;
 use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
 
-const STATE_FILE: &str = "state.json";
-const SCHEMA_VERSION: u64 = 1;
+use crate::floors::Snapshot;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+const STATE_FILE: &str = "state.json";
+const SCHEMA_VERSION: u64 = 2;
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct State {
     schema_version: u64,
+    snapshot: Option<Snapshot>,
 }
 
 impl State {
@@ -27,28 +30,54 @@ impl State {
                     ));
                 }
                 let state: Self = serde_json::from_reader(BufReader::new(File::open(&path)?))?;
-                if state.schema_version != SCHEMA_VERSION {
-                    return Err(io::Error::new(
+                match state.schema_version {
+                    1 if state.snapshot.is_none() => Ok(state),
+                    SCHEMA_VERSION if state.snapshot.is_some() => Ok(state),
+                    SCHEMA_VERSION => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "state is missing its resource snapshot",
+                    )),
+                    _ => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
                             "unsupported state schema version {} (expected {SCHEMA_VERSION})",
                             state.schema_version
                         ),
-                    ));
+                    )),
                 }
-                Ok(state)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let state = Self {
                     schema_version: SCHEMA_VERSION,
+                    snapshot: Some(Snapshot::default()),
                 };
-                let mut bytes = serde_json::to_vec(&state)?;
-                bytes.push(b'\n');
-                write_atomic(&path, &bytes, true)?;
+                state.write(&path)?;
                 Ok(state)
             }
             Err(error) => Err(error),
         }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot.clone().unwrap_or_default()
+    }
+
+    pub fn save(&mut self, state_dir: &Path, snapshot: Snapshot) -> io::Result<()> {
+        let next = Self {
+            schema_version: SCHEMA_VERSION,
+            snapshot: Some(snapshot),
+        };
+        if *self != next {
+            next.write(&state_dir.join(STATE_FILE))?;
+            *self = next;
+        }
+        Ok(())
+    }
+
+    fn write(&self, path: &Path) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(self)?;
+        bytes.push(b'\n');
+        write_atomic(path, &bytes, true)
     }
 }
 
@@ -65,7 +94,7 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "{\"schema_version\":1}\n"
+            "{\"schema_version\":2,\"snapshot\":{\"state\":\"ok\",\"metrics\":{}}}\n"
         );
         assert_eq!(State::open(dir.path()).unwrap(), state);
     }
@@ -86,17 +115,50 @@ mod tests {
     }
 
     #[test]
+    fn opens_a_committed_resource_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+        write_atomic(
+            &path,
+            br#"{"schema_version":2,"snapshot":{"state":"freeze","metrics":{"load_1m":{"value":19.5,"level":"freeze","misses":3,"unavailable":false}}}}"#,
+            true,
+        )
+        .unwrap();
+        let mut state = State::open(dir.path()).unwrap();
+        let snapshot = state.snapshot();
+        assert_ne!(snapshot, Snapshot::default());
+        state.save(dir.path(), Snapshot::default()).unwrap();
+        state.save(dir.path(), snapshot.clone()).unwrap();
+        assert_eq!(State::open(dir.path()).unwrap().snapshot(), snapshot);
+    }
+
+    #[test]
+    fn upgrades_legacy_state_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+        let legacy = b"{\"schema_version\":1}\n";
+        write_atomic(&path, legacy, true).unwrap();
+        let mut state = State::open(dir.path()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+        assert_eq!(state.snapshot(), Snapshot::default());
+        state.save(dir.path(), Snapshot::default()).unwrap();
+        let reopened = State::open(dir.path()).unwrap();
+        assert_eq!(reopened.schema_version, SCHEMA_VERSION);
+        assert_eq!(reopened, state);
+    }
+
+    #[test]
     fn refuses_a_newer_state_version_without_replacing_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(STATE_FILE);
-        let newer = b"{\"schema_version\":2,\"next\":true}\n";
+        let newer = b"{\"schema_version\":3,\"next\":true}\n";
         write_atomic(&path, newer, true).unwrap();
 
         let error = State::open(dir.path()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error
             .to_string()
-            .contains("unsupported state schema version 2"));
+            .contains("unsupported state schema version 3"));
         assert_eq!(fs::read(path).unwrap(), newer);
     }
 

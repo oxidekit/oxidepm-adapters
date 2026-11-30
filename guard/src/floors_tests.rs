@@ -34,19 +34,7 @@ struct Trace {
 
 impl Trace {
     fn new() -> Self {
-        let config = Config::parse(
-            r#"
-            minimum_dwell_seconds = 4
-            release_spacing_seconds = 8
-
-            [floors.thresholds.load_1m]
-            warn_enter = 8.0
-            warn_exit = 6.0
-            freeze_enter = 10.0
-            freeze_exit = 9.0
-            "#,
-        )
-        .unwrap();
+        let config = trace_config();
         let start = Instant::now();
         let clock = FakeClock(Cell::new(start));
         let evaluator = Evaluator::new(&config, Snapshot::default(), &clock).unwrap();
@@ -69,6 +57,22 @@ impl Trace {
             Some(Sample::from([(LOAD.to_owned(), load_reading(load))])),
         )
     }
+}
+
+fn trace_config() -> Config {
+    Config::parse(
+        r#"
+        minimum_dwell_seconds = 4
+        release_spacing_seconds = 8
+
+        [floors.thresholds.load_1m]
+        warn_enter = 8.0
+        warn_exit = 6.0
+        freeze_enter = 10.0
+        freeze_exit = 9.0
+        "#,
+    )
+    .unwrap()
 }
 
 fn load_reading(load: f64) -> Reading {
@@ -232,4 +236,35 @@ fn unavailable_pressure_does_not_count_as_a_missed_sample() {
         assert!(!metric.sampler_stale);
         assert!(metric.reason.contains("unavailable"));
     }
+}
+
+#[test]
+fn restores_stale_levels_and_restarts_transition_timers() {
+    let mut trace = Trace::new();
+    trace.load(0, 12.0);
+    trace.load(4, 12.0);
+    for second in 5..8 {
+        trace.update(second, None);
+    }
+    let prior = trace.evaluator.status();
+    assert_eq!(prior.state, GuardLevel::Freeze);
+    assert!(prior.metrics[LOAD].sampler_stale);
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = crate::state::State::open(temp.path()).unwrap();
+    state.save(temp.path(), trace.evaluator.snapshot()).unwrap();
+    let snapshot = crate::state::State::open(temp.path()).unwrap().snapshot();
+
+    let mut restarted = Trace::new();
+    restarted.evaluator = Evaluator::new(&trace_config(), snapshot, &restarted.clock).unwrap();
+    assert_eq!(restarted.evaluator.status(), prior);
+    let early = restarted.load(0, 5.0);
+    assert_eq!(early.state, GuardLevel::Freeze);
+    assert_eq!(early.metrics[LOAD].level, Level::Freeze);
+    assert!(!early.metrics[LOAD].sampler_stale);
+    let later = restarted.load(4, 5.0);
+    assert_eq!(later.metrics[LOAD].level, Level::Warn);
+    assert_eq!(later.state, GuardLevel::Freeze);
+    assert_eq!(restarted.load(8, 5.0).state, GuardLevel::Throttle);
+    assert_eq!(restarted.load(16, 5.0).state, GuardLevel::Ok);
 }
