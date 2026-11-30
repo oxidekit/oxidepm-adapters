@@ -23,6 +23,7 @@ pub struct Config {
     pub tags: BTreeMap<String, Vec<String>>,
     pub slot_rules: BTreeMap<String, SlotRule>,
     pub protected_paths: Vec<PathBuf>,
+    pub ledger: LedgerConfig,
 }
 
 impl Default for Config {
@@ -37,8 +38,40 @@ impl Default for Config {
             tags: BTreeMap::new(),
             slot_rules: BTreeMap::new(),
             protected_paths: Vec::new(),
+            ledger: LedgerConfig::default(),
         }
     }
+}
+
+/// The most distinct lane roots the installed read grant can list beside Guard's own entries.
+pub const MAX_LEDGER_ROOTS: usize = 26;
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LedgerConfig {
+    pub tick_seconds: u32,
+    pub max_entries_per_tick: u32,
+    pub max_millis_per_tick: u32,
+    pub rescan_interval_seconds: u32,
+    pub lanes: BTreeMap<String, LaneConfig>,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        Self {
+            tick_seconds: 5,
+            max_entries_per_tick: 500,
+            max_millis_per_tick: 200,
+            rescan_interval_seconds: 3600,
+            lanes: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneConfig {
+    pub roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
@@ -183,12 +216,70 @@ impl Config {
         }
 
         slots::validate(self)?;
+        self.ledger.validate()?;
         for path in &self.protected_paths {
             if !valid_path(path) {
                 return Err(ConfigError::new(
                     "E_GUARD_CONFIG_PROTECTED_PATH",
                     format!("protected path {path:?} must be absolute and contain no '..' or control characters"),
                 ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LedgerConfig {
+    /// Every configured root, in lane order.
+    pub fn roots(&self) -> Vec<&Path> {
+        self.lanes
+            .values()
+            .flat_map(|lane| lane.roots.iter().map(PathBuf::as_path))
+            .collect()
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let fail = |detail: String| Err(ConfigError::new("E_GUARD_CONFIG_LEDGER", detail));
+        for (name, value) in [
+            ("tick_seconds", self.tick_seconds),
+            ("max_entries_per_tick", self.max_entries_per_tick),
+            ("max_millis_per_tick", self.max_millis_per_tick),
+            ("rescan_interval_seconds", self.rescan_interval_seconds),
+        ] {
+            if value == 0 {
+                return fail(format!("ledger.{name} must be greater than zero"));
+            }
+        }
+        for (name, lane) in &self.lanes {
+            if check_tag(name).is_err() {
+                return fail(format!("lane name {name:?} is not valid"));
+            }
+            if lane.roots.is_empty() {
+                return fail(format!("lane {name:?} needs at least one root"));
+            }
+        }
+        let roots = self.roots();
+        if roots.len() > MAX_LEDGER_ROOTS {
+            return fail(format!(
+                "at most {MAX_LEDGER_ROOTS} lane roots fit in the read grant"
+            ));
+        }
+        for (index, root) in roots.iter().enumerate() {
+            if !valid_path(root)
+                || root.parent().is_none()
+                || root.as_os_str().len() > 512
+                || root.starts_with("/proc")
+            {
+                return fail(format!(
+                    "lane root {root:?} must be an absolute directory path below the file system root, without '..' or control characters"
+                ));
+            }
+            for other in &roots[index + 1..] {
+                if root.starts_with(other) || other.starts_with(root) {
+                    return fail(format!(
+                        "lane roots {root:?} and {other:?} are the same or nested, which would count files twice"
+                    ));
+                }
             }
         }
         Ok(())
@@ -397,5 +488,43 @@ mod tests {
                 "E_GUARD_CONFIG_PROTECTED_PATH",
             );
         }
+    }
+
+    #[test]
+    fn reads_ledger_lanes_and_defaults() {
+        let config = Config::parse(
+            "[ledger.lanes.build]\nroots = ['/srv/lanes/a', '/srv/lanes/a-target']\n",
+        )
+        .unwrap();
+        assert_eq!(config.ledger.tick_seconds, 5);
+        assert_eq!(config.ledger.max_entries_per_tick, 500);
+        assert_eq!(config.ledger.roots().len(), 2);
+        assert_eq!(Config::parse("").unwrap().ledger, LedgerConfig::default());
+    }
+
+    #[test]
+    fn refuses_invalid_ledger_settings() {
+        for text in [
+            "[ledger]\ntick_seconds = 0",
+            "[ledger]\nmax_entries_per_tick = 0",
+            "[ledger.lanes.build]\nroots = []",
+            "[ledger.lanes.build]\nroots = ['relative']",
+            "[ledger.lanes.build]\nroots = ['/srv/../etc']",
+            "[ledger.lanes.build]\nroots = ['/']",
+            "[ledger.lanes.'bad name']\nroots = ['/srv/a']",
+            "[ledger.lanes.a]\nroots = ['/srv/x']\n[ledger.lanes.b]\nroots = ['/srv/x/y']",
+            "[ledger.lanes.a]\nroots = ['/srv/x', '/srv/x/']",
+        ] {
+            assert_error(text, "E_GUARD_CONFIG_LEDGER");
+        }
+        assert_error(
+            "[ledger.lanes.a]\nroots = ['/srv/x']\nunknown = 1",
+            "E_GUARD_CONFIG_TOML",
+        );
+        let many: Vec<String> = (0..27).map(|i| format!("'/srv/r{i}'")).collect();
+        assert_error(
+            &format!("[ledger.lanes.a]\nroots = [{}]", many.join(",")),
+            "E_GUARD_CONFIG_LEDGER",
+        );
     }
 }

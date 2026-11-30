@@ -2,7 +2,7 @@ mod admission;
 
 use std::fs::File;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use admission::{Admission, HoldStatus, Store};
@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::{Evaluator, Status};
 use oxidepm_adapter_guard::holds::HoldRule;
+use oxidepm_adapter_guard::ledger::{self, Ledger, Report as LedgerReport};
 use oxidepm_adapter_guard::sample::ProcSampler;
 use oxidepm_adapter_guard::state::State;
 use oxidepm_adapter_guard::Clock;
@@ -21,6 +22,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, MissedTickBehavior};
 
+const LEDGER_USAGE: &str = "Usage: oxidepm guard ledger [--lane NAME] [--json] | --grant";
 const HOLD_USAGE: &str =
     "Usage: oxidepm guard hold add TAG --reason REASON --until RFC3339 | list | lift TAG";
 
@@ -85,9 +87,47 @@ struct Guard {
     wake: Arc<Notify>,
     monitor: JoinHandle<()>,
     admission: JoinHandle<()>,
+    ledger: watch::Receiver<LedgerReport>,
+    ledger_roots: Vec<String>,
+    ledger_stop: Mutex<Option<ledger::StopHandle>>,
 }
 
 impl Guard {
+    fn ledger_command(&self, args: &[&str]) -> Result<(String, Value), String> {
+        match args {
+            ["--grant"] => {
+                let text = self
+                    .ledger_roots
+                    .iter()
+                    .map(|root| format!("{root}\n"))
+                    .collect::<String>();
+                let text = if text.is_empty() {
+                    "No lane roots are configured.\n".to_owned()
+                } else {
+                    text
+                };
+                Ok((text, json!({"fs_read": self.ledger_roots})))
+            }
+            [] | ["--json"] | ["--lane", _] | ["--lane", _, "--json"] | ["--json", "--lane", _] => {
+                let mut report = self.ledger.borrow().clone();
+                if let Some(index) = args.iter().position(|arg| *arg == "--lane") {
+                    let lane = args[index + 1];
+                    report.lanes.retain(|name, _| name == lane);
+                    if report.lanes.is_empty() {
+                        return Err(format!("no ledger lane named {lane}"));
+                    }
+                }
+                let text = if args.contains(&"--json") {
+                    format!("{}\n", json!(report))
+                } else {
+                    ledger_text(&report)
+                };
+                Ok((text, json!(report)))
+            }
+            _ => Err(LEDGER_USAGE.into()),
+        }
+    }
+
     fn active_holds(&self) -> Vec<HoldRule> {
         self.store
             .state
@@ -192,6 +232,44 @@ impl Guard {
     }
 }
 
+fn gib(bytes: u64) -> String {
+    format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+fn ledger_text(report: &LedgerReport) -> String {
+    if report.lanes.is_empty() {
+        return "No ledger lanes are configured.\n".into();
+    }
+    let mut text = String::new();
+    for (name, lane) in &report.lanes {
+        let scanning = if lane.scanning { " (scan running)" } else { "" };
+        match &lane.figure {
+            None => text.push_str(&format!("{name}: no completed scan yet{scanning}\n")),
+            Some(figure) => {
+                let accuracy = match figure.accuracy {
+                    ledger::cache::Accuracy::Exact => "exact",
+                    ledger::cache::Accuracy::UpperBound => "upper bound",
+                };
+                let split = match (figure.own_bytes, figure.shared_bytes) {
+                    (Some(own), Some(shared)) => {
+                        format!("own {}, shared {}", gib(own), gib(shared))
+                    }
+                    _ => format!("allocated {}", gib(figure.allocated_bytes)),
+                };
+                text.push_str(&format!(
+                    "{name}: {split} ({accuracy}), {} files, scanned {}{scanning}\n",
+                    figure.files,
+                    figure.scanned_at.to_rfc3339()
+                ));
+                for note in &figure.notes {
+                    text.push_str(&format!("  note: {note}\n"));
+                }
+            }
+        }
+    }
+    text
+}
+
 fn rule_line(rule: &HoldRule) -> String {
     format!(
         "hold for tag {} until {} by {}:{}: {}\n",
@@ -280,10 +358,20 @@ impl Service for Guard {
                     Err(error) => error,
                 }
             }
-            ("guard", [command @ ("ledger" | "space" | "yield"), ..]) => {
+            ("guard", ["ledger", args @ ..]) => match self.ledger_command(args) {
+                Ok((text, result)) => {
+                    out.stdout(text);
+                    return InvokeResult {
+                        exit_code: 0,
+                        result: Some(result),
+                    };
+                }
+                Err(error) => error,
+            },
+            ("guard", [command @ ("space" | "yield"), ..]) => {
                 format!("guard {command} is not available yet")
             }
-            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift".to_string(),
+            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant".to_string(),
         };
         out.stderr(format!("{message}\n"));
         InvokeResult {
@@ -293,6 +381,7 @@ impl Service for Guard {
     }
 
     async fn shutdown(self: Arc<Self>) {
+        self.ledger_stop.lock().unwrap().take();
         self.monitor.abort();
         self.admission.abort();
     }
@@ -302,9 +391,19 @@ impl Service for Guard {
 async fn main() {
     let exit = run_with_host("guard", env!("CARGO_PKG_VERSION"), |init, host| {
         let state_dir = Path::new(&init.paths.state);
-        let config = Config::load(state_dir).unwrap_or_else(|error| refuse(error));
+        let mut config = Config::load(state_dir).unwrap_or_else(|error| refuse(error));
         let state = State::read(state_dir)
             .unwrap_or_else(|error| refuse(format_args!("state.json: {error}")));
+        let ledger_config = std::mem::take(&mut config.ledger);
+        let ledger_roots: Vec<String> = ledger_config
+            .roots()
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect();
+        let ledger = Ledger::open(state_dir, &ledger_config, Instant::now());
+        let (ledger_report, ledger_status) = watch::channel(ledger.report());
+        let (ledger_stop, ledger_stopped) = mpsc::channel();
+        let ledger_period = Duration::from_secs(u64::from(ledger_config.tick_seconds));
         let evaluator = Evaluator::new(&config, state.snapshot(), &SystemClock)
             .unwrap_or_else(|error| refuse(error));
         let store = Store {
@@ -331,7 +430,29 @@ async fn main() {
             wake: wake.clone(),
             status: hold_status,
         };
+        let ledger_writer = writer.clone();
+        let ledger_enabled = !ledger_config.lanes.is_empty();
+        tokio::spawn(async move {
+            let mut writer = ledger_writer;
+            if !ledger_enabled || writer.wait_for(Option::is_some).await.is_err() {
+                return;
+            }
+            // One dedicated thread, so lowering its priority leaves other work alone.
+            let spawned = std::thread::Builder::new()
+                .name("guard-ledger".into())
+                .spawn(move || {
+                    ledger::run(ledger, ledger_period, ledger_stopped, |report| {
+                        ledger_report.send_replace(report);
+                    })
+                });
+            if let Err(error) = spawned {
+                eprintln!("guard: could not start the disk ledger: {error}");
+            }
+        });
         Guard {
+            ledger: ledger_status,
+            ledger_roots,
+            ledger_stop: Mutex::new(Some(ledger_stop)),
             store,
             writer,
             status,
