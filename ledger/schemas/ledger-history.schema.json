@@ -21,7 +21,8 @@
         "row_id": { "$ref": "ledger-row.schema.json#/$defs/id" },
         "before": { "$ref": "#/$defs/row" },
         "after": { "$ref": "#/$defs/row" },
-        "evidence": { "$ref": "ledger-row.schema.json#/$defs/evidence" }
+        "evidence": { "$ref": "ledger-row.schema.json#/$defs/evidence" },
+        "moved_at": { "$ref": "ledger-row.schema.json#/$defs/timestamp" }
       }
     },
     "sha256": { "$ref": "#/$defs/sha256" }

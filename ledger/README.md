@@ -12,6 +12,7 @@ enforced.
 | Command | Result |
 | --- | --- |
 | `oxidepm ledger show NAME [--after ID]` | Overall percent and active rows ordered by ID, including completed rows on the current road. |
+| `oxidepm ledger stale [NAME] [--after LEDGER/ROW]` | List stale rows across ledgers or in the named ledger. |
 | `oxidepm ledger add NAME ROW_JSON` | Add a row with a new ID. The first add creates the ledger and its initial road. |
 | `oxidepm ledger set NAME ROW_JSON` | Replace the full contents of an existing row with the same ID. |
 | `oxidepm ledger undo NAME ID [--evidence LINK_JSON]` | Revert the most recent add or set for that row that is still in effect. Undoing an add removes the row. |
@@ -88,6 +89,19 @@ When an undo changes progress, supply the link with `--evidence LINK_JSON`.
 Ledger records that link on the undo entry and restores the previous row
 contents. Use `oxidepm --json ledger history NAME` to see the full undo link
 and its checksum.
+
+A row is stale after seven days without a step or state change. Set
+`stale_after_days` on the row to a positive number of days to override the
+default. New rows and older history use the recorded `last_moved` timestamp
+or fall back to `updated_at`. Ledger timestamps subsequent step and state
+changes, including those made by undo. Edits to other fields leave progress
+age intact.
+
+`show` marks stale rows on its current page with `[stale]` and reports the
+same rows in the JSON `stale_rows` array. `oxidepm --json ledger stale`
+returns up to 100 items ordered by ledger and row ID. Each item includes the
+ledger name, row ID, last movement timestamp in Unix milliseconds, and
+threshold in days. Pass `next_after` to `--after` to fetch the next page.
 
 ## Decisions and brief lint
 

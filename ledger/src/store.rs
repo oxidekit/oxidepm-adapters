@@ -1,7 +1,7 @@
 //! Private ledger storage. The journal is replayed under a lock shared by all readers and writers.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -13,9 +13,11 @@ use crate::files::{invalid, open_private, private_dir, write_atomic};
 use crate::journal::{hash, Journal};
 use crate::lock::check_locked;
 use crate::row::check_id;
+use crate::stale::{is_stale, moved, now_ms, StaleRow, DEFAULT_STALE_AFTER_DAYS};
 use crate::{percent, Row};
 
 const SCHEMA_VERSION: u32 = 1;
+const ROOT: &str = "ledgers";
 const CURRENT: &str = "current.json";
 const INITIAL_ROAD_FILE: &str = "1.json";
 const INITIAL_ROAD: Road = Road {
@@ -90,6 +92,8 @@ pub struct Entry {
     pub after: Option<Row>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<EvidenceLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_at: Option<u64>,
 }
 
 pub type Record = crate::journal::Record<Entry>;
@@ -107,6 +111,7 @@ pub struct Ledger {
     pub snapshot: Snapshot,
     pub records: Vec<Record>,
     active_changes: BTreeMap<String, Vec<usize>>,
+    last_moves: BTreeMap<String, u64>,
 }
 
 impl Ledger {
@@ -122,7 +127,19 @@ impl Ledger {
             },
             records: Vec::new(),
             active_changes: BTreeMap::new(),
+            last_moves: BTreeMap::new(),
         }
+    }
+
+    pub fn stale_row(&self, name: &str, row: &Row, now: u64) -> Option<StaleRow> {
+        let last_moved = *self.last_moves.get(&row.id)?;
+        let days = row.stale_after_days.unwrap_or(DEFAULT_STALE_AFTER_DAYS);
+        is_stale(now, last_moved, days).then(|| StaleRow {
+            ledger: name.into(),
+            id: row.id.clone(),
+            last_moved,
+            stale_after_days: days,
+        })
     }
 
     fn undo_target(&self, id: &str) -> io::Result<&Option<Row>> {
@@ -166,8 +183,13 @@ impl Ledger {
             _ => return Err(invalid("invalid row operation")),
         }
         if let Some(row) = &entry.after {
+            if entry.before.is_none() || moved(entry.before.as_ref(), Some(row)) {
+                let time = entry.moved_at.or(row.last_moved).unwrap_or(row.updated_at);
+                self.last_moves.insert(id.clone(), time);
+            }
             self.snapshot.rows.insert(id.clone(), row.clone());
         } else {
+            self.last_moves.remove(id);
             self.snapshot.rows.remove(id);
         }
         self.snapshot.history_len = entry.sequence;
@@ -185,9 +207,27 @@ pub struct Store {
 impl Store {
     pub fn open(state: &Path, name: &str) -> io::Result<Self> {
         check_id(name)?;
-        let root = state.join("ledgers");
+        let root = state.join(ROOT);
         let dir = root.join(name);
         Ok(Self { root, dir })
+    }
+
+    pub(crate) fn names(state: &Path) -> io::Result<Vec<String>> {
+        let root = state.join(ROOT);
+        let mut names = Vec::new();
+        if private_dir(&root, false)? {
+            for entry in fs::read_dir(root)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if check_id(&name).is_ok() && entry.file_type()?.is_dir() {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort_unstable();
+        Ok(names)
     }
 
     pub fn read(&self) -> io::Result<Ledger> {
@@ -276,6 +316,7 @@ impl Store {
             previous_sha256: ledger.snapshot.history_sha256.clone(),
             operation,
             row_id,
+            moved_at: moved(before.as_ref(), after.as_ref()).then(now_ms),
             before,
             after,
             evidence,

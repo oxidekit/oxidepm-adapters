@@ -5,6 +5,7 @@ use std::path::Path;
 use oxidepm_adapter_ledger::decisions::{no_decision, number_arg, DecisionStatus, DecisionView};
 use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceLink};
 use oxidepm_adapter_ledger::lint::removed_decisions;
+use oxidepm_adapter_ledger::stale;
 use oxidepm_adapter_ledger::{Change, Operation, RowState, Store};
 use oxidepm_adapter_proto::messages::ActorView;
 use serde::Serialize;
@@ -12,6 +13,7 @@ use serde_json::{json, Value};
 
 const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     show NAME [--after ID]\n\
+    stale [NAME] [--after LEDGER/ROW]\n\
     add NAME ROW_JSON\n\
     set NAME ROW_JSON\n\
     undo NAME ID [--evidence LINK_JSON]\n\
@@ -53,6 +55,9 @@ pub fn execute(
     let args: Vec<_> = argv.iter().map(String::as_str).collect();
     if matches!(args.as_slice(), [] | ["help" | "-h" | "--help"]) {
         return Ok(Reply::ok(HELP.into(), json!({"usage": HELP})));
+    }
+    if let ["stale", rest @ ..] = args.as_slice() {
+        return stale_rows(state, rest);
     }
     let [command, name, rest @ ..] = args.as_slice() else {
         return Err(usage());
@@ -270,7 +275,8 @@ fn update(
 }
 
 fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
-    let snapshot = store.read()?.snapshot;
+    let ledger = store.read()?;
+    let snapshot = &ledger.snapshot;
     let progress = snapshot.percent();
     let (rows, more) = page(snapshot.rows.values().filter(|row| row.id.as_str() > after))?;
     let next_after = more.then(|| rows.last().expect("nonempty page").id.as_str());
@@ -278,6 +284,8 @@ fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
         "{name}: {progress}% complete (road {})\n",
         snapshot.road_version
     );
+    let now = stale::now_ms();
+    let mut stale_rows = Vec::new();
     for row in &rows {
         use RowState::{Done, Open, Running};
         let state = match row.state {
@@ -291,7 +299,18 @@ fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
             .flat_map(char::escape_debug)
             .take(100)
             .collect();
-        writeln!(text, "{}  {state}  {}/10  {title}", row.id, row.steps).expect("write to string");
+        let marker = if let Some(item) = ledger.stale_row(name, row, now) {
+            stale_rows.push(item);
+            " [stale]"
+        } else {
+            ""
+        };
+        writeln!(
+            text,
+            "{}  {state}  {}/10  {title}{marker}",
+            row.id, row.steps
+        )
+        .expect("write to string");
         for evidence in &row.evidence {
             match evidence {
                 Evidence::Legacy(link) => {
@@ -313,9 +332,39 @@ fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
         text,
         json!({
             "name": name, "road_version": snapshot.road_version, "percent": progress,
-            "rows": rows, "next_after": next_after
+            "rows": rows, "stale_rows": stale_rows, "next_after": next_after
         }),
     ))
+}
+
+fn stale_rows(state: &Path, args: &[&str]) -> io::Result<Reply> {
+    let (name, after) = match args {
+        [] => (None, None),
+        [name] if *name != "--after" => (Some(*name), None),
+        ["--after", cursor] => (None, Some(*cursor)),
+        [name, "--after", cursor] => (Some(*name), Some(*cursor)),
+        _ => return Err(usage()),
+    };
+    let page = stale::list(state, name, after, stale::now_ms())?;
+    let mut text = if page.rows.is_empty() {
+        String::from("No stale rows.\n")
+    } else {
+        String::from("Stale rows\n")
+    };
+    for row in &page.rows {
+        writeln!(
+            text,
+            "{}  last moved {}  threshold {} days",
+            row.cursor(),
+            row.last_moved,
+            row.stale_after_days
+        )
+        .expect("write to string");
+    }
+    if let Some(next) = &page.next_after {
+        writeln!(text, "More rows available with --after {next}.").expect("write to string");
+    }
+    Ok(Reply::ok(text, serde_json::to_value(page)?))
 }
 
 fn history(store: &Store, name: &str, after: u64) -> io::Result<Reply> {

@@ -33,6 +33,8 @@ pub struct Row {
     pub evidence: Vec<Evidence>,
     pub feeder: Option<String>,
     pub last_moved: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_after_days: Option<u32>,
 }
 
 impl Row {
@@ -48,6 +50,9 @@ impl Row {
             return Err(invalid_input(
                 "row weight must be positive and steps must be 0 to 10",
             ));
+        }
+        if self.stale_after_days == Some(0) {
+            return Err(invalid_input("stale_after_days must be positive"));
         }
         if serde_json::to_vec(self)?.len() > MAX_ROW_BYTES {
             return Err(invalid_input("encoded row exceeds 64 KiB"));

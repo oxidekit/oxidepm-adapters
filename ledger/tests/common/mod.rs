@@ -19,6 +19,7 @@ pub fn row(id: &str, weight: u32, steps: u8, state: RowState) -> Row {
         evidence: Vec::new(),
         feeder: None,
         last_moved: None,
+        stale_after_days: None,
     }
 }
 
