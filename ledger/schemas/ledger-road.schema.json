@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ledger-road.schema.json",
+  "title": "Ledger road",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "version", "finished_rows"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "version": { "const": 1 },
+    "finished_rows": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+  }
+}

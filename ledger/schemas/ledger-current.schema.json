@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ledger-current.schema.json",
+  "title": "Current ledger state",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "road_version", "finished_rows", "history_len", "history_sha256", "rows"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "road_version": { "const": 1 },
+    "finished_rows": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "history_len": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "history_sha256": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" },
+    "rows": {
+      "type": "object",
+      "propertyNames": { "$ref": "ledger-row.schema.json#/$defs/id" },
+      "additionalProperties": { "$ref": "ledger-row.schema.json" }
+    }
+  }
+}

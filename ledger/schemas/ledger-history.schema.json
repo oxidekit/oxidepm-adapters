@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ledger-history.schema.json",
+  "title": "Ledger history line",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["entry", "sha256"],
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "row": { "anyOf": [{ "$ref": "ledger-row.schema.json" }, { "type": "null" }] }
+  },
+  "properties": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sequence", "previous_sha256", "operation", "row_id", "before", "after"],
+      "properties": {
+        "sequence": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 },
+        "previous_sha256": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
+        "operation": { "enum": ["add", "set", "undo"] },
+        "row_id": { "$ref": "ledger-row.schema.json#/$defs/id" },
+        "before": { "$ref": "#/$defs/row" },
+        "after": { "$ref": "#/$defs/row" }
+      }
+    },
+    "sha256": { "$ref": "#/$defs/sha256" }
+  }
+}
