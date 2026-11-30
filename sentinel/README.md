@@ -50,6 +50,10 @@ an app rule. Set `threshold` to a positive integer for a numeric threshold.
 | `memory_limit_near` | Leader resident memory and the app's memory limit | At least `threshold` percent of the limit | Enabled, 80% |
 | `unhealthy` | App state | Daemon reports the app unhealthy | Enabled |
 | `held` | Effective hold or waiting state | Daemon reports a hold or the app is waiting to start | Enabled |
+| `stale_heartbeat` | Time since the last complete status poll, or since Sentinel started | At least `threshold` seconds | Enabled, three poll intervals (180 s by default) |
+| `load` | One-minute load average from `/proc/loadavg` | At least `threshold` hundredths of load | Disabled, 400 (load average 4.00) |
+| `swap` | Used percent from `SwapTotal` and `SwapFree` in `/proc/meminfo` | At least `threshold` percent | Disabled, 80% |
+| `disk` | Available space for an unprivileged user on the filesystem containing each configured path | Below `threshold` MiB | No paths configured, 1,024 MiB per path |
 
 An app that has not written output is timed from the start of its current output capture.
 Set `stuck_after_secs` under `[apps.adapters.sentinel]` to override the age for that app.
@@ -57,6 +61,25 @@ Set `quiet = true` in the same table to skip the stuck rule for the app. Sentine
 these values in lifecycle events and remembers them across service restarts. If status lists
 an override before Sentinel receives its value, the stuck rule waits for a lifecycle event.
 A gap in a running app's output or tree measurements preserves its last observation.
+
+For disk floors, use absolute paths on local filesystems. A mount can override the global
+disk threshold or set `enabled = false` to skip that path. Set `enabled = false` in
+`[rules.disk]` to skip every path.
+
+```toml
+[rules.disk]
+threshold = 1024
+
+[rules.disk.mounts."/"]
+
+[rules.disk.mounts."/mnt/data"]
+threshold = 4096
+```
+
+Each failed host probe produces an `unknown` item with the error kind. Disk item values are
+the number of MiB below the configured floor. Set `enabled = true` in `[rules.load]` or
+`[rules.swap]` to request those probes. The state-only filesystem grant denies access to
+their proc files, which produces `unknown (PermissionDenied)` when enabled.
 
 ## Commands
 
@@ -78,4 +101,5 @@ The global `--dry-run` flag previews either command. Feedback applies to individ
 an empty recipient list and evidence identifiers. Sentinel keeps live items and their alert
 baselines in `items.json` so restarting the adapter or rotating the ledger preserves deduplication.
 Evidence IDs include `event:<sequence>:<observed-ms>` for lifecycle events and
-`status:<observed-ms>:<app-id>` for status samples.
+`status:<observed-ms>:<app-id>` for status samples. Host samples use
+`probe:<rule>:<observed-ms>:<subject>`, where the subject is `host` or the configured disk path.

@@ -72,6 +72,52 @@ fn a_running_app_past_its_output_threshold_has_one_stuck_item() {
     assert!(resumed[0]["last_seen"].as_u64() > items[0]["last_seen"].as_u64());
 }
 
+#[test]
+fn host_probes_report_disk_space_and_unavailable_readings() {
+    let scratch = tempfile::tempdir().unwrap();
+    let missing = scratch.path().join("missing");
+    let config = format!(
+        "debounce_ms = 0\n[rules.load]\nenabled = true\n[rules.swap]\nenabled = true\n\
+         [rules.disk.mounts.\"/\"]\nthreshold = 9223372036854775807\n[rules.disk.mounts.\"{}\"]\n",
+        missing.display()
+    );
+    let (env, fingerprint) = setup_with_config(&config);
+    if !enable(&env, &fingerprint) {
+        return;
+    }
+    let items = result(&env, &["items"]).unwrap();
+    let items = items.as_array().unwrap();
+    assert_eq!(items.len(), 4, "{items:?}");
+    let item = |kind, subject: &str| {
+        items
+            .iter()
+            .find(|item| item["kind"] == kind && item["subject"] == subject)
+            .unwrap()
+    };
+    assert!(item("disk", "/")["value"].as_u64().is_some());
+    let missing = item("disk", missing.to_str().unwrap());
+    assert_eq!(missing["value"], "unknown");
+    assert_eq!(missing["detail"], "NotFound");
+    for kind in ["load", "swap"] {
+        let denied = item(kind, "host");
+        assert_eq!(denied["value"], "unknown");
+        assert_eq!(denied["detail"], "PermissionDenied");
+    }
+    let output = env.cli_raw(&["sentinel", "items"]);
+    assert!(
+        output.stdout.contains("unknown (NotFound)"),
+        "{}",
+        output.all()
+    );
+    assert!(
+        output
+            .stdout
+            .contains(missing["evidence_ids"][0].as_str().unwrap()),
+        "{}",
+        output.all()
+    );
+}
+
 fn enable(env: &Env, fingerprint: &str) -> bool {
     let grant = env.rpc(json!({"type": "daemon_status"}));
     let unix_enforced = grant["sandbox"]["landlock_unix_connect"].as_bool().unwrap();

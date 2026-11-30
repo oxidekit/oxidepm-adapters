@@ -3,8 +3,8 @@
   "name": "sentinel",
   "version": "0.5.0-rc.3",
   "kind": "service",
-  "summary": "Tracks crash loops for apps that opt in.",
-  "description": "Records new, worsening and resolved crash loops in private state. Each ledger entry shows what Sentinel would publish.",
+  "summary": "Tracks app health and host measurements.",
+  "description": "Records new, worsening and resolved items in private state. Each ledger entry shows what Sentinel would publish.",
   "tags": ["sentinel"],
   "protocol": [1],
   "min_daemon": "0.1.0",
@@ -13,7 +13,7 @@
     "verbs": [
       {
         "name": "sentinel",
-        "summary": "Show crash-loop items and record operator feedback.",
+        "summary": "Show Sentinel items and record operator feedback.",
         "tier": "caution",
         "mode": "relayed",
         "writes": true,

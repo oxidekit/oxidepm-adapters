@@ -4,8 +4,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::Rules;
-use crate::delta::{Engine, Key, Policy, Sample, Severity};
+use crate::delta::{Engine, Key, Policy, Reading, Sample, Severity, Subject};
 
+pub mod heartbeat;
+pub mod host;
 pub mod lifecycle;
 mod status;
 mod stuck;
@@ -22,7 +24,17 @@ impl Observation {
         Self {
             key: Key {
                 kind: kind.into(),
-                subject,
+                subject: Subject::App(subject),
+            },
+            sample,
+        }
+    }
+
+    fn host(kind: &str, subject: &str, sample: Option<Sample>) -> Self {
+        Self {
+            key: Key {
+                kind: kind.into(),
+                subject: Subject::Host(subject.into()),
             },
             sample,
         }
@@ -37,7 +49,7 @@ pub fn sample(label: &str, severity: Severity, value: u64, evidence_id: String) 
     Sample {
         label: clean(label),
         severity,
-        value,
+        value: Reading::Value(value),
         evidence_ids: vec![evidence_id],
         detail: None,
     }
@@ -108,7 +120,7 @@ impl AppPoll {
         let removed: Vec<_> = engine
             .items()
             .map(|(item, _)| &item.key)
-            .filter(|key| !opted_in.contains(&key.subject) && !changed.contains(&key.subject))
+            .filter(|key| matches!(key.subject, Subject::App(id) if !opted_in.contains(&id) && !changed.contains(&id)))
             .cloned()
             .collect();
         for key in removed {

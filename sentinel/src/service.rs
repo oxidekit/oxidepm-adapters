@@ -10,12 +10,13 @@ use async_trait::async_trait;
 use oxidepm_adapter_proto::messages::{EventParams, InitializeParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{Host, Output, Service};
 use oxidepm_adapter_sentinel::config::Config;
-use oxidepm_adapter_sentinel::rules::{self, AppPoll};
+use oxidepm_adapter_sentinel::probes::Linux;
+use oxidepm_adapter_sentinel::rules::{self, heartbeat, AppPoll};
 use oxidepm_adapter_sentinel::store::Store;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::verbs::{Command, Reply, Source};
 
@@ -113,8 +114,14 @@ async fn run(path: &Path, host: Host, mut input: mpsc::Receiver<Input>) -> io::R
     tick.reset();
     let mut request = Some(Box::pin(status(host.clone())));
     let mut changed_during_poll = BTreeSet::new();
+    let mut last_poll = Instant::now();
+    let mut heartbeat_raised = false;
+    let heartbeat_threshold = heartbeat::threshold(&config);
     loop {
         let deadline = store.engine().deadline(policy);
+        let heartbeat_deadline = heartbeat_threshold
+            .filter(|_| !heartbeat_raised)
+            .map(|age| last_poll + age);
         tokio::select! {
             biased;
             message = input.recv() => {
@@ -142,18 +149,34 @@ async fn run(path: &Path, host: Host, mut input: mpsc::Receiver<Input>) -> io::R
             result = async { request.as_mut().expect("pending poll").await }, if request.is_some() => {
                 request = None;
                 let now = now_ms();
-                if let Some(snapshot) = result {
-                    source = if snapshot.complete() { Source::Ready } else { Source::Unavailable };
-                    store.update_with_options(now, policy, |engine, options| {
-                        snapshot.apply(engine, options, &config.rules, &changed_during_poll, now, policy);
-                    })?;
-                } else {
-                    source = Source::Unavailable;
+                let complete = result.as_ref().is_some_and(AppPoll::complete);
+                source = if complete { Source::Ready } else { Source::Unavailable };
+                if complete {
+                    last_poll = Instant::now();
+                    heartbeat_raised = false;
                 }
+                store.update_with_options(now, policy, |engine, options| {
+                    if let Some(snapshot) = result {
+                        snapshot.apply(engine, options, &config.rules, &changed_during_poll, now, policy);
+                    }
+                    rules::host::observe(&Linux, &config.rules, engine, now, policy);
+                    if complete || heartbeat_threshold.is_none() || heartbeat_raised {
+                        heartbeat::observation(&config, last_poll.elapsed(), now).apply(engine, now, policy);
+                    }
+                })?;
             }
             _ = tick.tick(), if request.is_none() => {
                 changed_during_poll.clear();
                 request = Some(Box::pin(status(host.clone())));
+            }
+            _ = async {
+                tokio::time::sleep_until(heartbeat_deadline.expect("heartbeat deadline")).await;
+            }, if heartbeat_deadline.is_some() => {
+                let now = now_ms();
+                store.update(now, policy, |engine| {
+                    heartbeat::observation(&config, last_poll.elapsed(), now).apply(engine, now, policy);
+                })?;
+                heartbeat_raised = true;
             }
             _ = async {
                 let remaining = deadline.expect("pending alert").saturating_sub(now_ms());

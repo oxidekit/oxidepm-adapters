@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -50,6 +51,9 @@ impl Config {
             ("tree_cpu", &config.rules.tree_cpu),
             ("tree_ram", &config.rules.tree_ram),
             ("memory_limit_near", &config.rules.memory_limit_near),
+            ("stale_heartbeat", &config.rules.stale_heartbeat),
+            ("load", &config.rules.load),
+            ("swap", &config.rules.swap),
         ] {
             if rule.threshold == Some(0) {
                 return Err(io::Error::other(format!(
@@ -57,16 +61,27 @@ impl Config {
                 )));
             }
         }
+        for (name, rule) in [
+            ("memory_limit_near", &config.rules.memory_limit_near),
+            ("swap", &config.rules.swap),
+        ] {
+            if rule.threshold.is_some_and(|value| value > 100) {
+                return Err(io::Error::other(format!(
+                    "rules.{name}.threshold must be at most 100"
+                )));
+            }
+        }
         if config
             .rules
-            .memory_limit_near
+            .stale_heartbeat
             .threshold
-            .is_some_and(|value| value > 100)
+            .is_some_and(|value| value > u64::from(u32::MAX))
         {
             return Err(io::Error::other(
-                "rules.memory_limit_near.threshold must be at most 100",
+                "rules.stale_heartbeat.threshold is too large",
             ));
         }
+        config.rules.disk.validate()?;
         Ok(config)
     }
 
@@ -89,6 +104,10 @@ pub struct Rules {
     pub memory_limit_near: Rule,
     pub unhealthy: Switch,
     pub held: Switch,
+    pub stale_heartbeat: Rule,
+    pub load: Rule,
+    pub swap: Rule,
+    pub disk: DiskRule,
 }
 
 #[derive(Deserialize)]
@@ -118,10 +137,50 @@ pub struct Rule {
 
 impl Rule {
     pub fn enabled(&self) -> bool {
-        self.enabled.unwrap_or(true)
+        self.enabled_by_default(true)
+    }
+
+    pub fn enabled_by_default(&self, default: bool) -> bool {
+        self.enabled.unwrap_or(default)
     }
 
     pub fn threshold(&self, default: u64) -> u64 {
         self.threshold.unwrap_or(default)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiskRule {
+    pub enabled: bool,
+    pub threshold: u64,
+    pub mounts: BTreeMap<String, Rule>,
+}
+
+impl Default for DiskRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold: 1024,
+            mounts: BTreeMap::new(),
+        }
+    }
+}
+
+impl DiskRule {
+    fn validate(&self) -> io::Result<()> {
+        if self.threshold == 0 || self.mounts.values().any(|mount| mount.threshold == Some(0)) {
+            return Err(io::Error::other("disk thresholds must be positive"));
+        }
+        if self.mounts.keys().any(|path| {
+            path.len() >= 4096
+                || !Path::new(path).is_absolute()
+                || path.chars().any(char::is_control)
+        }) {
+            return Err(io::Error::other(
+                "disk paths must be absolute, shorter than 4096 bytes, and contain no control characters",
+            ));
+        }
+        Ok(())
     }
 }

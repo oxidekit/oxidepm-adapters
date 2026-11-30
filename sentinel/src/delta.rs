@@ -32,12 +32,22 @@ impl Transition {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub struct Key {
     pub kind: String,
-    pub subject: u32,
+    pub subject: Subject,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Subject {
+    App(u32),
+    Host(String),
 }
 
 impl Key {
     pub fn id(&self) -> String {
-        format!("{}:{}", self.kind, self.subject)
+        match &self.subject {
+            Subject::App(id) => format!("{}:{id}", self.kind),
+            Subject::Host(name) => format!("{}:{name}", self.kind),
+        }
     }
 }
 
@@ -45,10 +55,27 @@ impl Key {
 pub struct Sample {
     pub label: String,
     pub severity: Severity,
-    pub value: u64,
+    pub value: Reading,
     pub evidence_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reading {
+    Unknown,
+    #[serde(untagged)]
+    Value(u64),
+}
+
+impl Reading {
+    pub fn numeric(self) -> Option<u64> {
+        match self {
+            Self::Unknown => None,
+            Self::Value(value) => Some(value),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -105,12 +132,11 @@ impl Track {
             (None, true) => Some(Transition::New),
             (Some(previous), true)
                 if self.item.sample.severity > previous.severity
-                    || self
-                        .item
-                        .sample
-                        .value
-                        .checked_sub(previous.value)
-                        .is_some_and(|increase| increase >= policy.value_step.max(1)) =>
+                    || self.item.sample.value.numeric().is_some_and(|value| {
+                        previous.value.numeric().is_none_or(|baseline| {
+                            value.saturating_sub(baseline) >= policy.value_step.max(1)
+                        })
+                    }) =>
             {
                 Some(Transition::Worsening)
             }

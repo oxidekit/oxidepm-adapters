@@ -54,7 +54,7 @@ impl Fixture {
             .map(|(item, _)| {
                 (
                     item.key.kind.as_str(),
-                    item.sample.value,
+                    item.sample.value.numeric().unwrap(),
                     item.sample.severity,
                 )
             })

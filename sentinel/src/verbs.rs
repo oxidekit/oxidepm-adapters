@@ -88,7 +88,9 @@ impl Command {
                     .collect();
                 let mut text = String::new();
                 if !matches!(source, Source::Ready) {
-                    text.push_str("Current app status unknown. Showing last known items.\n");
+                    text.push_str(
+                        "Current app status unknown. App items show the last known observations.\n",
+                    );
                 }
                 for entry in &items {
                     let item = entry.item;
@@ -104,7 +106,7 @@ impl Command {
                         item.id,
                         item.sample.label,
                         item.sample.severity,
-                        item.sample.value,
+                        reading(item),
                         item.sample
                             .detail
                             .as_deref()
@@ -169,6 +171,27 @@ impl Command {
             }
             Self::Help => Reply::ok(format!("{USAGE}\n"), json!({"usage": USAGE})),
         })
+    }
+}
+
+fn reading(item: &Item) -> String {
+    let Some(value) = item.sample.value.numeric() else {
+        return "unknown".into();
+    };
+    match item.key.kind.as_str() {
+        "crash_loop" => format!("{value} restarts"),
+        "stuck" => format!("{value} s since output"),
+        "tree_cpu" => format!("{value}% CPU"),
+        "tree_ram" => format!("{value} MiB RSS"),
+        "memory_limit_near" => format!("{value}% of memory limit"),
+        "unhealthy" => "unhealthy".into(),
+        "held" if value == 2 => "held".into(),
+        "held" => "waiting".into(),
+        "stale_heartbeat" => format!("{value} s since the last successful poll"),
+        "load" => format!("{}.{:02} load", value / 100, value % 100),
+        "swap" => format!("{value}% swap used"),
+        "disk" => format!("{value} MiB below floor"),
+        _ => value.to_string(),
     }
 }
 

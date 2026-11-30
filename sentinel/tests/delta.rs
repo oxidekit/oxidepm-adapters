@@ -1,4 +1,6 @@
-use oxidepm_adapter_sentinel::delta::{Engine, Key, Policy, Sample, Severity, Transition};
+use oxidepm_adapter_sentinel::delta::{
+    Engine, Key, Policy, Reading, Sample, Severity, Subject, Transition,
+};
 use Severity::{Critical, Warning};
 use Transition::{New, Resolved, Worsening};
 
@@ -11,7 +13,7 @@ const POLICY: Policy = Policy {
 fn key(subject: u32) -> Key {
     Key {
         kind: "crash_loop".into(),
-        subject,
+        subject: Subject::App(subject),
     }
 }
 
@@ -19,7 +21,7 @@ fn sample(subject: u32, severity: Severity, value: u64) -> Sample {
     Sample {
         label: format!("app-{subject}"),
         severity,
-        value,
+        value: Reading::Value(value),
         evidence_ids: vec!["event:1".into()],
         detail: None,
     }
