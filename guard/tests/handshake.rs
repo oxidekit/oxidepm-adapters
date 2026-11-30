@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use oxidepm_runtime_testkit::{Adapter, Env};
+use oxidepm_runtime_testkit::{wait_for, Adapter, Env};
 use serde_json::{json, Value};
 
 const EXE: &str = env!("CARGO_BIN_EXE_oxidepm-guard");
@@ -83,28 +83,35 @@ fn answers_initialize_ping_and_shutdown() {
 fn serves_status_and_explain_in_the_sandbox() {
     let env = Env::new(&adapter());
     assert_eq!(env.adapter_info()["state"], "ready");
-    let state = env.adapter_state_dir("guard").join("state.json");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(&state).unwrap()).unwrap(),
-        json!({ "schema_version": 1 })
-    );
+    let path = env.adapter_state_dir("guard").join("state.json");
+    let state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(state["schema_version"], 2, "{state}");
+    assert_eq!(state["snapshot"]["state"], "ok", "{state}");
+    assert!(state["snapshot"]["metrics"].is_object(), "{state}");
 
     let status = env.cli(&["guard", "status"]);
     assert_eq!(status.code, 0, "{}", status.all());
-    assert_eq!(
-        serde_json::from_str::<Value>(&status.stdout).unwrap(),
-        json!({ "schema_version": 1 })
-    );
+    let plain: Value = serde_json::from_str(&status.stdout).unwrap();
     let status = env.cli(&["guard", "status", "--json"]);
     assert_eq!(status.code, 0, "{}", status.all());
-    assert_eq!(
-        serde_json::from_str::<Value>(&status.stdout).unwrap(),
-        json!({ "exit_code": 0, "result": { "schema_version": 1 } })
-    );
+    let envelope: Value = serde_json::from_str(&status.stdout).unwrap();
+    assert_eq!(envelope["exit_code"], 0, "{envelope}");
+    for status in [&plain, &envelope["result"]] {
+        assert_eq!(status["schema_version"], 2, "{status}");
+        assert_eq!(status["state"], "ok", "{status}");
+        assert_eq!(status["metrics"].as_object().unwrap().len(), 11, "{status}");
+    }
 
     let explain = env.cli(&["guard", "explain"]);
     assert_eq!(explain.code, 0, "{}", explain.all());
-    assert_eq!(explain.stdout, "Guard has no decisions to explain.\n");
+    for (line, name) in explain
+        .stdout
+        .lines()
+        .zip(plain["metrics"].as_object().unwrap().keys())
+    {
+        assert!(line.starts_with(&format!("{name}: ")), "{line}");
+    }
+    assert_eq!(explain.stdout.lines().count(), 11, "{}", explain.all());
 
     for command in ["gate", "ledger", "space", "hold", "yield"] {
         let reply = env.cli(&["guard", command]);
@@ -117,6 +124,90 @@ fn serves_status_and_explain_in_the_sandbox() {
             reply.all()
         );
     }
+}
+
+#[test]
+fn samples_proc_and_mount_space_in_the_sandbox() {
+    let mut env = Env::bare(&[]);
+    let project = env.project();
+    let config = format!(
+        "sample_interval_seconds = 1\n[mounts]\nscratch = {project:?}\nmissing = {:?}\n",
+        project.join("missing")
+    );
+    let state_dir = env.adapter_state_dir("guard");
+    fs::write(state_dir.join("config.toml"), config).unwrap();
+
+    let mut package = adapter();
+    let mut manifest: Value = serde_json::from_str(&package.manifest).unwrap();
+    manifest["permissions"]["fs"]["read"] = json!([
+        "$STATE",
+        "/proc/loadavg",
+        "/proc/meminfo",
+        "/proc/pressure/cpu",
+        "/proc/pressure/memory",
+        "/proc/pressure/io"
+    ]);
+    package.manifest = manifest.to_string();
+    env.install(&package);
+
+    let get_status = || {
+        let output = env.cli(&["guard", "status", "--json"]);
+        assert_eq!(output.code, 0, "{}", output.all());
+        let envelope: Value = serde_json::from_str(&output.stdout).unwrap();
+        envelope["result"].clone()
+    };
+    let mut status = Value::Null;
+    assert!(
+        wait_for(15, || {
+            status = get_status();
+            status["metrics"]["load_1m"]["value"].is_number()
+        }),
+        "{status}"
+    );
+    assert_eq!(status["state"], "ok", "{status}");
+    let metrics = &status["metrics"];
+    let disk = &metrics["disk_free_bytes.missing"];
+    assert_eq!(disk["availability"], "unknown", "{disk}");
+    assert!(disk["value"].is_null(), "{disk}");
+    for name in [
+        "load_1m",
+        "load_5m",
+        "load_15m",
+        "ram_available_bytes",
+        "swap_used_bytes",
+        "disk_free_bytes.scratch",
+    ] {
+        assert!(metrics[name]["value"].is_number(), "{name}: {status}");
+        assert_eq!(metrics[name]["availability"], "available", "{status}");
+        assert_eq!(metrics[name]["sampler_stale"], false, "{status}");
+    }
+    let state: Value =
+        serde_json::from_slice(&fs::read(state_dir.join("state.json")).unwrap()).unwrap();
+    assert!(
+        state["snapshot"]["metrics"]["load_1m"]["value"].is_number(),
+        "{state}"
+    );
+    for resource in ["cpu", "memory", "io"] {
+        for level in ["some", "full"] {
+            let name = format!("psi_{resource}_{level}_avg10");
+            let metric = &metrics[&name];
+            match metric["availability"].as_str() {
+                Some("available") => assert!(metric["value"].is_number(), "{metric}"),
+                Some("unavailable") => assert!(metric["value"].is_null(), "{metric}"),
+                _ => panic!("{name}: {metric}"),
+            }
+            assert_eq!(metric["sampler_stale"], false, "{metric}");
+        }
+    }
+
+    fs::create_dir(project.join("missing")).unwrap();
+    assert!(
+        wait_for(15, || {
+            status = get_status();
+            status["metrics"]["disk_free_bytes.missing"]["value"].is_number()
+        }),
+        "{status}"
+    );
 }
 
 #[test]
