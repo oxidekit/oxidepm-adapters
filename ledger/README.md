@@ -63,10 +63,10 @@ limited to 64 KiB. The caller supplies update metadata. The `depends_on` and
 ## Rules of the ledger
 
 Only a human actor may create, edit, unlock, or undo a locked row. Ledger
-checks the calling actor reported by the daemon. OxidePM refuses Ledger row
-writes from the agent socket. Agent-created requests are visible to human
-operators in the core approvals inbox. Requests belong to their requester,
-so Ledger cannot list or consume an agent's request.
+checks the calling actor reported by the daemon. AI actors cannot change
+Ledger rows. Human operators can see agent-created requests in the core
+approvals inbox. Requests belong to their requester, so Ledger cannot list
+or consume an agent's request.
 
 Adding a row with steps already recorded, changing its steps, or moving it
 into or out of `done` requires a new structured link in its `evidence` array.
