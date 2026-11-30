@@ -21,6 +21,7 @@ fn sample(subject: u32, severity: Severity, value: u64) -> Sample {
         severity,
         value,
         evidence_ids: vec!["event:1".into()],
+        detail: None,
     }
 }
 

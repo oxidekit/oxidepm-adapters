@@ -9,14 +9,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use oxidepm_adapter_proto::messages::{EventParams, InitializeParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{Host, Output, Service};
+use oxidepm_adapter_sentinel::config::Config;
+use oxidepm_adapter_sentinel::rules::{self, AppPoll};
 use oxidepm_adapter_sentinel::store::Store;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::config::Config;
-use crate::rules::{self, Observation};
 use crate::verbs::{Command, Reply, Source};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -28,7 +28,7 @@ pub struct Sentinel {
 }
 
 enum Input {
-    Observation(Observation, u64),
+    Lifecycle(Box<EventParams>, u64),
     Invoke {
         command: Command,
         dry_run: bool,
@@ -63,10 +63,12 @@ impl Sentinel {
 #[async_trait]
 impl Service for Sentinel {
     async fn event(self: Arc<Self>, event: EventParams) {
-        let now = now_ms();
-        if let Some(observation) = rules::lifecycle(event, now) {
-            // The next status snapshot reconciles observations dropped during a burst.
-            let _ = self.input.try_send(Input::Observation(observation, now));
+        if event.family == "lifecycle" && event.app.is_some() {
+            // Preserve per-app options carried by lifecycle events.
+            let _ = self
+                .input
+                .send(Input::Lifecycle(Box::new(event), now_ms()))
+                .await;
         }
     }
 
@@ -117,12 +119,15 @@ async fn run(path: &Path, host: Host, mut input: mpsc::Receiver<Input>) -> io::R
             biased;
             message = input.recv() => {
                 match message {
-                    Some(Input::Observation(observation, at)) => {
-                        if request.is_some() {
-                            changed_during_poll.insert(observation.key.clone());
+                    Some(Input::Lifecycle(event, at)) => {
+                        if let Some(app) = event.app.as_ref().filter(|_| request.is_some()) {
+                            changed_during_poll.insert(app.id);
                         }
-                        store.update(at, policy, |engine| {
-                            engine.observe(observation.key, observation.sample, at, policy);
+                        store.update_with_options(at, policy, |engine, options| {
+                            rules::remember(&event, options);
+                            if let Some(observation) = rules::lifecycle::event(&event, &config.rules, at) {
+                                observation.apply(engine, at, policy);
+                            }
                         })?;
                     }
                     Some(Input::Invoke { command, dry_run, reply }) => {
@@ -137,22 +142,10 @@ async fn run(path: &Path, host: Host, mut input: mpsc::Receiver<Input>) -> io::R
             result = async { request.as_mut().expect("pending poll").await }, if request.is_some() => {
                 request = None;
                 let now = now_ms();
-                if let Some(snapshot) = result.and_then(|r| rules::snapshot(r, now)) {
-                    source = Source::Ready;
-                    store.update(now, policy, |engine| {
-                        let missing: Vec<_> = engine.items()
-                            .map(|(item, _)| &item.key)
-                            .filter(|key| !snapshot.contains_key(key) && !changed_during_poll.contains(key))
-                            .cloned()
-                            .collect();
-                        for key in missing {
-                            engine.observe(key, None, now, policy);
-                        }
-                        for (key, sample) in snapshot {
-                            if !changed_during_poll.contains(&key) {
-                                engine.observe(key, Some(sample), now, policy);
-                            }
-                        }
+                if let Some(snapshot) = result {
+                    source = if snapshot.complete() { Source::Ready } else { Source::Unavailable };
+                    store.update_with_options(now, policy, |engine, options| {
+                        snapshot.apply(engine, options, &config.rules, &changed_during_poll, now, policy);
                     })?;
                 } else {
                     source = Source::Unavailable;
@@ -172,8 +165,14 @@ async fn run(path: &Path, host: Host, mut input: mpsc::Receiver<Input>) -> io::R
     }
 }
 
-async fn status(host: Host) -> Option<Value> {
-    tokio::time::timeout(REQUEST_TIMEOUT, host.request(json!({"type": "status"})))
+async fn status(host: Host) -> Option<AppPoll> {
+    let (specs, operational) =
+        tokio::join!(request(&host, "status"), request(&host, "status_snapshot"),);
+    AppPoll::new(specs?, operational)
+}
+
+async fn request(host: &Host, kind: &str) -> Option<Value> {
+    tokio::time::timeout(REQUEST_TIMEOUT, host.request(json!({"type": kind})))
         .await
         .ok()?
         .ok()

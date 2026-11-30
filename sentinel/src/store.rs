@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::delta::{Alert, Engine, Policy};
+use crate::rules::Options;
 
 const SEGMENT_BYTES: u64 = 64 * 1024;
 const CHECKPOINT: &str = "items.json";
@@ -34,6 +35,8 @@ pub enum Disposition {
 #[derive(Default, Deserialize, Serialize)]
 struct Checkpoint {
     engine: Engine,
+    #[serde(default, skip_serializing_if = "Options::is_empty")]
+    options: Options,
     sequence: u64,
     pending: Vec<Record>,
 }
@@ -78,14 +81,24 @@ impl Store {
         policy: Policy,
         change: impl FnOnce(&mut Engine) -> T,
     ) -> io::Result<T> {
+        self.update_with_options(now, policy, |engine, _| change(engine))
+    }
+
+    pub fn update_with_options<T>(
+        &mut self,
+        now: u64,
+        policy: Policy,
+        change: impl FnOnce(&mut Engine, &mut Options) -> T,
+    ) -> io::Result<T> {
         if self.failed {
             return Err(io::Error::other("restart Sentinel to reopen its state"));
         }
         let mut engine = self.checkpoint.engine.clone();
-        let result = change(&mut engine);
+        let mut options = self.checkpoint.options.clone();
+        let result = change(&mut engine, &mut options);
         let alerts = engine.due(now, policy);
-        if engine != self.checkpoint.engine {
-            if let Err(error) = self.commit(engine, now, alerts) {
+        if engine != self.checkpoint.engine || options != self.checkpoint.options {
+            if let Err(error) = self.commit(engine, options, now, alerts) {
                 self.failed = true;
                 return Err(error);
             }
@@ -93,7 +106,13 @@ impl Store {
         Ok(result)
     }
 
-    fn commit(&mut self, engine: Engine, now: u64, alerts: Vec<Alert>) -> io::Result<()> {
+    fn commit(
+        &mut self,
+        engine: Engine,
+        options: Options,
+        now: u64,
+        alerts: Vec<Alert>,
+    ) -> io::Result<()> {
         let mut sequence = self.checkpoint.sequence;
         let pending = alerts
             .into_iter()
@@ -112,6 +131,7 @@ impl Store {
             .collect::<io::Result<_>>()?;
         let checkpoint = Checkpoint {
             engine,
+            options,
             sequence,
             pending,
         };

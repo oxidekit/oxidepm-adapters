@@ -87,6 +87,9 @@ impl Command {
                     .map(|(item, feedback)| ItemEntry { item, feedback })
                     .collect();
                 let mut text = String::new();
+                if !matches!(source, Source::Ready) {
+                    text.push_str("Current app status unknown. Showing last known items.\n");
+                }
                 for entry in &items {
                     let item = entry.item;
                     let state = match entry.feedback {
@@ -97,12 +100,20 @@ impl Command {
                     use std::fmt::Write as _;
                     writeln!(
                         text,
-                        "{}  {}  {state}  {:?}  {} restarts",
-                        item.id, item.sample.label, item.sample.severity, item.sample.value
+                        "{}  {}  {state}  {:?}  {}{}  evidence {}",
+                        item.id,
+                        item.sample.label,
+                        item.sample.severity,
+                        item.sample.value,
+                        item.sample
+                            .detail
+                            .as_deref()
+                            .map_or(String::new(), |detail| format!(" ({detail})")),
+                        item.sample.evidence_ids.join(", "),
                     )
                     .expect("write to string");
                 }
-                if text.is_empty() {
+                if items.is_empty() && matches!(source, Source::Ready) {
                     text = "No items.\n".into();
                 }
                 Reply::ok(text, json!(items))

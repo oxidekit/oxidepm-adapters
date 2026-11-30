@@ -47,6 +47,8 @@ pub struct Sample {
     pub severity: Severity,
     pub value: u64,
     pub evidence_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

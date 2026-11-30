@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 const CONFIG: &str = "poll_interval_secs = 60\ndebounce_ms = 100\nrate_limit_secs = 0\n";
 
 fn setup() -> (Env, String) {
+    setup_with_config(CONFIG)
+}
+
+fn setup_with_config(config: &str) -> (Env, String) {
     let env = Env::bare(&[]);
     let adapter = Adapter::new(
         env!("CARGO_MANIFEST_DIR"),
@@ -24,8 +28,48 @@ fn setup() -> (Env, String) {
     ]);
     assert_eq!(imported.code, 0, "{}", imported.all());
     let path = env.adapter_state_dir("sentinel");
-    fs::write(path.join("config.toml"), CONFIG).unwrap();
+    fs::write(path.join("config.toml"), config).unwrap();
     (env, package.fingerprint)
+}
+
+#[test]
+fn a_running_app_past_its_output_threshold_has_one_stuck_item() {
+    let (env, fingerprint) = setup_with_config("poll_interval_secs = 1\ndebounce_ms = 0\n");
+    if !enable(&env, &fingerprint) {
+        return;
+    }
+    let mut spec = AppSpec::new(
+        "silent-app".into(),
+        Runtime::CMD,
+        "/bin/sleep".into(),
+        env.project(),
+    );
+    spec.args = vec!["60".into()];
+    spec.adapters
+        .insert("sentinel".into(), json!({"stuck_after_secs": 1}));
+    let started = env.rpc(json!({"type": "start", "spec": spec}));
+    assert_eq!(started["type"], "started", "{started}");
+    env.wait_running("silent-app");
+    assert!(wait_for(5, || {
+        result(&env, &["items"]).is_some_and(|items| {
+            items.as_array().unwrap().len() == 1 && items[0]["kind"] == "stuck"
+        })
+    }));
+    let items = result(&env, &["items"]).unwrap();
+    assert_eq!(items[0]["label"], "silent-app");
+    assert!(items[0]["value"].as_u64().unwrap() >= 1);
+    let evidence = items[0]["evidence_ids"][0].as_str().unwrap();
+    assert!(evidence.starts_with("status:"), "{items}");
+    let output = env.cli_raw(&["sentinel", "items"]);
+    assert!(output.stdout.contains(evidence), "{}", output.all());
+
+    let stopped = env.cli_raw(&["adapter", "disable", "sentinel"]);
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert!(enable(&env, &fingerprint));
+    let resumed = result(&env, &["items"]).unwrap();
+    assert_eq!(resumed.as_array().unwrap().len(), 1);
+    assert_eq!(resumed[0]["id"], items[0]["id"]);
+    assert!(resumed[0]["last_seen"].as_u64() > items[0]["last_seen"].as_u64());
 }
 
 fn enable(env: &Env, fingerprint: &str) -> bool {
