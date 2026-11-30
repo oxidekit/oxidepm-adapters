@@ -1706,9 +1706,16 @@ dependencies = [
 name = "oxidepm-adapter-sentinel"
 version = "0.5.0-rc.3"
 dependencies = [
+ "async-trait",
+ "oxidepm-adapter-proto",
+ "oxidepm-adapter-sdk",
+ "oxidepm-core",
+ "oxidepm-runtime-testkit",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "toml",
 ]
 
 [[package]]

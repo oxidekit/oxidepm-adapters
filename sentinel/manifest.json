@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "name": "sentinel",
+  "version": "0.5.0-rc.3",
+  "kind": "service",
+  "summary": "Tracks crash loops for apps that opt in.",
+  "description": "Records new, worsening and resolved crash loops in private state. Each ledger entry shows what Sentinel would publish.",
+  "tags": ["sentinel"],
+  "protocol": [1],
+  "min_daemon": "0.1.0",
+  "exec": "oxidepm-sentinel",
+  "provides": {
+    "verbs": [
+      {
+        "name": "sentinel",
+        "summary": "Show crash-loop items and record operator feedback.",
+        "tier": "caution",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 30,
+        "args_summary": "status | items | sent | resolve ID | wrong ID"
+      }
+    ]
+  },
+  "permissions": {
+    "host": {"level": "read", "scope": "opted-in"},
+    "events": ["lifecycle"],
+    "env_pass": [],
+    "network": {"mode": "none"},
+    "fs": {"read": ["$STATE"], "write": ["$STATE"]},
+    "spawn": {"mode": "none"},
+    "memory_mb": 128,
+    "requires_enforcement": ["network", "fs_read", "fs_write", "spawn"]
+  }
+}

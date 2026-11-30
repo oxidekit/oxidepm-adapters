@@ -1,0 +1,183 @@
+use std::fs;
+
+use oxidepm_core::{AppSpec, Runtime};
+use oxidepm_runtime_testkit::{wait_for, Adapter, Env};
+use serde_json::{json, Value};
+
+const CONFIG: &str = "poll_interval_secs = 60\ndebounce_ms = 100\nrate_limit_secs = 0\n";
+
+fn setup() -> (Env, String) {
+    let env = Env::bare(&[]);
+    let adapter = Adapter::new(
+        env!("CARGO_MANIFEST_DIR"),
+        env!("CARGO_BIN_EXE_oxidepm-sentinel"),
+    );
+    let package = adapter.package();
+    let archive = env.dir.path().join("sentinel.tar.gz");
+    fs::write(&archive, package.archive).unwrap();
+    let imported = env.cli_raw(&[
+        "adapter",
+        "import",
+        archive.to_str().unwrap(),
+        "--sha256",
+        &package.archive_sha,
+    ]);
+    assert_eq!(imported.code, 0, "{}", imported.all());
+    let path = env.adapter_state_dir("sentinel");
+    fs::write(path.join("config.toml"), CONFIG).unwrap();
+    (env, package.fingerprint)
+}
+
+fn enable(env: &Env, fingerprint: &str) -> bool {
+    let grant = env.rpc(json!({"type": "daemon_status"}));
+    let unix_enforced = grant["sandbox"]["landlock_unix_connect"].as_bool().unwrap();
+    let run = env.cli_raw(&["adapter", "enable", "sentinel", "--accept", fingerprint]);
+    if !unix_enforced {
+        assert_ne!(run.code, 0, "{}", run.all());
+        assert!(
+            run.all()
+                .contains("requires the sandbox to enforce network"),
+            "{}",
+            run.all()
+        );
+        return false;
+    }
+    assert_eq!(run.code, 0, "{}\n{}", run.all(), env.daemon_stderr());
+    assert!(
+        wait_for(15, || {
+            result(env, &["status"]).is_some_and(|value| value["source"] == "ready")
+        }),
+        "Sentinel did not get its first snapshot: {}\n{}",
+        env.cli_raw(&["sentinel", "status"]).all(),
+        env.daemon_stderr()
+    );
+    true
+}
+
+fn result(env: &Env, args: &[&str]) -> Option<Value> {
+    let mut command = vec!["--json", "sentinel"];
+    command.extend_from_slice(args);
+    let run = env.cli_raw(&command);
+    (run.code == 0).then(|| serde_json::from_str::<Value>(&run.stdout).unwrap()["result"].clone())
+}
+
+fn start_app(env: &Env, name: &str, script: &str, opted_in: bool) {
+    let mut spec = AppSpec::new(name.into(), Runtime::CMD, "/bin/sh".into(), env.project());
+    spec.args = vec!["-c".into(), script.into()];
+    spec.restart_policy.max_restarts = 1;
+    spec.restart_policy.restart_delay_ms = 20;
+    spec.restart_policy.max_restart_delay_ms = 50;
+    if opted_in {
+        spec.adapters.insert("sentinel".into(), json!({}));
+    }
+    let started = env.rpc(json!({"type": "start", "spec": spec}));
+    assert_eq!(started["type"], "started", "{started}");
+}
+
+fn wait_for_crash_loop(env: &Env, name: &str) {
+    assert!(env.wait_state(name, "errored"), "{:?}", env.app(name));
+    let app = env.app(name).unwrap();
+    assert!(
+        app["state"]["last_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("crash loop: "),
+        "{app}"
+    );
+}
+
+#[test]
+fn crash_loop_event_records_one_item_and_one_alert() {
+    let (env, fingerprint) = setup();
+    if !enable(&env, &fingerprint) {
+        return;
+    }
+    start_app(&env, "untracked-app", "exit 1", false);
+    wait_for_crash_loop(&env, "untracked-app");
+    start_app(&env, "tracked-app", "exit 1", true);
+    wait_for_crash_loop(&env, "tracked-app");
+    assert!(
+        wait_for(15, || {
+            result(&env, &["sent"]).and_then(|value| value.as_array().map(|records| records.len()))
+                == Some(1)
+        }),
+        "{}\n{}",
+        env.cli_raw(&["sentinel", "sent"]).all(),
+        env.daemon_stderr()
+    );
+    let items = result(&env, &["items"]).unwrap();
+    assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
+    assert_eq!(items[0]["label"], "tracked-app");
+    let id = items[0]["id"].as_str().unwrap();
+    let sent = result(&env, &["sent"]).unwrap();
+    assert_eq!(sent[0]["item"]["id"], id);
+    assert_eq!(sent[0]["transition"], "NEW");
+    assert_eq!(sent[0]["disposition"], "would_publish");
+    assert!(sent[0]["item"]["evidence_ids"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("event:"));
+    assert!(env
+        .cli_raw(&["sentinel", "sent"])
+        .stdout
+        .contains("would publish"));
+
+    let stopped = env.cli_raw(&["adapter", "disable", "sentinel"]);
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert!(enable(&env, &fingerprint));
+    assert_eq!(result(&env, &["sent"]).unwrap(), sent);
+    assert_eq!(result(&env, &["items"]).unwrap()[0]["id"], id);
+
+    let dry = env.cli_raw(&["--dry-run", "sentinel", "wrong", id]);
+    assert_eq!(dry.code, 0, "{}", dry.all());
+    assert_eq!(
+        result(&env, &["items"]).unwrap()[0]["feedback"],
+        Value::Null
+    );
+    assert_eq!(result(&env, &["wrong", id]).unwrap()["feedback"], "wrong");
+    assert_eq!(result(&env, &["items"]).unwrap()[0]["feedback"], "wrong");
+    assert_eq!(result(&env, &["sent"]).unwrap(), sent);
+
+    let stopped = env.cli_raw(&["adapter", "disable", "sentinel"]);
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert!(enable(&env, &fingerprint));
+    assert_eq!(result(&env, &["items"]).unwrap()[0]["feedback"], "wrong");
+    assert_eq!(result(&env, &["sent"]).unwrap(), sent);
+}
+
+#[test]
+fn status_discovers_an_existing_crash_loop_and_supports_manual_resolution() {
+    let (env, fingerprint) = setup();
+    if !enable(&env, &fingerprint) {
+        return;
+    }
+    start_app(
+        &env,
+        "already-looping",
+        "while [ ! -f crash ]; do sleep 0.05; done; exit 1",
+        true,
+    );
+    env.wait_running("already-looping");
+    let stopped = env.cli_raw(&["adapter", "disable", "sentinel"]);
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    fs::write(env.project().join("crash"), "").unwrap();
+    wait_for_crash_loop(&env, "already-looping");
+    assert!(enable(&env, &fingerprint));
+    assert!(wait_for(15, || result(&env, &["sent"])
+        .is_some_and(|value| value[0]["transition"] == "NEW")));
+    let sent = result(&env, &["sent"]).unwrap();
+    assert!(sent[0]["item"]["evidence_ids"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("status:"));
+    let id = sent[0]["item"]["id"].as_str().unwrap();
+    assert_eq!(
+        result(&env, &["resolve", id]).unwrap()["feedback"],
+        "resolved"
+    );
+    let sent = result(&env, &["sent"]).unwrap();
+    assert_eq!(sent.as_array().unwrap().len(), 2, "{sent}");
+    assert_eq!(sent[1]["transition"], "RESOLVED");
+    assert_eq!(result(&env, &["status"]).unwrap()["open_items"], 0);
+    assert_eq!(env.cli_raw(&["sentinel", "resolve", "missing"]).code, 1);
+}

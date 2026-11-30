@@ -231,7 +231,7 @@ fn save(dir: &Path, checkpoint: &Checkpoint) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&temporary)?;
-    serde_json::to_writer(&mut file, checkpoint)?;
+    file.write_all(&serde_json::to_vec(checkpoint)?)?;
     file.sync_all()?;
     fs::rename(temporary, dir.join(CHECKPOINT))?;
     File::open(dir)?.sync_all()
