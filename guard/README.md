@@ -12,7 +12,11 @@ launch holds by tag.
 - `oxidepm guard gate` prints one pool name and slot count per line. With
   `--json`, the CLI returns the counts under `result.slots`.
 
-The `ledger`, `space`, and `yield` subcommands return an unavailable message.
+- `oxidepm guard ledger [--lane NAME] [--json]` prints the disk ledger. See
+  [Disk ledger](#disk-ledger). `ledger --grant` lists the lane roots a read grant
+  needs.
+
+The `space` and `yield` subcommands return an unavailable message.
 
 ## Configuration
 
@@ -64,6 +68,11 @@ freeze_slots = 0
 | `tags` | OxidePM app names mapped to lists of distinct Guard tags | Empty |
 | `slot_rules` | Named pools with bounds, optional state limits, and optional metric rules | Empty |
 | `protected_paths` | List of absolute literal paths | Empty |
+| `ledger.lanes` | Lane names mapped to `roots`, lists of absolute directories | Empty |
+| `ledger.tick_seconds` | Positive integer seconds between scan slices | 5 |
+| `ledger.max_entries_per_tick` | Positive integer operation budget per slice | 500 |
+| `ledger.max_millis_per_tick` | Positive integer time limit per slice | 200 |
+| `ledger.rescan_interval_seconds` | Positive integer seconds between passes over a lane | 3600 |
 
 Mount names, pool names, and tag segments use 1 to 64 ASCII letters, digits,
 underscores, or hyphens and cannot begin with a hyphen. Colons may separate
@@ -75,8 +84,94 @@ Unknown keys and invalid values prevent startup.
 Guard may write only its own state directory. It may read that directory and
 five machine files: `/proc/loadavg`, `/proc/meminfo`, `/proc/pressure/cpu`,
 `/proc/pressure/memory`, and `/proc/pressure/io`. Configured paths are
-declarations and do not widen this grant.
+declarations and do not widen this grant. Disk ledger roots need their own
+read entries, described under Disk ledger.
 Mount space is sampled using `statfs` with ordinary path traversal permissions.
+
+## Disk ledger
+
+The ledger reports how many bytes each lane's directories use, for example a
+worktree, its build directory, evidence and logs. It only reads. It never
+changes or removes anything.
+
+```toml
+[ledger]
+tick_seconds = 5
+max_entries_per_tick = 500
+max_millis_per_tick = 200
+rescan_interval_seconds = 3600
+
+[ledger.lanes.lane-a]
+roots = ["/srv/lanes/lane-a/work", "/srv/lanes/lane-a/target"]
+```
+
+Lane names follow the mount name rules. Roots are absolute paths without `..`.
+No root may equal or contain another root, which would count files twice. At
+most 26 roots fit in the read grant.
+
+### How it scans
+
+One dedicated thread scans, at the lowest CPU priority and the idle disk class.
+Each tick advances one lane by a slice and then the next tick moves to the next
+lane. A slice stops after `max_entries_per_tick` operations or
+`max_millis_per_tick` milliseconds, whichever comes first. An operation is one
+directory entry, one file open or one extent read, so the budget bounds the work
+per tick regardless of tree size. Large trees finish over many ticks. A finished
+pass is kept in `ledger.json` next to `state.json` and used again after a
+restart. The next pass for a lane starts after `rescan_interval_seconds`.
+Unreadable cache files are ignored and rebuilt. The ledger does not use cgroups.
+
+The scan opens directories relative to the root with the kernel refusing symbolic
+links, mount crossings and escapes. It does not follow symbolic links, counts
+hard-linked files once, and does not enter directories on another device,
+including nested btrfs subvolumes. A root that is itself a symbolic link is
+refused.
+
+### Figures
+
+`oxidepm guard ledger --json` returns, for each lane, the roots, whether a scan is
+running, and the last completed figure:
+
+| Field | Meaning |
+| --- | --- |
+| `apparent_bytes` | Sum of file sizes |
+| `allocated_bytes` | Sum of allocated blocks. Reflinked data counts in every file |
+| `own_bytes` | btrfs only. Bytes in extents only this lane uses |
+| `shared_bytes` | btrfs only. Bytes in extents also used elsewhere, each counted once |
+| `accuracy` | `exact` or `upper_bound` |
+| `reach` | `ok`, `partial` when a root could not be opened, or `unreachable` |
+| `notes` | Plain reasons for a bound, skipped directories and unreadable entries |
+
+On btrfs the ledger reads each file's extent map, which needs only read access, and
+splits bytes by the shared flag. Shared extents are counted once per lane by
+physical address. Compressed extents are counted at their uncompressed size and
+mark the figure `upper_bound`. On any other file system `own_bytes` and
+`shared_bytes` are absent and `allocated_bytes` is marked `upper_bound`. A lane
+whose roots span file systems is also an upper bound. Entries that could not be
+read are not counted and are noted.
+
+### Granting access to lane roots
+
+The default grant contains no lane roots, and configuration cannot widen it. A
+configured root outside the grant is reported as `unreachable` with a note.
+Lane roots are specific to a machine, so granting them is a separate, explicit
+step.
+
+1. Write the lanes in `config.toml` and run `oxidepm guard ledger --grant`. It
+   prints the absolute path of each configured root.
+2. Make a local copy of the adapter package with those paths added to
+   `permissions.fs.read` in its manifest, and import it with the archive's
+   sha256: `oxidepm adapter import PACKAGE --sha256 HASH`. Use dedicated
+   directories outside the OxidePM home, not a parent such as the whole home
+   directory or `/`.
+3. The new manifest has a new fingerprint. Review it with
+   `oxidepm adapter info guard` and enable with that fingerprint. The grant
+   gives read access to exactly the listed directories and nothing more.
+   Changing the roots later means repeating these steps.
+
+Each added path lets Guard read file names, sizes, and extent maps below that
+directory. It cannot write there, change anything there, or reach other paths.
+The official package keeps the unchanged grant.
 
 ## Floors and hysteresis
 

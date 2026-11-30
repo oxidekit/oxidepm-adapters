@@ -109,7 +109,9 @@ impl LaneScan {
         let started = Instant::now();
         let mut ops = 0u32;
         loop {
-            if ops >= budget.max_ops || (ops % 32 == 0 && started.elapsed() >= budget.max_time) {
+            if ops >= budget.max_ops
+                || (ops.is_multiple_of(32) && started.elapsed() >= budget.max_time)
+            {
                 return Step::More { ops };
             }
             if let Some(file) = &mut self.file {
@@ -204,7 +206,7 @@ impl LaneScan {
         let root = &self.roots[dir.root];
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
-                if stat.st_dev as u64 != root.dev {
+                if stat.st_dev != root.dev {
                     self.counts.skipped_mounts += 1;
                 } else {
                     self.counts.directories += 1;
@@ -215,7 +217,7 @@ impl LaneScan {
             FileType::Symlink => self.counts.symlinks += 1,
             FileType::RegularFile => {
                 if stat.st_nlink > 1 {
-                    let key = (stat.st_dev as u64, stat.st_ino);
+                    let key = (stat.st_dev, stat.st_ino);
                     if self.linked.contains(&key) {
                         return;
                     }
@@ -362,7 +364,7 @@ fn open_root(path: &Path) -> Result<Root, String> {
     let btrfs = btrfs_du::is_btrfs(fd.as_fd());
     Ok(Root {
         fd,
-        dev: stat.st_dev as u64,
+        dev: stat.st_dev,
         btrfs,
     })
 }
