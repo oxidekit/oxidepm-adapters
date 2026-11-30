@@ -15,6 +15,7 @@ use crate::slots;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub sample_interval_seconds: u32,
+    pub hold_sync_interval_ms: u32,
     pub minimum_dwell_seconds: u32,
     pub release_spacing_seconds: u32,
     pub floors: Floors,
@@ -28,6 +29,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             sample_interval_seconds: 10,
+            hold_sync_interval_ms: 500,
             minimum_dwell_seconds: 30,
             release_spacing_seconds: 30,
             floors: Floors::default(),
@@ -113,12 +115,13 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
-        for (name, seconds) in [
+        for (name, interval) in [
             ("sample_interval_seconds", self.sample_interval_seconds),
+            ("hold_sync_interval_ms", self.hold_sync_interval_ms),
             ("minimum_dwell_seconds", self.minimum_dwell_seconds),
             ("release_spacing_seconds", self.release_spacing_seconds),
         ] {
-            if seconds == 0 {
+            if interval == 0 {
                 return Err(ConfigError::new(
                     "E_GUARD_CONFIG_TIMING",
                     format!("{name} must be greater than zero"),
@@ -294,6 +297,7 @@ mod tests {
     fn requires_positive_sampling_and_transition_intervals() {
         for key in [
             "sample_interval_seconds",
+            "hold_sync_interval_ms",
             "minimum_dwell_seconds",
             "release_spacing_seconds",
         ] {

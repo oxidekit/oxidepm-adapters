@@ -5,6 +5,7 @@ use chrono::{TimeDelta, TimeZone, Utc};
 use oxidepm_adapter_guard::{floors::Snapshot, holds::HoldRule, state::State};
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_core::fsutil::write_atomic;
+use oxidepm_core::{AppSpec, Runtime};
 use oxidepm_runtime_testkit::{wait_for, Adapter, Env};
 use serde_json::{json, Value};
 
@@ -140,4 +141,63 @@ fn records_expiry_when_guard_starts() {
     assert!(wait_for(5, || env.adapter_info()["state"] == "ready"));
     let reopened: Value = serde_json::from_slice(&fs::read(state_file).unwrap()).unwrap();
     assert_eq!(reopened["holds"], saved["holds"]);
+}
+
+#[test]
+fn applies_saved_rules_to_registered_apps() {
+    let env = Env::new(&Adapter::new(
+        env!("CARGO_MANIFEST_DIR"),
+        env!("CARGO_BIN_EXE_oxidepm-guard"),
+    ));
+    let id = start_app(&env, "worker", &["build"]);
+    let pid = env.wait_running("worker");
+    let disabled = env.cli(&["adapter", "disable", "guard"]);
+    assert_eq!(disabled.code, 0, "{}", disabled.all());
+    let state_dir = env.adapter_state_dir("guard");
+    let mut state = State::open(&state_dir).unwrap();
+    let mut rule = hold();
+    rule.tag = "build".into();
+    rule.expires_at = Utc::now() + TimeDelta::days(2);
+    state
+        .add_hold(&state_dir, rule.clone(), Utc::now())
+        .unwrap();
+    let info = env.adapter_info();
+    let fingerprint = info["fingerprint"].as_str().unwrap();
+    let enabled = env.cli(&["adapter", "enable", "guard", "--accept", fingerprint]);
+    assert_eq!(enabled.code, 0, "{}", enabled.all());
+
+    assert!(wait_for(5, || app_status(&env, id)["hold_reason"] == rule.reason));
+    let app = app_status(&env, id);
+    assert_eq!(app["pid"], pid, "{app}");
+    let until: chrono::DateTime<Utc> = serde_json::from_value(app["hold_until"].clone()).unwrap();
+    assert!(until > Utc::now() + TimeDelta::hours(23));
+    assert!(until <= Utc::now() + TimeDelta::hours(24));
+}
+
+fn start_app(env: &Env, name: &str, tags: &[&str]) -> u32 {
+    let mut spec = AppSpec::new(
+        name.into(),
+        Runtime::CMD,
+        "/bin/sleep".into(),
+        env.project(),
+    );
+    spec.args = vec!["60".into()];
+    spec.tags = tags.iter().map(|tag| (*tag).into()).collect();
+    spec.adapters.insert("guard".into(), json!({}));
+    let reply = env.rpc(json!({ "type": "start", "spec": spec }));
+    assert_eq!(reply["type"], "started", "{reply}");
+    serde_json::from_value(reply["id"].clone()).unwrap()
+}
+
+fn app_status(env: &Env, id: u32) -> Value {
+    let output = env.cli(&["status", "--json"]);
+    assert_eq!(output.code, 0, "{}", output.all());
+    let response: Value = serde_json::from_str(&output.stdout).unwrap();
+    response["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|app| app["id"] == id)
+        .unwrap_or_else(|| panic!("app {id} not found: {response}"))
+        .clone()
 }

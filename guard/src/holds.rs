@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 
 use chrono::{DateTime, Utc};
@@ -46,11 +47,13 @@ fn invalid(message: &'static str) -> io::Error {
 pub(crate) struct Holds {
     pub(crate) active: Vec<HoldRule>,
     pub(crate) expired: Vec<HoldRule>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) apps: BTreeMap<u32, AppHold>,
 }
 
 impl Holds {
     pub(crate) fn is_empty(&self) -> bool {
-        self.active.is_empty() && self.expired.is_empty()
+        self.active.is_empty() && self.expired.is_empty() && self.apps.is_empty()
     }
 
     pub(crate) fn expire(&mut self, now: DateTime<Utc>) {
@@ -63,4 +66,12 @@ impl Holds {
         let excess = self.expired.len().saturating_sub(EXPIRY_HISTORY_LIMIT);
         self.expired.drain(..excess);
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppHold {
+    pub name: String,
+    pub tag: String,
+    pub reason: String,
+    pub expires_at: DateTime<Utc>,
 }

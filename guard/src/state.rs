@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -8,7 +9,7 @@ use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
 
 use crate::floors::Snapshot;
-use crate::holds::{HoldRule, Holds};
+use crate::holds::{AppHold, HoldRule, Holds};
 
 const STATE_FILE: &str = "state.json";
 const SCHEMA_VERSION: u64 = 2;
@@ -103,6 +104,27 @@ impl State {
             self.commit(state_dir, next)?;
         }
         Ok(())
+    }
+
+    pub fn app_holds(&self) -> &BTreeMap<u32, AppHold> {
+        &self.holds.apps
+    }
+
+    pub fn record_app_hold(
+        &mut self,
+        state_dir: &Path,
+        id: u32,
+        hold: Option<AppHold>,
+    ) -> io::Result<()> {
+        if self.holds.apps.get(&id) == hold.as_ref() {
+            return Ok(());
+        }
+        let mut next = self.clone();
+        match hold {
+            Some(hold) => next.holds.apps.insert(id, hold),
+            None => next.holds.apps.remove(&id),
+        };
+        self.commit(state_dir, next)
     }
 
     fn commit(&mut self, state_dir: &Path, mut next: Self) -> io::Result<()> {

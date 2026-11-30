@@ -22,6 +22,7 @@
   },
   "permissions": {
     "host": {"level": "read", "scope": "opted-in", "admission": true},
+    "events": ["lifecycle"],
     "network": {"mode": "none"},
     "fs": {
       "read": ["$STATE", "/proc/loadavg", "/proc/meminfo", "/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io"],
