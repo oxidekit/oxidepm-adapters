@@ -8,6 +8,7 @@ use crate::config::{Config, ConfigError};
 use crate::sample::{
     disk_metric, MetricValue, Reading, LOAD_METRICS, PRESSURE_METRICS, RAM_METRIC, SWAP_METRIC,
 };
+use crate::slots::{SlotChange, SlotSnapshot, Slots};
 use crate::{Clock, Sampler};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -32,6 +33,8 @@ pub enum GuardLevel {
 pub struct Snapshot {
     state: GuardLevel,
     metrics: BTreeMap<String, MetricSnapshot>,
+    #[serde(default, skip_serializing_if = "SlotSnapshot::is_empty")]
+    slots: SlotSnapshot,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -47,6 +50,8 @@ pub struct Status {
     schema_version: u64,
     pub state: GuardLevel,
     pub metrics: BTreeMap<String, MetricStatus>,
+    pub slots: BTreeMap<String, u32>,
+    pub slot_reasons: Vec<SlotChange>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -76,7 +81,7 @@ pub struct Thresholds {
 }
 
 #[derive(Clone, Copy)]
-enum MetricKind {
+pub(crate) enum MetricKind {
     Load,
     Pressure,
     BytesAbove,
@@ -88,7 +93,7 @@ impl MetricKind {
         matches!(self, Self::BytesBelow)
     }
 
-    fn normalize(self, value: MetricValue) -> Option<MetricValue> {
+    pub(crate) fn normalize(self, value: MetricValue) -> Option<MetricValue> {
         match (self, value) {
             (Self::BytesAbove | Self::BytesBelow, MetricValue::Bytes(_)) => Some(value),
             (Self::BytesAbove | Self::BytesBelow, MetricValue::Scalar(_)) => None,
@@ -119,6 +124,17 @@ impl MetricKind {
         } else {
             order
         })
+    }
+
+    pub(crate) fn enters(self, value: MetricValue, threshold: MetricValue) -> bool {
+        self.compare(value, threshold) == Some(Ordering::Greater)
+    }
+
+    pub(crate) fn exits(self, value: MetricValue, threshold: MetricValue) -> bool {
+        matches!(
+            self.compare(value, threshold),
+            Some(Ordering::Less | Ordering::Equal)
+        )
     }
 }
 
@@ -166,24 +182,13 @@ impl Rule {
         ordered.then_some(Self { kind, thresholds })
     }
 
-    fn enters(self, value: MetricValue, threshold: MetricValue) -> bool {
-        self.kind.compare(value, threshold) == Some(Ordering::Greater)
-    }
-
-    fn exits(self, value: MetricValue, threshold: MetricValue) -> bool {
-        matches!(
-            self.kind.compare(value, threshold),
-            Some(Ordering::Less | Ordering::Equal)
-        )
-    }
-
     fn next_level(self, level: Level, value: MetricValue) -> Level {
         let thresholds = self.thresholds;
         match level {
-            Level::Ok if self.enters(value, thresholds.warn_enter) => Level::Warn,
-            Level::Warn if self.enters(value, thresholds.freeze_enter) => Level::Freeze,
-            Level::Warn if self.exits(value, thresholds.warn_exit) => Level::Ok,
-            Level::Freeze if self.exits(value, thresholds.freeze_exit) => Level::Warn,
+            Level::Ok if self.kind.enters(value, thresholds.warn_enter) => Level::Warn,
+            Level::Warn if self.kind.enters(value, thresholds.freeze_enter) => Level::Freeze,
+            Level::Warn if self.kind.exits(value, thresholds.warn_exit) => Level::Ok,
+            Level::Freeze if self.kind.exits(value, thresholds.freeze_exit) => Level::Warn,
             _ => level,
         }
     }
@@ -193,13 +198,13 @@ impl Rule {
         let (label, value, exit) = match metric.level {
             Level::Ok => ("warn enter", thresholds.warn_enter, false),
             Level::Warn => match metric.value {
-                Some(value) if self.enters(value, thresholds.freeze_enter) => {
+                Some(value) if self.kind.enters(value, thresholds.freeze_enter) => {
                     ("freeze enter", thresholds.freeze_enter, false)
                 }
                 _ => ("warn exit", thresholds.warn_exit, true),
             },
             Level::Freeze => match metric.value {
-                Some(value) if self.enters(value, thresholds.freeze_enter) => {
+                Some(value) if self.kind.enters(value, thresholds.freeze_enter) => {
                     ("freeze enter", thresholds.freeze_enter, false)
                 }
                 _ => ("freeze exit", thresholds.freeze_exit, true),
@@ -215,7 +220,7 @@ impl Rule {
     }
 }
 
-pub(crate) fn metric_rules(config: &Config) -> Result<BTreeMap<String, Option<Rule>>, ConfigError> {
+pub(crate) fn metric_kinds(config: &Config) -> BTreeMap<String, MetricKind> {
     let mut kinds = BTreeMap::new();
     kinds.extend(LOAD_METRICS.map(|name| (name.to_owned(), MetricKind::Load)));
     for (_, names) in PRESSURE_METRICS {
@@ -229,7 +234,11 @@ pub(crate) fn metric_rules(config: &Config) -> Result<BTreeMap<String, Option<Ru
             .keys()
             .map(|name| (disk_metric(name), MetricKind::BytesBelow)),
     );
+    kinds
+}
 
+pub(crate) fn metric_rules(config: &Config) -> Result<BTreeMap<String, Option<Rule>>, ConfigError> {
+    let kinds = metric_kinds(config);
     let floors = &config.floors;
     let mut limits = BTreeMap::new();
     for (name, limit) in [
@@ -367,6 +376,7 @@ pub struct Evaluator {
     changed_at: Option<Instant>,
     dwell: Duration,
     release_spacing: Duration,
+    slots: Slots,
 }
 
 impl Evaluator {
@@ -402,6 +412,7 @@ impl Evaluator {
             changed_at: restored.then_some(now),
             dwell: Duration::from_secs(u64::from(config.minimum_dwell_seconds)),
             release_spacing: Duration::from_secs(u64::from(config.release_spacing_seconds)),
+            slots: Slots::new(config, snapshot.slots, snapshot.state, now)?,
         })
     }
 
@@ -425,14 +436,15 @@ impl Evaluator {
             })
             .max()
             .unwrap_or_default();
+        let floors_sampled = sample.is_some()
+            && self
+                .metrics
+                .values()
+                .all(|metric| metric.rule.is_none() || metric.snapshot.misses == 0);
         let next = match desired.cmp(&self.state) {
             Ordering::Greater => desired,
             Ordering::Less
-                if sample.is_some()
-                    && self
-                        .metrics
-                        .values()
-                        .all(|metric| metric.rule.is_none() || metric.snapshot.misses == 0)
+                if floors_sampled
                     && self.changed_at.is_none_or(|changed| {
                         now.duration_since(changed) >= self.release_spacing
                     }) =>
@@ -448,6 +460,8 @@ impl Evaluator {
             self.state = next;
             self.changed_at = Some(now);
         }
+        self.slots
+            .refresh(self.state, sample.as_ref(), floors_sampled, now);
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -458,6 +472,7 @@ impl Evaluator {
                 .iter()
                 .map(|(name, metric)| (name.clone(), metric.snapshot.clone()))
                 .collect(),
+            slots: self.slots.snapshot(),
         }
     }
 
@@ -470,6 +485,8 @@ impl Evaluator {
                 .iter()
                 .map(|(name, metric)| (name.clone(), metric.status(name)))
                 .collect(),
+            slots: self.slots.counts(),
+            slot_reasons: self.slots.history(),
         }
     }
 }

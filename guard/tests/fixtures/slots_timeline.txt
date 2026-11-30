@@ -1,0 +1,33 @@
+0: build=5 agents=3
+1: build=5 agents=3
+2: build=1 agents=3
+  build 5 -> 1: swap_used_bytes=101 (rule swap)
+3: build=1 agents=3
+5: build=1 agents=3
+6: build=1 agents=3
+9: build=1 agents=3
+10: build=1 agents=3
+15: build=1 agents=3
+16: build=2 agents=3
+  build 1 -> 2: swap_used_bytes=70 (rule swap)
+18: build=2 agents=3
+21: build=3 agents=3
+  build 2 -> 3: swap_used_bytes=68 (rule swap)
+22: build=3 agents=2
+  agents 3 -> 2: guard_state=throttle (rule throttle_slots)
+26: build=1 agents=0
+  agents 2 -> 0: guard_state=freeze (rule freeze_slots)
+  build 3 -> 1: guard_state=freeze (rule freeze_slots)
+30: build=1 agents=0
+31: build=2 agents=1
+  agents 0 -> 1: guard_state=throttle (rule freeze_slots)
+  build 1 -> 2: guard_state=throttle (rule freeze_slots)
+35: build=2 agents=1
+36: build=3 agents=2
+  agents 1 -> 2: guard_state=ok (rule freeze_slots)
+  build 2 -> 3: guard_state=ok (rule freeze_slots)
+41: build=4 agents=3
+  agents 2 -> 3: guard_state=ok (rule freeze_slots)
+  build 3 -> 4: guard_state=ok (rule freeze_slots)
+46: build=5 agents=3
+  build 4 -> 5: guard_state=ok (rule freeze_slots)

@@ -8,6 +8,8 @@ use oxidepm_core::validate::{check_app_name, check_tag, MAX_NAME_LEN};
 use serde::Deserialize;
 
 use crate::floors::{metric_rules, Thresholds};
+use crate::sample::MetricValue;
+use crate::slots;
 
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -54,6 +56,18 @@ pub struct SlotRule {
     pub max_slots: u32,
     pub throttle_slots: Option<u32>,
     pub freeze_slots: Option<u32>,
+    #[serde(default)]
+    pub metrics: BTreeMap<String, MetricSlotRule>,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricSlotRule {
+    pub metric: String,
+    pub enter: MetricValue,
+    pub exit: MetricValue,
+    pub slots: u32,
+    pub recover_after_seconds: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -168,9 +182,7 @@ impl Config {
             }
         }
 
-        for (pool, rule) in &self.slot_rules {
-            rule.validate(pool)?;
-        }
+        slots::validate(self)?;
         for path in &self.protected_paths {
             if !valid_path(path) {
                 return Err(ConfigError::new(
@@ -178,26 +190,6 @@ impl Config {
                     format!("protected path {path:?} must be absolute and contain no '..' or control characters"),
                 ));
             }
-        }
-        Ok(())
-    }
-}
-
-impl SlotRule {
-    fn validate(&self, pool: &str) -> Result<(), ConfigError> {
-        if check_tag(pool).is_err() {
-            return Err(ConfigError::new(
-                "E_GUARD_CONFIG_SLOT_RULE",
-                format!("invalid slot pool name {pool:?}"),
-            ));
-        }
-        let throttle = self.throttle_slots.unwrap_or(self.max_slots);
-        let freeze = self.freeze_slots.unwrap_or(self.min_slots);
-        if !(self.min_slots <= freeze && freeze <= throttle && throttle <= self.max_slots) {
-            return Err(ConfigError::new(
-                "E_GUARD_CONFIG_SLOT_RULE",
-                format!("slot pool {pool:?} must satisfy min_slots <= freeze_slots <= throttle_slots <= max_slots"),
-            ));
         }
         Ok(())
     }
