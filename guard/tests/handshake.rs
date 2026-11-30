@@ -137,17 +137,7 @@ fn samples_proc_and_mount_space_in_the_sandbox() {
     let state_dir = env.adapter_state_dir("guard");
     fs::write(state_dir.join("config.toml"), config).unwrap();
 
-    let mut package = adapter();
-    let mut manifest: Value = serde_json::from_str(&package.manifest).unwrap();
-    manifest["permissions"]["fs"]["read"] = json!([
-        "$STATE",
-        "/proc/loadavg",
-        "/proc/meminfo",
-        "/proc/pressure/cpu",
-        "/proc/pressure/memory",
-        "/proc/pressure/io"
-    ]);
-    package.manifest = manifest.to_string();
+    let package = adapter();
     env.install(&package);
 
     let get_status = || {

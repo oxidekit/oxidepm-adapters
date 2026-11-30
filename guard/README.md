@@ -70,10 +70,10 @@ Slot counts are unsigned 32-bit integers. Each rule must satisfy
 `freeze_slots` uses `min_slots` and an omitted `throttle_slots` uses `max_slots`.
 Unknown keys and invalid values prevent startup.
 
-Guard's filesystem grant covers its own state directory. Configured paths
-are declarations. Reading machine load, memory, and pressure in the sandbox
-requires read grants for `/proc/loadavg`, `/proc/meminfo`, and each of
-`/proc/pressure/cpu`, `/proc/pressure/memory`, and `/proc/pressure/io`.
+Guard may write only its own state directory. It may read that directory and
+five machine files: `/proc/loadavg`, `/proc/meminfo`, `/proc/pressure/cpu`,
+`/proc/pressure/memory`, and `/proc/pressure/io`. Configured paths are
+declarations and do not widen this grant.
 Mount space is sampled using `statfs` with ordinary path traversal permissions.
 
 ## Floors and hysteresis

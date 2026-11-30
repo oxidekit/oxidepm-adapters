@@ -23,7 +23,10 @@
   "permissions": {
     "host": {"level": "read", "scope": "opted-in"},
     "network": {"mode": "none"},
-    "fs": {"read": ["$STATE"], "write": ["$STATE"]},
+    "fs": {
+      "read": ["$STATE", "/proc/loadavg", "/proc/meminfo", "/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io"],
+      "write": ["$STATE"]
+    },
     "spawn": {"mode": "none"},
     "memory_mb": 64,
     "requires_enforcement": ["fs_read", "fs_write", "network", "spawn"]
