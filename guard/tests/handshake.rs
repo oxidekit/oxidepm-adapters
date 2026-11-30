@@ -80,6 +80,51 @@ fn answers_initialize_ping_and_shutdown() {
 }
 
 #[test]
+fn admission_grant_requires_explicit_consent() {
+    let env = Env::bare(&[]);
+    let package = adapter().package();
+    let archive = env.dir.path().join("guard.tar.gz");
+    fs::write(&archive, &package.archive).unwrap();
+    let imported = env.cli(&[
+        "adapter",
+        "import",
+        archive.to_str().unwrap(),
+        "--sha256",
+        &package.archive_sha,
+    ]);
+    assert_eq!(imported.code, 0, "{}", imported.all());
+
+    let preview = env.cli(&["adapter", "enable", "guard", "--yes"]);
+    assert_ne!(preview.code, 0, "{}", preview.all());
+    assert!(preview.all().contains("app holds"), "{}", preview.all());
+    assert!(
+        preview.all().contains(&package.fingerprint),
+        "{}",
+        preview.all()
+    );
+    let info = env.cli(&["--json", "adapter", "info", "guard"]);
+    let info: Value = serde_json::from_str(&info.stdout).unwrap();
+    assert_eq!(info["enabled"], false, "{info}");
+
+    let enabled = env.cli(&[
+        "adapter",
+        "enable",
+        "guard",
+        "--accept",
+        &package.fingerprint,
+    ]);
+    assert_eq!(enabled.code, 0, "{}", enabled.all());
+    let info = env.cli(&["--json", "adapter", "info", "guard"]);
+    let info: Value = serde_json::from_str(&info.stdout).unwrap();
+    assert_eq!(info["enabled"], true, "{info}");
+    assert_eq!(
+        info["grant"]["host"],
+        json!({"level":"read", "scope":"opted-in", "admission":true}),
+        "{info}"
+    );
+}
+
+#[test]
 fn serves_status_and_explain_in_the_sandbox() {
     let env = Env::new(&adapter());
     assert_eq!(env.adapter_info()["state"], "ready");
