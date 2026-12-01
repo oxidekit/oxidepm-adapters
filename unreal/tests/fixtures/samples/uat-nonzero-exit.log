@@ -1,0 +1,5 @@
+Running AutomationTool...
+********** STAGE COMMAND STARTED **********
+WARNING: Staging with the default profile.
+LogStage: Error: Staging directory could not be prepared.
+AutomationTool exiting with ExitCode=103 (Error_FailedToStage)

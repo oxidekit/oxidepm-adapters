@@ -47,3 +47,5 @@ All four programs accept the same environment variables:
 `samples/` contains tiny, scrubbed excerpts of UBT, UAT, commandlet, and
 packaged game output for parser and judge tests. All paths, project names, user
 names, and machine identifiers have been replaced with generic placeholders.
+The samples include a UBT timeout that ends mid-compile and an AutomationTool
+run that reports a nonzero exit code.

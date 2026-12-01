@@ -48,13 +48,36 @@ nothing the program started stays behind. The exit code of the command is `0` wh
 | `exit_code` | The exit code, or `null` when it was stopped at the time limit or ended by a signal. |
 | `wall_s` | Seconds the run took. |
 | `log` | Path of the log: everything the program printed. |
-| `key_lines` | Up to 12 lines worth reading (errors, results, exit codes, a conflicting instance), each cut to 200 characters with control characters removed. |
+| `key_lines` | Up to 12 lines with errors, results, exit codes or conflict notices. Each has up to 200 characters of text, with control characters replaced by spaces and an ellipsis added when cut. |
+| `parsed` | Structured report from the program's output. |
 | `engine_version` | `major.minor.patch` from `Engine/Build/Build.version`, or what a packaged game printed; `null` when unknown. |
 | `kind`, `timed_out`, `dry_run` | How it was run and how it ended. |
 | `argv` | The program and its arguments, as started. |
 | `warnings` | For example that the engine version is not in the flag table. |
 
-Output lines are data: the adapter never runs, evaluates or forwards them anywhere else.
+### Key lines and the parsed report
+
+The command shows `key_lines` in its text output. The JSON result also includes `parsed`. Fields
+that require a matching log line are `null` until one is found. A dry run has an empty report.
+
+| Field | Meaning |
+| --- | --- |
+| `result_code`, `result_reason` | The last recognized UBT result, AutomationTool exit or commandlet summary sets `succeeded` or `failed`. The default is `unknown`. The reason, when present, is the UBT failure reason or AutomationTool exit name, cut to 200 characters. |
+| `exit_code` | The code printed on the AutomationTool exit line. The process exit status still determines the top-level `ok`. |
+| `cook_time_s`, `build_time_s` | Seconds reported by the cook command, with commandlet execution time as a fallback. Build time comes from UBT's total execution time or the BuildCookRun time. |
+| `errors`, `warnings` | Counts from the last commandlet summary when present. Otherwise the parser counts compiler diagnostics, Unreal error and warning lines, and lines starting with `ERROR:` or `WARNING:`. |
+| `first_error` | The first diagnostic error line, with up to two lines each in `before` and `after`. Each line is cut to 200 characters. |
+| `conflicting_instance`, `mutex_hash` | Whether the log reported a conflicting instance, and the mutex hash when it contains 8 to 64 hexadecimal characters. |
+| `stage`, `stage_complete` | The last started stage (`build`, `cook`, `stage` or `archive`) and whether its matching completion line followed. |
+| `shader_stage`, `shaders_compiled` | `none` until shader worker startup or shutdown is reported, `compiling` after workers start, and `done` after the compiler thread exits. The count comes from the last shader total. |
+| `markers` | Text following `FIXTURE_MARKER:` on up to 20 lines, cut to 120 characters each. |
+| `truncated` | The log contains lines but has no recognized result, or its last stage is still open and no result followed that stage's start. |
+| `lines`, `lines_skipped` | Total lines read and the number past the limit of 200,000 lines for the structured report. |
+
+The parser examines up to the first 64 KiB of each line. The adapter continues reading beyond both
+limits. Invalid UTF-8 in the report is replaced, and retained text has ANSI escapes and control
+characters removed. Log text is never forwarded anywhere. The adapter keeps the local log and
+includes bounded excerpts as data in the command result.
 
 ## Standard flags
 
