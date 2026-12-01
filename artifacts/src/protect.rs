@@ -25,6 +25,7 @@ pub const HELP: &str = "Usage: oxidepm artifacts protect COMMAND [ARGUMENTS]\n\
 /// Exit code of `protect check` when at least one path is protected.
 pub const EXIT_PROTECTED: i32 = 3;
 
+#[derive(Debug)]
 pub struct Reply {
     pub text: String,
     pub data: Value,
