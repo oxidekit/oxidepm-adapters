@@ -1,5 +1,8 @@
 # Each pattern is a literal, case-sensitive substring.
 pattern=A conflicting instance of UnrealBuildTool is already running.
+pattern=A conflicting instance of Global\UnrealBuildTool_Mutex_
 pattern=Another instance of UnrealBuildTool is running
 pattern=Result: ConflictingInstance
+pattern=Result: Failed (ConflictingInstance)
+pattern=(Error_ConflictingInstance)
 pattern=Unable to build while Live Coding is active.
