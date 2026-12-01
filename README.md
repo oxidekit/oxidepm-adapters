@@ -23,7 +23,7 @@
   <a href="https://github.com/oxidekit/oxidepm/releases/latest"><img alt="Latest stable OxidePM release" src="https://img.shields.io/github/v/release/oxidekit/oxidepm?label=OxidePM"></a>
   <a href="https://github.com/oxidekit/oxidepm/releases"><img alt="Latest OxidePM pre-release" src="https://img.shields.io/github/v/release/oxidekit/oxidepm?include_prereleases&label=pre-release"></a>
   <a href="https://github.com/oxidekit/oxidepm-adapters/actions/workflows/ci.yml"><img alt="CI status" src="https://img.shields.io/github/actions/workflow/status/oxidekit/oxidepm-adapters/ci.yml?branch=main&label=CI"></a>
-  <img alt="Licence: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue">
+  <img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue">
   <img alt="Linux x86_64 and aarch64" src="https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64-informational">
 </p>
 
@@ -435,4 +435,6 @@ than that of the last one published, and the index is valid for 90 days (`--vali
 
 ## License
 
-Licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.
+Licensed under the [Apache License, Version 2.0](LICENSE-APACHE).
+
+Releases up to and including 0.5.0-rc.4 were also offered under the MIT License, and that still applies to copies of those releases.
