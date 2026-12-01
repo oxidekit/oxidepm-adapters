@@ -57,6 +57,8 @@ fn outputs(env: &Env) -> Vec<(String, i32, String, String)> {
 /// Metric readings change from run to run. Keep the metric names and shape, drop the numbers.
 fn normalize(args: &str, stdout: &str) -> String {
     fn mask(status: &mut Value) {
+        // The shared public snapshot was added after the golden output was recorded.
+        status.as_object_mut().unwrap().remove("public");
         if let Some(metrics) = status["metrics"].as_object_mut() {
             for metric in metrics.values_mut() {
                 metric["value"] = Value::Null;

@@ -3,6 +3,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use oxidepm_adapter_guard::holds::HoldRule;
 use oxidepm_adapter_guard::ledger::{self, Report as LedgerReport};
+use oxidepm_adapter_guard::publish::PublicStatus;
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::Output;
 use serde_json::{json, Value};
@@ -25,6 +26,12 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 status["app_holds"] = json!(holds.app_holds);
                 status["hold_issues"] = json!(holds.hold_issues);
                 status["hold_sync_error"] = json!(holds.hold_sync_error);
+                status["public"] = json!(PublicStatus::new(
+                    &guard.status.borrow(),
+                    &guard.active_holds(),
+                    guard.interval_seconds,
+                    Utc::now()
+                ));
                 out.stdout(format!("{status}\n"));
                 return InvokeResult {
                     exit_code: 0,
