@@ -495,3 +495,131 @@ fn update_keeps_the_original_creation_time_and_protection() {
     assert_eq!(updated.data["row"]["protected"], true);
     assert_eq!(updated.data["row"]["proof_class"], "integration");
 }
+
+#[test]
+fn verify_classifies_changes_and_never_writes_manifest_state() {
+    let fx = Fixture::new();
+    fx.bind();
+    let paths = ["deleted", "edited", "linked", "matching", "shortened"];
+    for path in paths {
+        fs::write(fx.root.join(path), b"abc").unwrap();
+    }
+    let args = ["add", "--root", "project"]
+        .into_iter()
+        .chain(paths)
+        .collect::<Vec<_>>();
+    fx.run(&args).unwrap();
+
+    let verify = ["verify", "--root", "project"];
+    let clean = fx.run(&verify).unwrap();
+    assert_eq!(clean.exit_code, 0);
+    assert_eq!(clean.data["checked"], 5);
+    assert_eq!(clean.data["matched"], 5);
+    let state = fx.state.join("manifests/project");
+    let journal = fs::read(state.join("manifest.jsonl")).unwrap();
+    let head = fs::read(state.join("manifest.head")).unwrap();
+    fs::remove_file(fx.root.join("deleted")).unwrap();
+    fs::write(fx.root.join("edited"), b"xbc").unwrap();
+    fs::write(fx.root.join("shortened"), b"ab").unwrap();
+    fs::remove_file(fx.root.join("linked")).unwrap();
+    fs::write(fx.dir.path().join("outside"), b"abc").unwrap();
+    symlink(fx.dir.path().join("outside"), fx.root.join("linked")).unwrap();
+
+    let reply = fx.run(&verify).unwrap();
+    assert_eq!(reply.exit_code, 4);
+    assert_eq!(reply.data["complete"], true);
+    assert_eq!(reply.data["checked"], 5);
+    assert_eq!(reply.data["matched"], 1);
+    assert_eq!(reply.data["mismatch_count"], 4);
+    assert_eq!(
+        reply.data["mismatches"],
+        json!([
+            {"path": "deleted", "status": "missing"},
+            {"path": "edited", "status": "hash_changed"},
+            {"path": "linked", "status": "not_regular"},
+            {"path": "shortened", "status": "size_changed"},
+        ])
+    );
+    assert_eq!(fs::read(state.join("manifest.jsonl")).unwrap(), journal);
+    assert_eq!(fs::read(state.join("manifest.head")).unwrap(), head);
+    assert!(!state.join("manifest.pending").exists());
+}
+
+#[test]
+fn verify_reports_the_first_edited_or_missing_record() {
+    let fx = Fixture::new();
+    fx.bind();
+    for path in ["first", "second", "third"] {
+        fs::write(fx.root.join(path), path).unwrap();
+        fx.run(&["add", "--root", "project", path]).unwrap();
+    }
+    let journal = fx.state.join("manifests/project/manifest.jsonl");
+    let original = fs::read_to_string(&journal).unwrap();
+    let verify = ["verify", "--root", "project"];
+    for (edited, line) in [
+        (
+            original.replace("\"path\":\"second\"", "\"path\":\"other\""),
+            2,
+        ),
+        (
+            original.lines().take(2).collect::<Vec<_>>().join("\n") + "\n",
+            3,
+        ),
+    ] {
+        fs::write(&journal, &edited).unwrap();
+        let reply = fx.run(&verify).unwrap();
+        assert_eq!(reply.exit_code, 4);
+        assert!(reply.data["chain_error"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("manifest line {line}:")));
+        assert_eq!(fs::read_to_string(&journal).unwrap(), edited);
+    }
+}
+
+#[test]
+fn verify_applies_lane_and_budget_with_a_resumable_cursor() {
+    let fx = Fixture::new();
+    fx.bind();
+    for path in ["a", "b", "c"] {
+        fs::write(fx.root.join(path), b"abc").unwrap();
+        let lane = if path == "b" { "elsewhere" } else { "build" };
+        fx.run(&["add", "--root", "project", path, "--lane", lane])
+            .unwrap();
+    }
+    let stopped = fx
+        .run(&[
+            "verify",
+            "--root",
+            "project",
+            "--lane",
+            "build",
+            "--after",
+            "a",
+            "--budget-secs",
+            "0",
+        ])
+        .unwrap();
+    assert_eq!(stopped.exit_code, 1);
+    assert_eq!(stopped.data["checked"], 0);
+    assert_eq!(stopped.data["complete"], false);
+    assert_eq!(stopped.data["next_after"], "a");
+    assert_eq!(stopped.data["next_path"], "c");
+    assert!(stopped.text.contains("--after"));
+    let resumed = fx
+        .run(&[
+            "verify", "--root", "project", "--lane", "build", "--after", "a",
+        ])
+        .unwrap();
+    assert_eq!(resumed.exit_code, 0);
+    assert_eq!(resumed.data["checked"], 1);
+    assert_eq!(resumed.data["matched"], 1);
+    for value in ["241", "-1", "fast"] {
+        assert_eq!(
+            fx.run(&["verify", "--root", "project", "--budget-secs", value])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}

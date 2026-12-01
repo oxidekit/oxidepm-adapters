@@ -6,6 +6,7 @@ mod inspect;
 mod roots;
 mod rows;
 mod store;
+mod verify;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -28,7 +29,8 @@ const HELP: &str = "Usage: oxidepm artifacts COMMAND\n\
     list --root NAME [--lane L] [--class C] [--kind K] [--after PATH]\n\
     show --root NAME PATH\n\
     remove --root NAME PATH\n\
-    head --root NAME\n";
+    head --root NAME\n\
+    verify --root NAME [--lane L] [--after PATH] [--budget-secs N]\n";
 
 pub fn execute(
     state: &Path,
@@ -70,6 +72,10 @@ pub fn execute(
             } else {
                 inspect::show_or_remove(ctx, *command == "remove")
             }
+        }
+        ["verify", rest @ ..] => {
+            let args = Arguments::parse(rest, &["--lane", "--after", "--budget-secs"], &[])?;
+            verify::execute(CommandContext::new(state, cwd, args, dry_run)?)
         }
         _ => Err(usage(HELP)),
     }

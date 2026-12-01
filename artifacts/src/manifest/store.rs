@@ -114,6 +114,10 @@ impl Manifest {
         })
     }
 
+    pub fn into_rows(self) -> BTreeMap<String, Row> {
+        self.snapshot.rows
+    }
+
     pub fn change(&mut self, op: Op, row: Row) -> io::Result<()> {
         let record = Record::new(Entry {
             sequence: self

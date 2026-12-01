@@ -82,7 +82,12 @@ pub(super) fn execute(ctx: CommandContext<'_>, actor: &ActorView) -> io::Result<
                 row.protected |= previous.protected;
                 Some(Op::Update)
             }
-            Some(_) => return Err(usage(format!("{:?} changed; use --update", row.path))),
+            Some(_) => {
+                return Err(usage(format!(
+                    "{:?} changed. Use --update to record the new bytes.",
+                    row.path
+                )))
+            }
             None => {
                 new_rows += 1;
                 Some(Op::Add)
@@ -115,7 +120,7 @@ pub(super) fn execute(ctx: CommandContext<'_>, actor: &ActorView) -> io::Result<
         }
     }
     if let Some((path, reason)) = stop {
-        let _ = writeln!(text, "{reason}; the first unprocessed path is {path:?}.");
+        let _ = writeln!(text, "{reason}. The first unprocessed path is {path:?}.");
     }
     Ok(Reply {
         text,
