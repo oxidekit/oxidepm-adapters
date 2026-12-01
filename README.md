@@ -1,16 +1,25 @@
 # OxidePM adapters
 
 OxidePM adapters are separate programs that `oxidepmd` starts, supervises and talks to over the
-adapter protocol (JSON lines on stdin and stdout). OxidePM runs on Linux (x86_64 and aarch64, glibc).
+adapter protocol (JSON lines on stdin and stdout). OxidePM runs on Linux only (x86_64 and aarch64, glibc).
+
+The adapters here fall into two groups. Thirteen are **released and bundled**: they ship in the
+release archive of OxidePM and are listed in the catalogue. The rest are **previews**: they are
+in this repository and build from source, but they are not in the release bundle and not in the
+catalogue. See [Released and bundled adapters](#released-and-bundled-adapters) and
+[Preview adapters](#preview-adapters).
 
 Install and enable an adapter from an OxidePM release with `oxidepm adapter import --bundled <name> --enable`.
 Review the permissions and confirm the grant at the prompt. Bundled imports work offline using
 the release checksums. For source builds, check out the core repository next to this one as
 `../oxidepm` so Cargo can resolve the shared crates. Building needs Rust 1.94 or later.
 
+## Released and bundled adapters
+
+These are in the release bundle (`oxidepm adapter import --bundled <name>`).
+
 | Directory | What |
 |---|---|
-| `sdk/` | `oxidepm-adapter-sdk`: the main loop of an adapter (handshake, `ping`, events, relayed verbs, `shutdown`, and the session socket of a verb that owns the terminal) |
 | `notifier/` | the `notifier` adapter: Telegram, Discord, Slack and webhook notifications, and the `oxidepm notify` verb |
 | `exporter-prometheus/` | the `exporter-prometheus` adapter: `GET /metrics` for Prometheus |
 | `ui-web/` | the `ui-web` adapter: the REST API and WebSocket for the apps, and the `oxidepm web` verb |
@@ -24,8 +33,50 @@ the release checksums. For source builds, check out the core repository next to 
 | `init/` | Generates OxidePM project configuration |
 | `git-start/` | Clones or updates a Git checkout and prepares it for launch |
 | `deploy/` | Deploys and inspects remote Git checkouts over SSH |
-| `bundle/` | Builds adapter archives, a catalog, and `SHA256SUMS` |
-| `runtime-testkit/` | what the integration tests of the runtime adapters share (not an adapter) |
+
+Not adapters: `sdk/` (`oxidepm-adapter-sdk`) is the library the adapters share: the main loop of an adapter (handshake, `ping`, events, relayed verbs, `shutdown`, and the session socket of a verb that owns the terminal), `bundle/` builds adapter archives, a catalog and
+`SHA256SUMS`, and `runtime-testkit/` is what the integration tests of the runtime adapters share.
+
+## Preview adapters
+
+These are in the repository and build from source. They are not in the release bundle, not in the
+catalogue, and `oxidepm adapter import --bundled <name>` does not find them. Treat them as previews:
+behaviour and options can change. The grant is what `oxidepm adapter info <name>` shows before you
+accept it; this table summarises each manifest.
+
+| Directory | What it does | Grant |
+|---|---|---|
+| `guard/` | A service that reads machine load, memory, swap and disk free space against floors you set, gives each pool a slot count, holds apps by tag when a floor is crossed, and keeps a disk ledger. Commands: `oxidepm guard status`, `explain`, `gate`, `hold add\|list\|lift`, `ledger`. `space` and `yield` are not available yet. | Read access to the daemon for opted-in apps, with admission control; lifecycle events; reads its state directory, `/proc/loadavg`, `/proc/meminfo` and the pressure files; writes its state directory; no network; starts no programs |
+| `sentinel/` | A service that tracks app health and host measurements by rules, including rules over live app logs and a login-loop breaker, and records new, worsening and resolved items in a local ledger marked "would publish". It has no recipients: nothing is sent anywhere. Commands: `oxidepm sentinel status`, `items`, `sent`, `resolve`, `wrong`. | Lifecycle access to the daemon for opted-in apps, with admission control; lifecycle and log events (the log grant needs OxidePM 0.5.0-rc.4 or later and its own consent); reads its state directory, `/proc/loadavg` and `/proc/meminfo`; writes its state directory; no network; starts no programs |
+| `ledger/` | A service that keeps named roadmaps (rows with progress, decisions and evidence) in an append-only local journal, with stage sign-off through the approval inbox. Command: `oxidepm ledger`. | Read access to the daemon for opted-in apps; reads and writes its state directory; no network; starts no programs |
+| `explainer/` | A library, not an adapter: it builds the evidence bundles that an explanation step could be shown. It has no manifest, no network code and makes no model calls. | None (it is not run by the daemon) |
+| `runs/` | A tool that runs a program under a wall-time cap and a declared money cap, one active run per campaign, and appends each run to a local record. Commands: `oxidepm runs`, `oxidepm runs-exec` (a dangerous-tier verb). | Read access to the daemon for opted-in apps; reads any file; writes its state directory and the directory you run it in; may start any program; no network |
+| `unreal/` | A tool and runtime that run Unreal Engine build tools, commandlets and packaged games with standard flags, a time limit and a JSON result. Tested against stand-in programs only, not a real engine install. Command: `oxidepm unreal`. | Read access to the daemon for all apps; reads any file; writes the directory you run it in and its state directory; may start any program; no network |
+
+`runs` and `unreal` start programs and read widely, so read their grants carefully before you enable them.
+
+### Try a preview adapter from source
+
+You need the core repository checked out next to this one as `../oxidepm`. `sentinel`, `ledger`
+and `runs` declare a minimum daemon of 0.5.0-rc.4, which is on the `prod` branch of the core repository
+but not in any release yet, so build the core from `prod` to enable them.
+Build the adapter, package it, import the archive and enable it after you review the grant.
+For example, with `guard`:
+
+```sh
+cargo build --release -p oxidepm-adapter-guard -p oxidepm-adapter-bundle
+target/release/oxidepm-adapter-bundle --out target/guard-bundle \
+    --target x86_64-unknown-linux-gnu --url-base https://example.org/adapters --sequence 1 \
+    guard:target/release/oxidepm-guard
+oxidepm adapter import ./target/guard-bundle/guard-0.5.0-rc.3.tar.gz --sha256 <digest> --allow-reserved-name
+oxidepm adapter info guard
+oxidepm adapter enable guard --accept <fingerprint>
+```
+
+Take the digest from `target/guard-bundle/SHA256SUMS` and the fingerprint from the output of
+`adapter info`. Each adapter has its own README with its configuration; `guard` and `sentinel`
+read an optional `config.toml` from their state directory, so write it before you enable them.
+Use `aarch64-unknown-linux-gnu` for an ARM64 host. Use a throwaway `OXIDEPM_HOME` while you try them.
 
 ## Tests
 
@@ -259,7 +310,8 @@ Import and enable each adapter as needed, for example
 
 ## Release bundles
 
-OxidePM release archives carry every adapter under `share/oxidepm/adapters`.
+OxidePM release archives carry the thirteen released adapters under `share/oxidepm/adapters`.
+The previews (`guard`, `sentinel`, `ledger`, `runs`, `unreal`) and the `explainer` library are not part of them.
 The bundle tool writes the archives, `index.json`, and `SHA256SUMS`. The CLI and
 daemon verify the catalog and selected archives against `SHA256SUMS` on bundled import.
 The release's `checksums.txt` covers the outer archive. A catalog intended for network
