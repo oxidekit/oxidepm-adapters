@@ -255,11 +255,7 @@ impl Gate {
                 _ => None,
             }));
         let busy = self.busy_mutexes();
-        for queued in &mut self.queued {
-            let reason = queue_reason(&queued.ticket, now, &self.ceilings, &busy, env);
-            queued.update_reason(reason, &mut changes);
-        }
-        if env.frozen || self.queued.is_empty() {
+        if self.queued.is_empty() {
             return changes;
         }
 
@@ -277,9 +273,24 @@ impl Gate {
             *project_weight.entry(ticket.project.clone()).or_default() += weight;
         }
 
-        while let Some(index) =
-            fairness::next(&self.queued, now, &self.config, &free, &project_weight)
-        {
+        for queued in &mut self.queued {
+            let ticket = &queued.ticket;
+            let reason = queue_reason(ticket, now, &self.ceilings, &busy, env).or_else(|| {
+                let used = project_weight.get(&ticket.project).copied().unwrap_or(0);
+                env.project_caps
+                    .reason(&ticket.project, used + u64::from(ticket.weight))
+            });
+            queued.update_reason(reason, &mut changes);
+        }
+
+        while let Some(index) = fairness::next(
+            &self.queued,
+            now,
+            &self.config,
+            &free,
+            &project_weight,
+            env.project_caps,
+        ) {
             let mut ticket = self.queued.remove(index).ticket;
             let duration = ticket.lease_seconds.unwrap_or(self.config.lease_seconds);
             ticket.state = TicketState::Running;
@@ -291,13 +302,24 @@ impl Gate {
             *free
                 .get_mut(&ticket.class)
                 .expect("grant requires a slot pool") -= weight;
-            *project_weight.entry(ticket.project.clone()).or_default() += weight;
+            let used = project_weight.entry(ticket.project.clone()).or_default();
+            *used += weight;
             changes.push(Change::Granted(ticket.clone()));
-            if let Some(key) = &ticket.mutex {
-                for queued in &mut self.queued {
-                    if queued.reason.is_none() && queued.ticket.mutex.as_ref() == Some(key) {
-                        queued.update_reason(Some(mutex_reason(key)), &mut changes);
-                    }
+            if ticket.mutex.is_some() || env.project_caps.limit_for(&ticket.project).is_some() {
+                for queued in self
+                    .queued
+                    .iter_mut()
+                    .filter(|entry| entry.reason.is_none())
+                {
+                    let waiting = &queued.ticket;
+                    let reason = match &ticket.mutex {
+                        Some(key) if waiting.mutex.as_ref() == Some(key) => Some(mutex_reason(key)),
+                        _ if waiting.project == ticket.project => env
+                            .project_caps
+                            .reason(&waiting.project, *used + u64::from(waiting.weight)),
+                        _ => None,
+                    };
+                    queued.update_reason(reason, &mut changes);
                 }
             }
             self.running.push(ticket);

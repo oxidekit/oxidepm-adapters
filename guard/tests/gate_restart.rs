@@ -5,7 +5,9 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use oxidepm_adapter_guard::config::Config;
-use oxidepm_adapter_guard::gate::{Change, Env, Gate, JobLog, Outcome, Request, Ticket};
+use oxidepm_adapter_guard::gate::{
+    Change, Env, Gate, JobLog, Outcome, ProjectCaps, Request, Ticket,
+};
 use serde_json::{json, Value};
 
 fn now(seconds: i64) -> DateTime<Utc> {
@@ -45,6 +47,7 @@ fn restart_keeps_grant_order_and_leases() {
     let mut gate = Gate::load(dir.path(), &config).unwrap();
     let slots = BTreeMap::from([("build".to_owned(), 1)]);
     let env = Env {
+        project_caps: &ProjectCaps::default(),
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
@@ -115,6 +118,7 @@ fn damaged_gate_json_starts_empty() {
     let backup = dir.path().join("gate.json.bad");
     let slots = BTreeMap::from([("build".to_owned(), 1)]);
     let env = Env {
+        project_caps: &ProjectCaps::default(),
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
@@ -146,6 +150,7 @@ fn rejects_inconsistent_active_tickets_on_load() {
     let config = config();
     let slots = BTreeMap::from([("build".to_owned(), 1)]);
     let env = Env {
+        project_caps: &ProjectCaps::default(),
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
@@ -184,6 +189,7 @@ fn reading_and_writing_gate_state_uses_only_the_committed_file() {
     fs::write(&pending, b"{\"schema_version\":").unwrap();
     let slots = BTreeMap::new();
     let env = Env {
+        project_caps: &ProjectCaps::default(),
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
@@ -216,6 +222,7 @@ fn a_reduced_ceiling_preserves_live_leases_and_skips_oversized_waiters() {
     let mut gate = Gate::new(&old_config);
     let slots = BTreeMap::from([("build".to_owned(), 2)]);
     let env = Env {
+        project_caps: &ProjectCaps::default(),
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
@@ -233,6 +240,7 @@ fn a_reduced_ceiling_preserves_live_leases_and_skips_oversized_waiters() {
     let mut gate = Gate::load(dir.path(), &config()).unwrap();
     let slots = BTreeMap::from([("build".to_owned(), 1)]);
     let env = Env {
+        project_caps: &ProjectCaps::default(),
         slots: &slots,
         ..env
     };
@@ -267,6 +275,7 @@ fn job_log_lines_and_rotation() {
     let mut gate = Gate::new(&config());
     let slots = BTreeMap::from([("build".to_owned(), 1)]);
     let env = Env {
+        project_caps: &ProjectCaps::default(),
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
@@ -359,6 +368,7 @@ fn replays_a_finish_across_partial_and_complete_log_writes() {
     let mut gate = Gate::new(&config);
     let slots = BTreeMap::from([("build".to_owned(), 1)]);
     let env = Env {
+        project_caps: &ProjectCaps::default(),
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,

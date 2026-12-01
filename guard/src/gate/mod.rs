@@ -5,10 +5,12 @@ mod joblog;
 mod lease;
 mod queue;
 mod retry;
+mod yield_mode;
 
 pub use joblog::JobLog;
 pub use queue::{Gate, QueuedTicket, Snapshot};
 pub use retry::RetryRelease;
+pub use yield_mode::ProjectCaps;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -110,9 +112,10 @@ pub enum Change {
     },
 }
 
-/// Current machine limits and hold rules, supplied by the caller.
+/// Current machine limits and admission rules, supplied by the caller.
 pub struct Env<'a> {
     pub slots: &'a BTreeMap<String, u32>,
+    pub project_caps: &'a ProjectCaps<'a>,
     pub frozen: bool,
     pub hold_reason: &'a dyn Fn(&Ticket) -> Option<String>,
 }

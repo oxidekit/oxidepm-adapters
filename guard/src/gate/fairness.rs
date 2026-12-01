@@ -4,7 +4,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::config::GateConfig;
 
-use super::QueuedTicket;
+use super::{ProjectCaps, QueuedTicket};
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Priority {
@@ -18,6 +18,7 @@ pub(super) fn next(
     config: &GateConfig,
     free: &BTreeMap<String, u64>,
     project_weight: &BTreeMap<String, u64>,
+    project_caps: &ProjectCaps<'_>,
 ) -> Option<usize> {
     let starvation = TimeDelta::seconds(config.starvation_seconds);
     let eligible = queued
@@ -30,9 +31,13 @@ pub(super) fn next(
     for (_, entry) in eligible.clone() {
         let ticket = &entry.ticket;
         if now - ticket.created_at > starvation {
-            let age = (ticket.created_at, ticket.seq);
-            let oldest = reserved.entry(ticket.class.as_str()).or_insert(age);
-            *oldest = (*oldest).min(age);
+            let rank = (
+                !project_caps.has_priority(&ticket.project),
+                ticket.created_at,
+                ticket.seq,
+            );
+            let oldest = reserved.entry(ticket.class.as_str()).or_insert(rank);
+            *oldest = (*oldest).min(rank);
         }
     }
 
@@ -42,12 +47,14 @@ pub(super) fn next(
             if *free.get(&ticket.class)? < u64::from(ticket.weight) {
                 return None;
             }
+            let ordinary = !project_caps.has_priority(&ticket.project);
+            // A reservation can protect its pool from tickets at or below its priority.
             let priority = match reserved.get(ticket.class.as_str()) {
-                Some(&oldest) if oldest == (ticket.created_at, ticket.seq) => {
+                Some(&oldest) if oldest == (ordinary, ticket.created_at, ticket.seq) => {
                     Priority::Reserved(ticket.created_at, ticket.seq)
                 }
-                Some(_) => return None,
-                None => {
+                Some(&(reserved_ordinary, ..)) if reserved_ordinary <= ordinary => return None,
+                _ => {
                     let weight = project_weight
                         .get(&ticket.project)
                         .copied()
@@ -58,7 +65,7 @@ pub(super) fn next(
                     Priority::Ordinary(score, ticket.seq)
                 }
             };
-            Some((priority, index))
+            Some(((ordinary, priority), index))
         })
         .min()
         .map(|(_, index)| index)

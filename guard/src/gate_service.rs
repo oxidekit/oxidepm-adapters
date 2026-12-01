@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use oxidepm_adapter_guard::floors::{GuardLevel, Status};
-use oxidepm_adapter_guard::gate::{Env, Gate, JobLog, Ticket};
+use oxidepm_adapter_guard::gate::{Env, Gate, JobLog, ProjectCaps, Ticket};
 use oxidepm_adapter_guard::publish::{PublicGate, PublicStatus, Publisher};
 use tokio::sync::{watch, Notify};
 use tokio::task;
@@ -164,6 +164,7 @@ impl GateService {
         };
         let no_slots = BTreeMap::new();
         let env = Env {
+            project_caps: &ProjectCaps::default(),
             slots: if fresh || dry_run {
                 &machine.status.slots
             } else {

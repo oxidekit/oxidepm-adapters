@@ -3,7 +3,7 @@ use std::slice::from_ref;
 
 use chrono::{DateTime, Utc};
 use oxidepm_adapter_guard::config::Config;
-use oxidepm_adapter_guard::gate::{Change, Env, Gate, Outcome, Request, TicketState};
+use oxidepm_adapter_guard::gate::{Change, Env, Gate, Outcome, ProjectCaps, Request, TicketState};
 
 fn now(seconds: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_900_000_000 + seconds, 0).unwrap()
@@ -32,7 +32,10 @@ fn request(project: &str, weight: u32) -> Request {
 }
 
 fn env(slots: &BTreeMap<String, u32>) -> Env<'_> {
+    static CAPS: std::sync::LazyLock<ProjectCaps<'static>> =
+        std::sync::LazyLock::new(ProjectCaps::default);
     Env {
+        project_caps: &CAPS,
         slots,
         frozen: false,
         hold_reason: &|_| None,
@@ -428,4 +431,51 @@ fn project_weight_counts_running_jobs_in_other_pools() {
     gate.submit(request("a", 1), now(1), &env).unwrap();
     let b = gate.submit(request("b", 1), now(1), &env).unwrap().id;
     assert_eq!(grants(gate.tick(now(1), &env)), [b]);
+}
+
+#[test]
+fn yield_caps_are_checked_again_after_each_cross_pool_grant() {
+    let mut gate = Gate::new(&config(""));
+    let slots = BTreeMap::from([("build".to_owned(), 4), ("cook".to_owned(), 4)]);
+    let caps = ProjectCaps::new([("priority", 3)]);
+    let overlay = Env {
+        project_caps: &caps,
+        ..env(&slots)
+    };
+    let first = gate
+        .submit(request("batch", 2), now(0), &overlay)
+        .unwrap()
+        .id;
+    let mut second = request("batch", 2);
+    second.class = "cook".to_owned();
+    let second = gate.submit(second, now(0), &overlay).unwrap().id;
+
+    assert_eq!(grants(gate.tick(now(0), &overlay)), [first]);
+    assert_eq!(
+        gate.snapshot().queued[0].reason.as_deref(),
+        Some("yield_for_priority")
+    );
+    assert_eq!(grants(gate.tick(now(1), &env(&slots))), [second]);
+}
+
+#[test]
+fn yield_priority_takes_precedence_over_an_ordinary_reservation() {
+    let mut gate = Gate::new(&config("starvation_seconds = 1"));
+    let slots = BTreeMap::from([("build".to_owned(), 1)]);
+    let caps = ProjectCaps::new([("priority", 4)]);
+    let overlay = Env {
+        project_caps: &caps,
+        ..env(&slots)
+    };
+    let ordinary = gate
+        .submit(request("batch", 4), now(0), &overlay)
+        .unwrap()
+        .id;
+    let priority = gate
+        .submit(request("priority", 1), now(5), &overlay)
+        .unwrap()
+        .id;
+
+    assert_eq!(grants(gate.tick(now(5), &overlay)), [priority]);
+    assert_eq!(gate.snapshot().queued[0].ticket.id, ordinary);
 }
