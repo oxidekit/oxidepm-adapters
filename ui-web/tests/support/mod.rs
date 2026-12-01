@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+pub mod schema;
+
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};

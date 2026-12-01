@@ -285,6 +285,21 @@ mod tests {
     }
 
     #[test]
+    fn lane_thresholds_have_defaults_and_reject_unknown_or_out_of_range_values() {
+        let defaults = parse("[lanes]\n").unwrap().lanes;
+        assert_eq!(defaults.stuck_after_secs, 600);
+        assert_eq!(defaults.stale_after_secs, 300);
+        for setting in ["stuck_after_secs", "stale_after_secs"] {
+            for invalid in [29, 86_401] {
+                let error = parse(&format!("[lanes]\n{setting} = {invalid}")).unwrap_err();
+                assert!(error.contains(setting), "{error}");
+            }
+        }
+        let error = parse("[lanes]\nstale_after = 45").unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
     fn generated_keys_are_long_distinct_and_valid() {
         let a = generate_key().unwrap();
         let b = generate_key().unwrap();

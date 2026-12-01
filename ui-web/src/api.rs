@@ -1365,6 +1365,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lane_requests_reuse_both_status_answers() {
+        let fake = Fake::new(vec![
+            Ok(json!({"type": "status", "apps": []})),
+            Ok(json!({"type": "status_snapshot", "apps": []})),
+        ]);
+        let router = app_router(fake.clone(), HostLevel::Read);
+        for _ in 0..3 {
+            let (code, body, _) = call(&router, "GET", "/api/lanes", &[], "").await;
+            assert_eq!(code, 200, "{body}");
+        }
+        assert_eq!(
+            fake.seen(),
+            [
+                json!({"type": "status"}),
+                json!({"type": "status_snapshot"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn lane_status_errors_use_the_daemon_error_mapping() {
+        for (failure, code, daemon_code) in [
+            (Fail::Gone, 503, Value::Null),
+            (
+                Fail::Refused {
+                    name: Some("E_POLICY_DENIED".into()),
+                    message: "read refused".into(),
+                },
+                403,
+                json!("E_POLICY_DENIED"),
+            ),
+        ] {
+            let fake = Fake::new(vec![
+                Ok(json!({"type": "status", "apps": []})),
+                Err(failure),
+            ]);
+            let router = app_router(fake, HostLevel::Read);
+            let (status, body, _) = call(&router, "GET", "/api/lanes", &[], "").await;
+            assert_eq!(status, code, "{body}");
+            assert_eq!(body["code"], daemon_code, "{body}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_new_key_replaces_the_old_one_at_once() {
         let fake = Fake::new(vec![Ok(json!({ "type": "pong" }))]);
         let rules = Rules::new("127.0.0.1:9615".parse().unwrap(), None, vec![]);

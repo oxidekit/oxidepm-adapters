@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OxidePM lane runner record",
+  "type": "object",
+  "required": ["schema", "name"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"type": "integer", "enum": [1]},
+    "name": {"type": "string", "minLength": 1, "maxLength": 128},
+    "project": {"type": ["string", "null"], "maxLength": 2048},
+    "agent": {"type": ["string", "null"], "maxLength": 2048},
+    "state": {
+      "type": "string",
+      "enum": ["queued", "waiting", "running", "done", "failed", "held", "stopped"],
+      "default": "queued"
+    },
+    "waits_on": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {"type": "string", "minLength": 1, "maxLength": 128}
+    },
+    "wait_reason": {"type": ["string", "null"], "maxLength": 2048},
+    "last_commit": {
+      "type": ["object", "null"],
+      "required": ["hash", "subject", "at"],
+      "additionalProperties": false,
+      "properties": {
+        "hash": {"type": "string", "maxLength": 2048},
+        "subject": {"type": "string", "maxLength": 2048},
+        "at": {"type": "string", "format": "date-time", "maxLength": 2048}
+      }
+    },
+    "verdict": {
+      "type": ["object", "null"],
+      "required": ["state"],
+      "additionalProperties": false,
+      "properties": {
+        "state": {"type": "string", "enum": ["pending", "pass", "fail", "hold"]},
+        "link": {"type": ["string", "null"], "maxLength": 2048}
+      }
+    }
+  }
+}

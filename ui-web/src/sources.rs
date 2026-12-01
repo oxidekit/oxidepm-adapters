@@ -169,7 +169,7 @@ fn valid_file(stat: &Stat) -> Option<DateTime<Utc>> {
     {
         return None;
     }
-    DateTime::from_timestamp(stat.st_mtime as i64, stat.st_mtime_nsec as u32)
+    DateTime::from_timestamp(stat.st_mtime, stat.st_mtime_nsec.try_into().ok()?)
 }
 
 fn read_json(dir: &OwnedFd, name: &Path) -> Option<(JsonFile, usize)> {
@@ -238,4 +238,67 @@ pub fn clean_text(text: &str) -> String {
         clean.push(ch);
     }
     clean
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn the_directory_reader_selects_the_newest_files_first() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("sources/lanes");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..=MAX_FILES {
+            let path = dir.join(format!("{i}.json"));
+            fs::write(&path, i.to_string()).unwrap();
+            File::open(&path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(i as u64))
+                .unwrap();
+        }
+        fs::write(dir.join("in-progress.tmp"), "draft").unwrap();
+        let mut files = Sources::new(state.path().to_path_buf()).read_dir_json("lanes");
+        let values: Vec<_> = files
+            .by_ref()
+            .map(|row| row.value.as_u64().unwrap())
+            .collect();
+        assert_eq!(values, (1..=MAX_FILES as u64).rev().collect::<Vec<_>>());
+        let report = files.report();
+        assert_eq!(report.files, MAX_FILES);
+        assert_eq!(report.rejected, 1);
+    }
+
+    #[test]
+    fn the_reader_rejects_json_beyond_eight_levels() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("sources/lanes");
+        fs::create_dir_all(&dir).unwrap();
+        let json_at = |depth| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        fs::write(dir.join("allowed.json"), json_at(8)).unwrap();
+        fs::write(dir.join("deep.json"), json_at(9)).unwrap();
+        fs::write(dir.join("malformed.json"), "{").unwrap();
+        let mut files = Sources::new(state.path().to_path_buf()).read_dir_json("lanes");
+        assert_eq!(files.next().unwrap().value.to_string(), json_at(8));
+        assert!(files.next().is_none());
+        let report = files.report();
+        assert_eq!(report.files, 1);
+        assert_eq!(report.rejected, 2);
+    }
+
+    #[test]
+    fn masking_covers_objects_inside_arrays() {
+        let mut value = json!({"rows": [
+            {"passwd_hash": "hidden", "SECRET": "hidden", "clientApiKey": "hidden"},
+            {"Password": "hidden", "API_KEY": "hidden", "Authorization": "hidden"},
+            {"sessionToken": "hidden", "credential": "hidden", "private_KEY": "hidden", "text": "line\nbreak"},
+        ]});
+        assert_eq!(sanitize(&mut value), 9);
+        assert_eq!(value, json!({"rows": [{}, {}, {"text": "linebreak"}]}));
+    }
 }

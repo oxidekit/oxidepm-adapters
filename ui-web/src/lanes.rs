@@ -376,3 +376,185 @@ fn nonempty_text(text: String) -> Option<String> {
     let clean = clean_text(&text);
     (!clean.trim().is_empty()).then_some(clean)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use oxidepm_adapter_proto::messages::Grant;
+    use oxidepm_adapter_proto::{HostLevel, HostScope};
+    use serde_json::json;
+
+    use super::*;
+    use crate::api::Shared;
+    use crate::daemon::{Daemon, Fail};
+    use crate::guard::Rules;
+    use crate::hub::Hub;
+
+    struct FakeDaemon {
+        apps: Value,
+        snapshots: Value,
+    }
+
+    #[async_trait]
+    impl Daemon for FakeDaemon {
+        async fn call(&self, request: Value) -> Result<Value, Fail> {
+            match request["type"].as_str() {
+                Some("status") => Ok(json!({"type": "status", "apps": self.apps})),
+                Some("status_snapshot") => {
+                    Ok(json!({"type": "status_snapshot", "apps": self.snapshots}))
+                }
+                _ => panic!("unexpected request {request}"),
+            }
+        }
+    }
+
+    async fn document(apps: Value, snapshots: Value, records: &[Value]) -> Value {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("sources/lanes");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, file) in records.iter().enumerate() {
+            std::fs::write(dir.join(format!("{i}.json")), file.to_string()).unwrap();
+        }
+        let shared = Shared::new(
+            Arc::new(FakeDaemon { apps, snapshots }),
+            "a-test-key-a-test-key-a-test-key".into(),
+            Rules::new("127.0.0.1:9615".parse().unwrap(), None, vec![]),
+            Grant {
+                level: HostLevel::Read,
+                scope: HostScope::OptedIn,
+            },
+            Hub::new(),
+            Sources::new(state.path().to_path_buf()),
+            LanesConfig::default(),
+        );
+        serde_json::to_value(shared.lanes().await.unwrap()).unwrap()
+    }
+
+    fn app(id: u32, name: &str, status: &str, tags: &[&str]) -> Value {
+        json!({
+            "spec": {"id": id, "name": name, "tags": tags},
+            "state": {"status": status, "restarts": 1},
+        })
+    }
+
+    #[tokio::test]
+    async fn a_matching_snapshot_supplies_runtime_fields_and_tags_take_precedence() {
+        let doc = document(
+            json!([
+                app(1, "joined", "waiting", &["project:tools", "agent:", "agent:runner\u{1b}"]),
+                app(2, "only-app", "running", &[]),
+            ]),
+            json!([{
+                "id": 1, "name": "joined", "state": "running", "restarts": 3, "seconds_since_output": 600,
+                "tree": {"process_count": 7, "cpu_percent": 123.5, "memory_bytes": 64}
+            }, {
+                "id": 2, "name": "other-app", "state": "stopped", "restarts": 9,
+            }]),
+            &[
+                json!({"schema": 1, "name": "joined", "state": "failed", "project": "file", "agent": "file"}),
+                json!({"schema": 1, "name": "only-file", "project": "elsewhere"}),
+            ],
+        )
+        .await;
+        let rows = doc["lanes"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0]["name"], "joined");
+        assert_eq!(rows[0]["id"], 1);
+        assert_eq!(rows[0]["state"], "running");
+        assert_eq!(rows[0]["tries"], 3);
+        assert_eq!(rows[0]["stuck"], true);
+        assert_eq!(rows[0]["last_output_secs"], 600);
+        assert_eq!(rows[0]["tree"]["process_count"], 7);
+        assert_eq!(rows[0]["project"], "tools");
+        assert_eq!(rows[0]["agent"], "runner");
+        assert!(rows[0]["wait_reason"].is_null());
+        assert_eq!(rows[1]["name"], "only-app");
+        assert_eq!(rows[1]["state"], "running");
+        assert_eq!(rows[1]["tries"], 1);
+        for null in [
+            "project",
+            "agent",
+            "last_commit",
+            "verdict",
+            "stale_since",
+            "tree",
+        ] {
+            assert!(rows[1][null].is_null(), "{rows:?}");
+        }
+        assert_eq!(rows[2]["name"], "only-file");
+        assert!(rows[2]["id"].is_null());
+        assert_eq!(rows[2]["state"], "queued");
+        assert_eq!(rows[2]["project"], "elsewhere");
+    }
+
+    #[tokio::test]
+    async fn wait_reasons_prefer_daemon_values_then_the_runner_then_a_fallback() {
+        let doc = document(
+            json!([
+                app(1, "held", "waiting", &[]),
+                app(2, "starting", "starting", &[]),
+                app(3, "file-reason", "waiting", &[]),
+                app(4, "stopped", "stopped", &[]),
+                app(5, "errored", "errored", &[]),
+            ]),
+            json!([
+                {"id": 1, "name": "held", "state": "waiting", "restarts": 1,
+                 "hold_reason": "hold\nreason", "wait_reason": "wait reason"},
+                {"id": 2, "name": "starting", "state": "starting", "restarts": 2,
+                 "hold_reason": "\n ", "wait_reason": "startup delay", "seconds_since_output": 601},
+            ]),
+            &[
+                json!({"schema": 1, "name": "held", "wait_reason": "from file"}),
+                json!({"schema": 1, "name": "file-reason", "wait_reason": "runner paused"}),
+                json!({"schema": 1, "name": "waiting", "waits_on": ["held", "starting"]}),
+            ],
+        )
+        .await;
+        let reasons: Vec<_> = doc["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["wait_reason"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "holdreason",
+                "startup delay",
+                "runner paused",
+                "stopped on request",
+                "no reason recorded",
+                "waiting for held, starting",
+            ]
+        );
+        assert_eq!(doc["lanes"][1]["stuck"], false);
+    }
+
+    #[test]
+    fn the_newest_file_for_a_lane_wins() {
+        use std::fs::{self, File};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("sources/lanes");
+        fs::create_dir_all(&dir).unwrap();
+        for (seconds, project) in [(200, "new"), (100, "old")] {
+            let path = dir.join(format!("{project}.json"));
+            fs::write(
+                &path,
+                json!({"schema": 1, "name": "build", "project": project}).to_string(),
+            )
+            .unwrap();
+            File::open(&path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+        let (files, report) = lane_files(&Sources::new(state.path().to_path_buf()));
+        assert_eq!(report.files, 2);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files["build"].0.project.as_deref(), Some("new"));
+    }
+}

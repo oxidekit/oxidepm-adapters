@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OxidePM lane status document",
+  "type": "object",
+  "required": ["schema", "generated_at", "lanes", "edges", "sources"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"type": "integer", "enum": [1]},
+    "generated_at": {"type": "string", "format": "date-time"},
+    "lanes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id", "name", "project", "agent", "state", "tries", "waits_on", "wait_reason",
+          "hold_until", "last_output_secs", "tree", "stuck", "last_commit", "verdict",
+          "stale_since"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": ["integer", "null"], "minimum": 0},
+          "name": {"type": "string", "minLength": 1, "maxLength": 2048},
+          "project": {"type": ["string", "null"], "maxLength": 2048},
+          "agent": {"type": ["string", "null"], "maxLength": 2048},
+          "state": {
+            "type": "string",
+            "enum": [
+              "backoff", "building", "errored", "running", "starting", "stopped", "stopping",
+              "unhealthy", "waiting", "queued", "done", "failed", "held"
+            ]
+          },
+          "tries": {"type": "integer", "minimum": 0},
+          "waits_on": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 2048}
+          },
+          "wait_reason": {"type": ["string", "null"], "minLength": 1, "maxLength": 2048},
+          "hold_until": {"type": ["string", "null"], "format": "date-time"},
+          "last_output_secs": {"type": ["integer", "null"], "minimum": 0},
+          "tree": {
+            "type": ["object", "null"],
+            "required": ["process_count", "cpu_percent", "memory_bytes"],
+            "additionalProperties": false,
+            "properties": {
+              "process_count": {"type": "integer", "minimum": 0},
+              "cpu_percent": {"type": "number", "minimum": 0},
+              "memory_bytes": {"type": "integer", "minimum": 0}
+            }
+          },
+          "stuck": {"type": "boolean"},
+          "last_commit": {
+            "type": ["object", "null"],
+            "required": ["hash", "subject", "at"],
+            "additionalProperties": false,
+            "properties": {
+              "hash": {"type": "string", "maxLength": 2048},
+              "subject": {"type": "string", "maxLength": 2048},
+              "at": {"type": "string", "format": "date-time", "maxLength": 2048}
+            }
+          },
+          "verdict": {
+            "type": ["object", "null"],
+            "required": ["state", "link"],
+            "additionalProperties": false,
+            "properties": {
+              "state": {"type": "string", "enum": ["pending", "pass", "fail", "hold"]},
+              "link": {"type": ["string", "null"], "maxLength": 2048}
+            }
+          },
+          "stale_since": {"type": ["string", "null"], "format": "date-time"}
+        },
+        "if": {"properties": {"state": {"enum": ["running"]}}},
+        "else": {"properties": {"wait_reason": {"type": "string"}}}
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["from", "to"],
+        "additionalProperties": false,
+        "properties": {
+          "from": {"type": "string", "minLength": 1, "maxLength": 2048},
+          "to": {"type": "string", "minLength": 1, "maxLength": 2048}
+        }
+      }
+    },
+    "sources": {
+      "type": "object",
+      "required": ["daemon", "lanes"],
+      "additionalProperties": false,
+      "properties": {
+        "daemon": {"type": "string", "enum": ["ok", "unavailable"]},
+        "lanes": {
+          "type": "object",
+          "required": ["status", "files", "rejected", "redacted_keys"],
+          "additionalProperties": false,
+          "properties": {
+            "status": {"type": "string", "enum": ["ok", "missing"]},
+            "files": {"type": "integer", "minimum": 0, "maximum": 256},
+            "rejected": {"type": "integer", "minimum": 0},
+            "redacted_keys": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    }
+  }
+}
