@@ -1,18 +1,26 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufReader};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use oxidepm_adapter_proto::text::has_control;
+use oxidepm_core::fsutil::write_atomic;
 use oxidepm_core::validate::check_tag;
 use rustix::io::retry_on_intr;
 use rustix::rand::{getrandom, GetRandomFlags};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::config::{valid_tag, Config, GateConfig};
+use crate::config::{valid_tag, Config, GateConfig, MAX_GATE_LEASE_SECONDS};
 
 use super::{
     fairness, lease, Change, Env, GateError, Outcome, Request, Submitted, Ticket, TicketState,
 };
+
+const STATE_FILE: &str = "gate.json";
+const SCHEMA_VERSION: u32 = 1;
+const SEQUENCE_DIGITS: usize = 20;
 
 /// An in-memory queue. The caller supplies the clock and admission rules.
 #[derive(Debug, Clone)]
@@ -37,7 +45,65 @@ pub struct Snapshot<'a> {
     pub running: &'a [Ticket],
 }
 
+#[derive(Deserialize, Serialize)]
+struct Persisted<T> {
+    schema_version: u32,
+    next_seq: u64,
+    tickets: Vec<T>,
+}
+
 impl Gate {
+    /// Restore active tickets with their original sequence and absolute lease deadlines.
+    /// Invalid state is set aside before starting with an empty queue.
+    pub fn load(state_dir: &Path, config: &Config) -> io::Result<Self> {
+        let mut gate = Self::new(config);
+        let path = state_dir.join(STATE_FILE);
+        let persisted = match Persisted::read(&path) {
+            Ok(persisted) => persisted,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(gate),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("guard: ignoring {STATE_FILE}: {error}");
+                if let Err(error) = fs::rename(&path, state_dir.join("gate.json.bad")) {
+                    eprintln!("guard: could not move {STATE_FILE} to gate.json.bad: {error}");
+                }
+                return Ok(gate);
+            }
+            Err(error) => return Err(error),
+        };
+
+        gate.next_seq = persisted.next_seq;
+        for ticket in persisted.tickets {
+            match ticket.state {
+                TicketState::Queued => gate.queued.push(QueuedTicket {
+                    ticket,
+                    reason: None,
+                }),
+                TicketState::Running => gate.running.push(ticket),
+                TicketState::Done => unreachable!("committed queue contains only active tickets"),
+            }
+        }
+        gate.queued.sort_by_key(|entry| entry.ticket.seq);
+        Ok(gate)
+    }
+
+    /// Commit active tickets atomically. Save a grant before making it visible to its caller.
+    pub fn save(&self, state_dir: &Path) -> io::Result<()> {
+        let persisted = Persisted {
+            schema_version: SCHEMA_VERSION,
+            next_seq: self.next_seq,
+            tickets: self
+                .queued
+                .iter()
+                .map(|entry| &entry.ticket)
+                .chain(&self.running)
+                .collect(),
+        };
+        let mut bytes = serde_json::to_vec(&persisted)?;
+        bytes.push(b'\n');
+        write_atomic(&state_dir.join(STATE_FILE), &bytes, true)
+    }
+
+    /// Create an empty gate from validated Guard settings.
     pub fn new(config: &Config) -> Self {
         Self {
             config: config.gate.clone(),
@@ -226,7 +292,94 @@ impl Gate {
     }
 }
 
+impl Persisted<Ticket> {
+    fn read(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|error| {
+                if error.raw_os_error() == Some(libc::ELOOP) {
+                    io::Error::new(io::ErrorKind::InvalidData, "gate state is a symbolic link")
+                } else {
+                    error
+                }
+            })?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gate state must be a regular file with owner-only permissions",
+            ));
+        }
+        let persisted: Self = serde_json::from_reader(BufReader::new(file)).map_err(|error| {
+            if error.is_io() {
+                error.into()
+            } else {
+                io::Error::new(io::ErrorKind::InvalidData, error)
+            }
+        })?;
+        if persisted.schema_version != SCHEMA_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported gate state schema version {}",
+                    persisted.schema_version
+                ),
+            ));
+        }
+        if persisted.next_seq == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid next ticket sequence",
+            ));
+        }
+        let mut sequences = BTreeSet::new();
+        for ticket in &persisted.tickets {
+            if ticket.seq >= persisted.next_seq
+                || !sequences.insert(ticket.seq)
+                || !ticket.valid_active_state()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid active ticket at sequence {}", ticket.seq),
+                ));
+            }
+        }
+        Ok(persisted)
+    }
+}
+
 impl Ticket {
+    fn valid_active_state(&self) -> bool {
+        if self.seq == 0
+            || self.weight == 0
+            || check_tag(&self.class).is_err()
+            || self.validate_details().is_err()
+            || self.finished_at.is_some()
+            || self.exit_code.is_some()
+            || self.outcome.is_some()
+        {
+            return false;
+        }
+        let Some((prefix, random)) = self.id.split_once('-') else {
+            return false;
+        };
+        if prefix != format!("t{:0SEQUENCE_DIGITS$}", self.seq)
+            || random.len() != 8
+            || !random.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return false;
+        }
+        match (self.state, self.granted_at, self.lease_expires_at) {
+            (TicketState::Queued, None, None) => true,
+            (TicketState::Running, Some(granted), Some(expires)) => {
+                granted <= expires && expires <= lease::deadline(granted, MAX_GATE_LEASE_SECONDS)
+            }
+            _ => false,
+        }
+    }
+
     fn validate_details(&self) -> Result<(), GateError> {
         if check_tag(&self.project).is_err()
             || self
@@ -294,5 +447,8 @@ fn new_id(seq: u64) -> Result<String, GateError> {
     if count != random.len() {
         return Err(GateError::state("could not generate ticket ID"));
     }
-    Ok(format!("t{seq:020}-{:08x}", u32::from_be_bytes(random)))
+    Ok(format!(
+        "t{seq:0SEQUENCE_DIGITS$}-{:08x}",
+        u32::from_be_bytes(random)
+    ))
 }

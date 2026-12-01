@@ -1,9 +1,11 @@
 //! Build admission for callers that request a turn before starting work.
 
 mod fairness;
+mod joblog;
 mod lease;
 mod queue;
 
+pub use joblog::JobLog;
 pub use queue::{Gate, QueuedTicket, Snapshot};
 
 use std::collections::BTreeMap;
@@ -12,6 +14,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// A queue entry and its lifecycle timestamps. Add new persisted fields with serde defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub id: String,
