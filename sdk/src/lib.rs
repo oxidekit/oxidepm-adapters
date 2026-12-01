@@ -16,11 +16,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use oxidepm_adapter_proto::limits::{Limits, SUPPORTED_PROTOCOLS};
 use oxidepm_adapter_proto::messages::{
-    method, CancelParams, EventParams, HostRequestParams, HostRequestResult, InitializeParams,
-    InitializeResult, InvokeOutputParams, InvokeParams, InvokeResult, OutputStream, PlanParams,
-    PlanResult, PrepareParams, PrepareResult, MAX_END_USER_CHARS,
+    method, AuditNoteParams, CancelParams, EventParams, HostRequestParams, HostRequestResult,
+    InitializeParams, InitializeResult, InvokeOutputParams, InvokeParams, InvokeResult,
+    OutputStream, PlanParams, PlanResult, PrepareParams, PrepareResult, MAX_END_USER_CHARS,
 };
-use oxidepm_adapter_proto::{AsyncFrameReader, ErrorObject, Frame, Params, Read};
+use oxidepm_adapter_proto::{AsyncFrameReader, ErrorObject, Frame, FrameError, Params, Read};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::AbortHandle;
@@ -184,7 +184,7 @@ impl Output {
     }
 }
 
-/// Why a `host.request` gave no answer.
+/// Why a host call failed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostError {
     /// The daemon answered with an error (a refused grant, the rate limit, a busy or stopping
@@ -271,7 +271,7 @@ impl Drop for Registered<'_> {
     }
 }
 
-/// The way back to the daemon: `host.request`. Cheap to clone. It holds the output queue only
+/// The way back to the daemon. Cheap to clone. It holds the output queue only
 /// weakly, so a clone kept by a background task does not keep the adapter from finishing.
 #[derive(Clone)]
 pub struct Host {
@@ -315,32 +315,53 @@ impl Host {
         request: serde_json::Value,
         options: RequestOptions,
     ) -> Result<serde_json::Value, HostError> {
+        let result = self
+            .send_request(|id| {
+                Frame::request(
+                    id,
+                    method::HOST_REQUEST,
+                    &HostRequestParams {
+                        request,
+                        dry_run: options.dry_run,
+                        end_user: options
+                            .end_user
+                            .as_deref()
+                            .map(|label| clean_text(label, MAX_END_USER_CHARS)),
+                    },
+                )
+            })
+            .await?;
+        let result: HostRequestResult =
+            oxidepm_adapter_proto::from_params(&result).map_err(|_| HostError::Gone)?;
+        Ok(result.response)
+    }
+
+    /// Send an audit note and wait for the daemon's reply. Control characters are removed and
+    /// the text is limited to 256 characters. A note counts against the host request rate limit.
+    /// The daemon can acknowledge a note even when its audit queue is full.
+    pub async fn audit_note(&self, text: impl Into<String>) -> Result<(), HostError> {
+        let text = clean_text(&text.into(), Limits::PROTOCOL_1.audit_note_chars);
+        self.send_request(|id| {
+            Frame::request(id, method::HOST_AUDIT_NOTE, &AuditNoteParams { text })
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn send_request(
+        &self,
+        make_frame: impl FnOnce(u64) -> Result<Frame, FrameError>,
+    ) -> Result<Params, HostError> {
         let (id, answer) = self.pending.register().ok_or(HostError::Gone)?;
         let _registered = Registered {
             pending: &self.pending,
             id,
         };
-        let frame = Frame::request(
-            id,
-            method::HOST_REQUEST,
-            &HostRequestParams {
-                request,
-                dry_run: options.dry_run,
-                end_user: options
-                    .end_user
-                    .as_deref()
-                    .map(|label| clean_text(label, MAX_END_USER_CHARS)),
-            },
-        )
-        .map_err(|_| HostError::Gone)?;
+        let frame = make_frame(id).map_err(|_| HostError::Gone)?;
         let frames = self.frames.upgrade().ok_or(HostError::Gone)?;
         frames.send(frame).await?;
         match answer.await {
-            Ok(Ok(result)) => {
-                let result: HostRequestResult =
-                    oxidepm_adapter_proto::from_params(&result).map_err(|_| HostError::Gone)?;
-                Ok(result.response)
-            }
+            Ok(Ok(result)) => Ok(result),
             Ok(Err(error)) => Err(HostError::Refused(error)),
             Err(_) => Err(HostError::Gone),
         }
@@ -766,6 +787,57 @@ mod tests {
         let result = oxidepm_adapter_proto::to_params(&json!({"response": {}})).unwrap();
         pending.complete(id, Ok(result));
         assert_eq!(call.await.unwrap(), Ok(json!({})));
+    }
+
+    #[tokio::test]
+    async fn audit_note_sends_the_method_and_cuts_at_256() {
+        let (host, pending, _tx, mut rx) = host();
+        let call =
+            tokio::spawn(async move { host.audit_note(format!("{}!", "é".repeat(256))).await });
+        let expected =
+            Frame::request(1, "host.audit_note", &json!({"text": "é".repeat(256)})).unwrap();
+        assert_eq!(next_frame(&mut rx).await, expected);
+        pending.complete(1, Ok(Params::new()));
+        assert_eq!(call.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn audit_note_strips_control_characters() {
+        let (host, pending, _tx, mut rx) = host();
+        let call =
+            tokio::spawn(async move { host.audit_note("sent\t a\r\n no\u{0085}te\0").await });
+        let expected =
+            Frame::request(1, "host.audit_note", &json!({"text": "sent a note"})).unwrap();
+        assert_eq!(next_frame(&mut rx).await, expected);
+        pending.complete(1, Ok(Params::new()));
+        assert_eq!(call.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_audit_note_is_an_error() {
+        let (host, pending, _tx, mut rx) = host();
+        let call = tokio::spawn(async move { host.audit_note("a note").await });
+        let Frame::Request { id, .. } = next_frame(&mut rx).await else {
+            panic!("a request")
+        };
+        let error = ErrorObject::with_name(-32000, "E_RATE_LIMITED", "slow down");
+        pending.complete(id, Err(error.clone()));
+        assert_eq!(call.await.unwrap(), Err(HostError::Refused(error)));
+    }
+
+    #[tokio::test]
+    async fn a_closed_channel_is_gone() {
+        let (host, pending, _tx, mut rx) = host();
+        let waiting = {
+            let host = host.clone();
+            tokio::spawn(async move { host.audit_note("a note").await })
+        };
+        next_frame(&mut rx).await;
+        drop(rx);
+        assert_eq!(host.audit_note("another note").await, Err(HostError::Gone));
+        pending.close();
+        assert_eq!(waiting.await.unwrap(), Err(HostError::Gone));
+        assert_eq!(host.audit_note("one more note").await, Err(HostError::Gone));
     }
 
     #[tokio::test]
