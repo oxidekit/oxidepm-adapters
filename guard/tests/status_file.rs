@@ -332,11 +332,11 @@ fn the_file_is_replaced_atomically() {
         (writer.join().unwrap(), reader.join().unwrap())
     });
     assert!(writes > 10 && reads > 10, "{writes} writes, {reads} reads");
-    let leftovers: Vec<_> = fs::read_dir(dir.path())
+    let entries: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(leftovers, [FILE_NAME]);
+    assert_eq!(entries, [FILE_NAME]);
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn guard_does_not_write_outside_its_state_dir() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(siblings, ["guard"]);
-    // The state directory holds only Guard's own files, with no temporary leftovers.
+    // The state directory holds only Guard's own files, with no temporary files.
     let names: BTreeSet<String> = fs::read_dir(&state)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
