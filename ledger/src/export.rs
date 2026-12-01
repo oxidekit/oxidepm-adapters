@@ -235,6 +235,30 @@ pub fn json(page: &PublicExport<'_>) -> io::Result<String> {
     Ok(text)
 }
 
+/// The CLI prints a newline between stdout messages. A page that cannot fit in
+/// one message can still be relayed at JSON line boundaries. If a single field
+/// exceeds that limit, the structured result carries the complete page.
+pub fn json_stdout(page: &PublicExport<'_>) -> io::Result<Option<Vec<String>>> {
+    let compact = json(page)?;
+    if compact.len() <= STDOUT_BYTES {
+        return Ok(Some(vec![compact]));
+    }
+    let mut chunks = Vec::new();
+    let mut chunk = String::new();
+    for line in serde_json::to_string_pretty(page)?.lines() {
+        let line = escape_json_controls(line.to_owned());
+        if line.len() >= STDOUT_BYTES {
+            return Ok(None);
+        }
+        if chunk.len() + line.len() + 1 > STDOUT_BYTES {
+            chunks.push(std::mem::take(&mut chunk));
+        }
+        writeln!(chunk, "{line}").expect("write to string");
+    }
+    chunks.push(chunk);
+    Ok(Some(chunks))
+}
+
 fn escape_json_controls(text: String) -> String {
     if !text.chars().any(char::is_control) {
         return text;

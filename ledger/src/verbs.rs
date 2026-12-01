@@ -4,6 +4,7 @@ use std::path::Path;
 
 use oxidepm_adapter_ledger::decisions::{no_decision, number_arg, DecisionStatus, DecisionView};
 use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceLink};
+use oxidepm_adapter_ledger::export;
 use oxidepm_adapter_ledger::lint::removed_decisions;
 use oxidepm_adapter_ledger::paging::page;
 use oxidepm_adapter_ledger::roads::RoadRequest;
@@ -16,6 +17,7 @@ use serde_json::{json, Value};
 
 const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     show NAME [--after ID]\n\
+    export NAME --format json|md|bar|chat [--after ID] [--colour emoji] [--stage S]\n\
     stale [NAME] [--after LEDGER/ROW]\n\
     stage request NAME STAGE\n\
     stage sign-off NAME STAGE APPROVAL_ID\n\
@@ -33,8 +35,13 @@ const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     decision import NAME [--] MARKDOWN_TEXT\n\
     lint NAME --decisions [--after NUMBER] [--] BRIEF_TEXT\n";
 
+pub enum ReplyOutput {
+    Stdout(Vec<String>),
+    Stderr(&'static str),
+}
+
 pub struct Reply {
-    pub text: String,
+    pub output: ReplyOutput,
     pub data: Value,
     pub exit_code: i32,
 }
@@ -42,7 +49,7 @@ pub struct Reply {
 impl Reply {
     fn ok(text: String, data: Value) -> Self {
         Self {
-            text,
+            output: ReplyOutput::Stdout(vec![text]),
             data,
             exit_code: 0,
         }
@@ -84,6 +91,7 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
     }
     let store = Store::open(state, name)?;
     match (*command, rest) {
+        ("export", _) => export_ledger(&store, rest),
         ("add" | "set", [input]) => {
             let row = parse_json(input, "row")?;
             let change = if *command == "add" {
@@ -127,6 +135,55 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
         ("lint", ["--decisions", rest @ ..]) => lint(&store, name, rest),
         _ => Err(usage()),
     }
+}
+
+fn export_ledger(store: &Store, args: &[&str]) -> io::Result<Reply> {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(usage());
+    }
+    let (mut format, mut after, mut stage) = (None, None, None);
+    let mut emoji = false;
+    for &[flag, value] in pairs {
+        match flag {
+            "--format" if format.is_none() && matches!(value, "json" | "md" | "bar" | "chat") => {
+                format = Some(value);
+            }
+            "--after" if after.is_none() => after = Some(value),
+            "--stage" if stage.is_none() => stage = Some(value),
+            "--colour" if !emoji && value == "emoji" => emoji = true,
+            _ => return Err(usage()),
+        }
+    }
+    let format = format.ok_or_else(usage)?;
+    // Storage errors can include paths or malformed private data.
+    let ledger = store
+        .read()
+        .map_err(|error| io::Error::new(error.kind(), "could not read ledger for export"))?;
+    let view = export::public_export(&ledger, stale::now_ms());
+    let selection = view.select(stage, after)?;
+    let page = selection.page()?;
+    let data = serde_json::to_value(&page)?;
+    if format == "json" {
+        let output = export::json_stdout(&page)?.map_or(
+            ReplyOutput::Stderr(
+                "A row exceeds the stdout message limit. Use oxidepm --json ledger export to read the result.\n",
+            ),
+            ReplyOutput::Stdout,
+        );
+        return Ok(Reply {
+            output,
+            data,
+            exit_code: 0,
+        });
+    }
+    let text = match format {
+        "md" => export::markdown(&selection),
+        "bar" => export::bar(&selection)?,
+        "chat" => export::chat(&selection, emoji),
+        _ => unreachable!("validated export format"),
+    };
+    Ok(Reply::ok(text, data))
 }
 
 fn stage(state: &Path, approvals: &StageApprovals<'_>, args: &[&str]) -> io::Result<Reply> {
@@ -303,7 +360,7 @@ fn lint(store: &Store, name: &str, args: &[&str]) -> io::Result<Reply> {
     };
     let next_after = write_decisions(&mut text, &findings, more);
     Ok(Reply {
-        text,
+        output: ReplyOutput::Stdout(vec![text]),
         data: json!({"name": name, "findings": findings, "next_after": next_after}),
         exit_code: i32::from(!findings.is_empty()),
     })

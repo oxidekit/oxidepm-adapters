@@ -30,7 +30,14 @@ impl Service for LedgerService {
         };
         match reply {
             Ok(reply) => {
-                out.stdout(reply.text);
+                match reply.output {
+                    verbs::ReplyOutput::Stdout(chunks) => {
+                        for chunk in chunks {
+                            out.stdout(chunk);
+                        }
+                    }
+                    verbs::ReplyOutput::Stderr(message) => out.stderr(message),
+                }
                 InvokeResult {
                     exit_code: reply.exit_code,
                     result: Some(reply.data),

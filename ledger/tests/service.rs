@@ -71,3 +71,113 @@ fn relayed_verbs_change_show_undo_and_verify_a_ledger() {
     assert_eq!(verify.code, 1, "{}", verify.all());
     assert!(verify.stderr.contains("history line 1"), "{}", verify.all());
 }
+
+#[test]
+fn relayed_export_prints_public_json_and_widget_output() {
+    use serde_json::{json, Value};
+
+    let Some(env) = setup() else { return };
+    let mut item = row("build", 5, 3, RowState::Running);
+    item.title = "Prepare\u{85} release".into();
+    item.updated_at = oxidepm_adapter_ledger::stale::now_ms();
+    item.detail_private = "CANARY-PRIVATE-7f3a".into();
+    item.updated_by = item.detail_private.clone();
+    item.feeder = Some(item.detail_private.clone());
+    add_gate(&mut item, "CANARY-PRIVATE-7f3a");
+    let original = serde_json::to_string(&item).unwrap();
+    result(invoke(&env, &[], &["add", "release", &original]));
+
+    let widget = env.cli_raw(&["ledger", "export", "release", "--format", "bar"]);
+    assert_eq!(widget.code, 0, "{}", widget.all());
+    assert!(widget.stderr.is_empty(), "{}", widget.all());
+    assert!(!widget.stdout.contains("CANARY-PRIVATE-7f3a"));
+    assert_eq!(widget.stdout.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&widget.stdout).unwrap(),
+        json!({
+            "text": "release 30%", "tooltip": "release: 30% (road 1)\nbuild ●●●○○○○○○○ running [Build] Prepare\\u{85} release",
+            "class": "ok", "percentage": 30,
+        })
+    );
+
+    let raw = env.cli_raw(&["ledger", "export", "release", "--format", "json"]);
+    assert_eq!(raw.code, 0, "{}", raw.all());
+    assert_eq!(raw.stdout.lines().count(), 1);
+    assert!(!raw.stdout.contains("CANARY-PRIVATE-7f3a"));
+    let data: Value = serde_json::from_str(&raw.stdout).unwrap();
+    assert_eq!(data["name"], "release");
+    assert_eq!(data["rows"][0]["title"], item.title);
+    assert_eq!(
+        data["rows"][0]["evidence"],
+        json!([{"kind": "gate", "ref": null}])
+    );
+    assert!(data["next_after"].is_null());
+
+    let mut result_page = result(invoke(&env, &[], &["export", "release", "--format", "bar"]));
+    result_page["generated_at"] = data["generated_at"].clone();
+    assert_eq!(result_page, data);
+
+    let selected = env.cli_raw(&[
+        "ledger", "export", "release", "--format", "chat", "--stage", "Build", "--colour", "emoji",
+    ]);
+    assert_eq!(selected.code, 0, "{}", selected.all());
+    assert!(selected.stdout.contains("🟡🟡🟡⚪⚪⚪⚪⚪⚪⚪"));
+    let next = result(invoke(
+        &env,
+        &[],
+        &["export", "release", "--after", "build", "--format", "json"],
+    ));
+    assert_eq!(next["rows"], json!([]));
+
+    let response = service::agent_rpc(
+        &env,
+        json!({
+            "type": "adapter", "op": "invoke", "verb": "ledger",
+            "cwd": env.project(), "argv": ["export", "release", "--format", "json"],
+        }),
+    );
+    assert_eq!(response["code"], "E_POLICY_DENIED", "{response}");
+    let before = env
+        .adapter_state_dir("ledger")
+        .join("ledgers")
+        .join("absent");
+    let empty = result(invoke(
+        &env,
+        &["--dry-run"],
+        &["export", "absent", "--format", "json"],
+    ));
+    assert_eq!(empty["rows"], json!([]));
+    assert!(!before.exists());
+}
+
+#[test]
+fn relayed_json_handles_one_row_that_exceeds_a_stdout_message() {
+    use oxidepm_adapter_ledger::{Change, Store};
+    use serde_json::Value;
+
+    let Some(env) = setup() else { return };
+    let store = Store::open(&env.adapter_state_dir("ledger"), "wide").unwrap();
+    let mut item = row("many", 1, 0, RowState::Open);
+    item.title = "\u{85}".repeat(7_000);
+    item.detail_public = "\u{85}".repeat(7_000);
+    store.change(Change::Add(item.clone()), false).unwrap();
+
+    let raw = env.cli_raw(&["ledger", "export", "wide", "--format", "json"]);
+    assert_eq!(raw.code, 0, "{}", raw.stderr);
+    let parsed: Value = serde_json::from_str(&raw.stdout).unwrap();
+    assert_eq!(parsed["rows"][0]["title"], item.title);
+    assert_eq!(parsed["rows"][0]["detail_public"], item.detail_public);
+
+    item.title = "\u{85}".repeat(12_000);
+    store.change(Change::Set(item.clone()), false).unwrap();
+    let raw = env.cli_raw(&["ledger", "export", "wide", "--format", "json"]);
+    assert!(raw.stdout.is_empty());
+    assert!(
+        raw.stderr.contains("oxidepm --json ledger export"),
+        "{}",
+        raw.stderr
+    );
+    let data = result(invoke(&env, &[], &["export", "wide", "--format", "json"]));
+    assert_eq!(data["rows"][0]["title"], item.title);
+    assert_eq!(data["rows"][0]["detail_public"], item.detail_public);
+}

@@ -19,7 +19,7 @@
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 30,
-        "args_summary": "show/stale NAME | add/set/undo | road new/undo | history | verify | stage | decision | lint"
+        "args_summary": "show/stale NAME | add/set/undo | road new/undo | history | verify | stage | decision | lint | export NAME --format F"
       }
     ]
   },
