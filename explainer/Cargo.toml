@@ -4,14 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "OxidePM adapter: evidence bundles for optional explanations"
+description = "OxidePM adapter: evidence bundles and a model layer for optional explanations"
 
 [dependencies]
 oxidepm-adapter-sentinel = { path = "../sentinel" }
+oxidepm-fetch = { path = "../../oxidepm/crates/oxidepm-fetch" }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.10"

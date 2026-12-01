@@ -1543,12 +1543,18 @@ dependencies = [
 name = "oxidepm-adapter-explainer"
 version = "0.5.0-rc.3"
 dependencies = [
+ "async-trait",
  "oxidepm-adapter-sentinel",
+ "oxidepm-fetch",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
+ "toml",
+ "url",
 ]
 
 [[package]]
