@@ -34,7 +34,9 @@ use crate::config::LanesConfig;
 use crate::daemon::{Daemon, Fail, Limiter};
 use crate::guard::{self, Refusal, Rules, WS_PROTOCOL};
 use crate::hub::Hub;
+use crate::items::Items;
 use crate::lanes::Document;
+use crate::questions::Inbox;
 use crate::sources::{Source, SourceFile, SourceResponse, Sources, Unavailable};
 
 /// The adapter's name, as an app lists it under `adapters`.
@@ -304,11 +306,19 @@ impl Shared {
         source: Source,
         parse: impl FnOnce(Value) -> Option<T> + Send + 'static,
     ) -> Result<Option<SourceFile<T>>, Unavailable> {
+        self.scan_source(move |sources| sources.read(source, parse))
+            .await
+    }
+
+    async fn scan_source<T: Send + 'static>(
+        &self,
+        load: impl FnOnce(&Sources) -> Result<Option<SourceFile<T>>, Unavailable> + Send + 'static,
+    ) -> Result<Option<SourceFile<T>>, Unavailable> {
         let sources = self.sources.clone();
         let scan = self.source_scan.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _scan = scan;
-            sources.read(source, parse)
+            load(&sources)
         })
         .await
         .map_err(|_| Unavailable)?
@@ -326,6 +336,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/lanes", get(lanes))
         .route("/api/machine", get(machine))
         .route("/api/agents", get(agents))
+        .route("/api/items", get(items))
+        .route("/api/questions", get(questions))
         .route("/api/processes", get(list).post(start))
         .route("/api/processes/:selector", get(show).delete(delete))
         .route("/api/processes/:selector/stop", post(stop))
@@ -478,6 +490,23 @@ async fn agents(State(sh): State<Arc<Shared>>) -> axum::Json<SourceResponse<Agen
     };
     data.holds = holds.unwrap_or_default();
     axum::Json(SourceResponse::new(available, stale_since, data))
+}
+
+async fn items(State(sh): State<Arc<Shared>>) -> axum::Json<SourceResponse<Items>> {
+    source_response(sh.read_source(Source::Items, Items::parse).await)
+}
+
+async fn questions(State(sh): State<Arc<Shared>>) -> axum::Json<SourceResponse<Inbox>> {
+    source_response(sh.scan_source(Inbox::load).await)
+}
+
+fn source_response<T: Default>(
+    file: Result<Option<SourceFile<T>>, Unavailable>,
+) -> axum::Json<SourceResponse<T>> {
+    axum::Json(match file {
+        Ok(Some(file)) => SourceResponse::new(true, file.stale_since, file.data),
+        _ => SourceResponse::new(false, None, T::default()),
+    })
 }
 
 async fn not_found() -> ApiError {

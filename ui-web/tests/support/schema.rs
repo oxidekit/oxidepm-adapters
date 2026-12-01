@@ -39,6 +39,30 @@ fn check_at(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
     {
         return Err(format!("{path}: value is outside the enum"));
     }
+    if schema
+        .get("const")
+        .is_some_and(|expected| value != expected)
+    {
+        return Err(format!("{path}: value differs from the constant"));
+    }
+    if let Some(parts) = schema["allOf"].as_array() {
+        for part in parts {
+            check_at(part, value, path)?;
+        }
+    }
+    if schema["anyOf"].as_array().is_some_and(|parts| {
+        parts
+            .iter()
+            .all(|part| check_at(part, value, path).is_err())
+    }) {
+        return Err(format!("{path}: no schema matches the value"));
+    }
+    if schema
+        .get("not")
+        .is_some_and(|part| check_at(part, value, path).is_ok())
+    {
+        return Err(format!("{path}: value matches an excluded schema"));
+    }
     if let Some(fields) = value.as_object() {
         if let Some(required) = schema["required"].as_array() {
             for field in required {

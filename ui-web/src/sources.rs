@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,9 @@ use crate::config::SourcesConfig;
 const MAX_FILES: usize = 256;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_DEPTH: usize = 8;
+const QUESTION_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ANSWER_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 32 * 1024;
 pub const MAX_TEXT_BYTES: usize = 2 * 1024;
 const DENIED_KEYS: &[&str] = &[
     "password",
@@ -119,6 +122,30 @@ pub struct JsonFile {
     pub modified: DateTime<Utc>,
 }
 
+pub struct JsonLog {
+    bytes: Vec<u8>,
+    start: usize,
+    partial_line: bool,
+    pub modified: DateTime<Utc>,
+}
+
+impl JsonLog {
+    pub fn lines(&self) -> impl DoubleEndedIterator<Item = Option<Value>> + '_ {
+        let complete = self.bytes[self.start..]
+            .split_inclusive(|&byte| byte == b'\n')
+            .map(|line| {
+                let line = line.strip_suffix(b"\n").unwrap_or(line);
+                (line.len() <= MAX_LINE_BYTES)
+                    .then(|| parse_json(line))
+                    .flatten()
+            });
+        self.partial_line
+            .then_some(None)
+            .into_iter()
+            .chain(complete)
+    }
+}
+
 pub struct JsonFiles {
     dir: Option<OwnedFd>,
     names: std::vec::IntoIter<OsString>,
@@ -135,22 +162,81 @@ impl Sources {
         source: Source,
         parse: impl FnOnce(Value) -> Option<T>,
     ) -> Result<Option<SourceFile<T>>, Unavailable> {
-        let fd = match self
-            .open_sources()
-            .and_then(|dir| fs::openat(dir, source.filename(), OPEN, Mode::empty()))
-        {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(_) => return Err(Unavailable),
+        let Some(fd) = self.open_file(source.filename())? else {
+            return Ok(None);
         };
-        let (file, _) = read_json(fd, source == Source::Questions).ok_or(Unavailable)?;
+        let (file, _) = read_json(fd, source != Source::Items).ok_or(Unavailable)?;
         let data = parse(file.value).ok_or(Unavailable)?;
-        let config = self.config.get(&source).copied().unwrap_or_default();
-        let stale = Utc::now() - file.modified > TimeDelta::seconds(config.stale_after_secs as i64);
         Ok(Some(SourceFile {
             data,
-            stale_since: stale.then_some(file.modified),
+            stale_since: self.stale_since(source, file.modified),
         }))
+    }
+
+    pub fn question_log(&self) -> Result<Option<JsonLog>, Unavailable> {
+        self.read_log(Source::Questions.filename(), QUESTION_TAIL_BYTES, true)
+    }
+
+    pub fn answer_log(&self) -> Result<Option<JsonLog>, Unavailable> {
+        self.read_log("answers.jsonl", MAX_ANSWER_BYTES, false)
+    }
+
+    pub fn stale_since(&self, source: Source, modified: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let config = self.config.get(&source).copied().unwrap_or_default();
+        let stale = Utc::now() - modified > TimeDelta::seconds(config.stale_after_secs as i64);
+        stale.then_some(modified)
+    }
+
+    fn read_log(&self, name: &str, limit: u64, tail: bool) -> Result<Option<JsonLog>, Unavailable> {
+        let Some(fd) = self.open_file(name)? else {
+            return Ok(None);
+        };
+        let stat = fs::fstat(&fd).map_err(|_| Unavailable)?;
+        let modified = regular_file_modified(&stat).ok_or(Unavailable)?;
+        let size: u64 = stat.st_size.try_into().map_err(|_| Unavailable)?;
+        if size > limit && !tail {
+            return Err(Unavailable);
+        }
+        let mut file = File::from(fd);
+        // Read one byte before the tail to tell a record boundary from a partial line.
+        let offset = size.saturating_sub(limit + 1);
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|_| Unavailable)?;
+        }
+        let mut bytes = Vec::new();
+        file.take(size - offset)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Unavailable)?;
+        if bytes.len() as u64 != size - offset {
+            return Err(Unavailable);
+        }
+        let truncated = size > limit;
+        let start = if truncated {
+            bytes
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(bytes.len(), |i| i + 1)
+        } else {
+            0
+        };
+        Ok(Some(JsonLog {
+            partial_line: truncated && bytes.first() != Some(&b'\n'),
+            bytes,
+            start,
+            modified,
+        }))
+    }
+
+    fn open_file(&self, name: &str) -> Result<Option<OwnedFd>, Unavailable> {
+        match self
+            .open_sources()
+            .and_then(|dir| fs::openat(dir, name, OPEN, Mode::empty()))
+        {
+            Ok(fd) => Ok(Some(fd)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(_) => Err(Unavailable),
+        }
     }
 
     /// Read at most the newest 256 candidates. Keep the directory descriptor for all file opens.
@@ -233,7 +319,7 @@ impl Iterator for JsonFiles {
         for name in self.names.by_ref() {
             let file = fs::openat(dir, Path::new(&name), OPEN, Mode::empty())
                 .ok()
-                .and_then(|fd| read_json(fd, false));
+                .and_then(|fd| read_json(fd, true));
             match file {
                 Some((file, redacted)) => {
                     self.report.files += 1;
@@ -254,17 +340,23 @@ impl JsonFiles {
 }
 
 fn valid_file(stat: &Stat) -> Option<DateTime<Utc>> {
+    if !(0..=MAX_FILE_BYTES as i64).contains(&stat.st_size) {
+        return None;
+    }
+    regular_file_modified(stat)
+}
+
+fn regular_file_modified(stat: &Stat) -> Option<DateTime<Utc>> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
         || stat.st_uid != rustix::process::geteuid().as_raw()
         || stat.st_mode & 0o022 != 0
-        || !(0..=MAX_FILE_BYTES as i64).contains(&stat.st_size)
     {
         return None;
     }
     DateTime::from_timestamp(stat.st_mtime, stat.st_mtime_nsec.try_into().ok()?)
 }
 
-fn read_json(fd: OwnedFd, json_lines: bool) -> Option<(JsonFile, usize)> {
+fn read_json(fd: OwnedFd, redact: bool) -> Option<(JsonFile, usize)> {
     let modified = valid_file(&fs::fstat(&fd).ok()?)?;
     let mut bytes = Vec::new();
     File::from(fd)
@@ -274,17 +366,8 @@ fn read_json(fd: OwnedFd, json_lines: bool) -> Option<(JsonFile, usize)> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return None;
     }
-    let mut value = if json_lines {
-        let records = std::str::from_utf8(&bytes)
-            .ok()?
-            .lines()
-            .map(|line| parse_json(line.as_bytes()))
-            .collect::<Option<Vec<_>>>()?;
-        Value::Array(records)
-    } else {
-        parse_json(&bytes)?
-    };
-    let redacted = sanitize(&mut value);
+    let mut value = parse_json(&bytes)?;
+    let redacted = if redact { sanitize(&mut value) } else { 0 };
     Some((JsonFile { value, modified }, redacted))
 }
 
@@ -342,6 +425,59 @@ pub fn clean_text(text: &str) -> String {
     clean
 }
 
+/// Clean published text before limiting it to a number of Unicode characters.
+pub fn clean_display(text: &str, limit: usize) -> String {
+    let mut chars = text.chars().peekable();
+    let mut clean = String::new();
+    let mut length = 0;
+    while let Some(mut ch) = chars.next() {
+        if ch == '\x1b' {
+            ch = match chars.peek() {
+                Some('[') => '\u{009b}',
+                Some(']') => '\u{009d}',
+                Some('P' | 'X' | '^' | '_') => '\u{0090}',
+                _ => {
+                    while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                    chars.next_if(|c| ('0'..='~').contains(c));
+                    continue;
+                }
+            };
+            chars.next();
+        }
+        match ch {
+            '\u{009b}' => {
+                while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
+                chars.next_if(|c| ('@'..='~').contains(c));
+            }
+            '\u{0090}' | '\u{0098}' | '\u{009d}'..='\u{009f}' => {
+                let osc = ch == '\u{009d}';
+                while let Some(next) = chars.next() {
+                    if next == '\u{009c}'
+                        || (osc && next == '\x07')
+                        || (next == '\x1b' && chars.next_if_eq(&'\\').is_some())
+                    {
+                        break;
+                    }
+                }
+            }
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => {}
+            ch if ch.is_control() => {}
+            ch => {
+                if length == limit {
+                    break;
+                }
+                clean.push(ch);
+                length += 1;
+            }
+        }
+    }
+    clean
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -364,11 +500,32 @@ mod tests {
         assert_eq!(items.stale_since, None);
 
         let questions = dir.join("questions.jsonl");
-        fs::write(&questions, "{\"id\":1}\n{\"id\":2,\"secret\":\"hidden\"}\n").unwrap();
-        let rows = sources.read(Source::Questions, Some).unwrap().unwrap();
-        assert_eq!(rows.data, json!([{"id": 1}, {"id": 2}]));
-        fs::write(questions, "{}\ninvalid\n").unwrap();
-        assert!(sources.read(Source::Questions, Some).is_err());
+        fs::write(&questions, "{\"id\":1}\ninvalid\n{\"id\":2}\n").unwrap();
+        let log = sources.question_log().unwrap().unwrap();
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            [Some(json!({"id": 1})), None, Some(json!({"id": 2}))]
+        );
+    }
+
+    #[test]
+    fn question_log_reads_the_tail_and_counts_a_partial_line() {
+        use std::io::Write as _;
+
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("sources");
+        fs::create_dir(&dir).unwrap();
+        let mut file = File::create(dir.join("questions.jsonl")).unwrap();
+        file.seek(SeekFrom::Start(QUESTION_TAIL_BYTES + 32))
+            .unwrap();
+        file.write_all(b"\n{\"id\":1}\n").unwrap();
+
+        let sources = Sources::new(state.path().to_path_buf(), SourcesConfig::default());
+        let log = sources.question_log().unwrap().unwrap();
+        assert_eq!(
+            log.lines().rev().collect::<Vec<_>>(),
+            [Some(json!({"id": 1})), None]
+        );
     }
 
     #[test]

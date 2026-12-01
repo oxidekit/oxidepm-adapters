@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Web question inbox",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "stale_since", "data"],
+  "properties": {
+    "status": { "enum": ["ok", "unavailable"] },
+    "stale_since": { "type": ["string", "null"], "format": "date-time" },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["questions", "skipped"],
+      "properties": {
+        "skipped": { "type": "integer", "minimum": 0 },
+        "questions": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "text", "options", "recommended_default", "timeout_secs", "kind", "status", "asked_by", "asked_at"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$" },
+              "text": { "type": "string", "maxLength": 1000 },
+              "options": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 120 } },
+              "recommended_default": { "type": ["string", "null"], "maxLength": 120 },
+              "timeout_secs": { "type": ["integer", "null"], "minimum": 0 },
+              "kind": { "enum": ["choice", "approval"] },
+              "status": { "enum": ["open", "expired", "answered"] },
+              "asked_by": { "type": "string", "maxLength": 64 },
+              "asked_at": { "type": "string", "format": "date-time" },
+              "answer": { "type": "string", "maxLength": 500 },
+              "answered_by": { "type": "string", "maxLength": 64 },
+              "answered_at": { "type": "string", "format": "date-time" },
+              "decide_with": { "type": "string", "maxLength": 154 }
+            },
+            "allOf": [
+              {
+                "if": { "properties": { "status": { "const": "answered" } } },
+                "then": { "required": ["answered_by", "answered_at"] },
+                "else": { "not": { "anyOf": [{ "required": ["answered_by"] }, { "required": ["answered_at"] }, { "required": ["answer"] }] } }
+              },
+              {
+                "if": { "properties": { "kind": { "const": "approval" } } },
+                "then": { "required": ["decide_with"], "not": { "required": ["answer"] } },
+                "else": { "not": { "required": ["decide_with"] } }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

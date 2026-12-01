@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Question log record",
+  "type": "object",
+  "required": ["id", "text", "options", "kind", "asked_by", "asked_at"],
+  "properties": {
+    "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$" },
+    "text": { "type": "string" },
+    "options": { "type": "array", "items": { "type": "string" } },
+    "recommended_default": { "type": ["string", "null"] },
+    "timeout_secs": { "type": ["integer", "null"], "minimum": 0 },
+    "kind": { "enum": ["choice", "approval"] },
+    "asked_by": { "type": "string" },
+    "asked_at": { "type": "string", "format": "date-time" }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sentinel items source",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "required": ["id", "kind", "severity", "label", "value", "evidence_ids", "first_seen", "last_seen"],
+    "properties": {
+      "id": { "type": "string" },
+      "kind": { "type": "string" },
+      "severity": { "enum": ["warning", "critical"] },
+      "label": { "type": "string" },
+      "value": {
+        "anyOf": [
+          { "type": "integer", "minimum": 0 },
+          { "const": "unknown" }
+        ]
+      },
+      "feedback": { "enum": [null, "resolved", "wrong"] },
+      "evidence_ids": { "type": "array", "items": { "type": "string" } },
+      "first_seen": { "type": "integer", "minimum": 0 },
+      "last_seen": { "type": "integer", "minimum": 0 },
+      "explanation": { "type": ["string", "null"] }
+    }
+  }
+}

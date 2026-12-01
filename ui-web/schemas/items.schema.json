@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Web Sentinel items",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "stale_since", "data"],
+  "properties": {
+    "status": { "enum": ["ok", "unavailable"] },
+    "stale_since": { "type": ["string", "null"], "format": "date-time" },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "severity", "label", "reading", "state", "evidence_ids", "first_seen", "last_seen"],
+            "properties": {
+              "id": { "type": "string", "maxLength": 2048 },
+              "kind": { "type": "string", "maxLength": 2048 },
+              "severity": { "enum": ["warning", "critical"] },
+              "label": { "type": "string", "maxLength": 2048 },
+              "reading": { "type": ["integer", "null"], "minimum": 0 },
+              "state": { "enum": ["open", "resolved", "wrong"] },
+              "evidence_ids": {
+                "type": "array",
+                "items": { "type": "string", "maxLength": 2048 }
+              },
+              "first_seen": { "type": "integer", "minimum": 0 },
+              "last_seen": { "type": "integer", "minimum": 0 },
+              "explanation": { "type": "string", "maxLength": 2048 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

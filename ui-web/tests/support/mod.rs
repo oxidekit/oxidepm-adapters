@@ -24,12 +24,14 @@ pub const ADAPTER: &str = "ui-web";
 pub const KEY: &str = "test-key-0123456789-abcdefghij";
 
 // GET routes and their response to an absent or invalid key.
-pub const GET_ROUTES: [(&str, u16); 9] = [
+pub const GET_ROUTES: [(&str, u16); 11] = [
     ("/api/health", 200),
     ("/api/ping", 401),
     ("/api/lanes", 401),
     ("/api/machine", 401),
     ("/api/agents", 401),
+    ("/api/items", 401),
+    ("/api/questions", 401),
     ("/api/processes", 401),
     ("/api/processes/secret-app-name", 401),
     ("/api/processes/secret-app-name/logs", 401),
