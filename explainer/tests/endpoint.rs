@@ -18,7 +18,10 @@ fn a_missing_file_gives_the_defaults_with_the_provider_off() {
     let dir = state();
     let config = Config::load(dir.path()).unwrap();
     assert!(!config.provider.enabled);
-    assert_eq!(config.provider.endpoint, "http://127.0.0.1:8091/v1/chat/completions");
+    assert_eq!(
+        config.provider.endpoint,
+        "http://127.0.0.1:8091/v1/chat/completions"
+    );
     assert_eq!(config.provider.model, "local");
     assert_eq!(config.provider.timeout_secs, 30);
     assert_eq!(config.provider.max_output_tokens, 400);
@@ -79,7 +82,10 @@ fn the_file_must_be_small_regular_and_not_a_link() {
     let real = dir.path().join("real.toml");
     fs::write(&real, "").unwrap();
     symlink(&real, dir.path().join("config.toml")).unwrap();
-    assert!(matches!(Config::load(dir.path()), Err(ConfigError::NotRegular)));
+    assert!(matches!(
+        Config::load(dir.path()),
+        Err(ConfigError::NotRegular)
+    ));
     let dir = state();
     fs::create_dir(dir.path().join("config.toml")).unwrap();
     assert!(Config::load(dir.path()).is_err());

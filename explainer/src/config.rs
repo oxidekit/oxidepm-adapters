@@ -146,10 +146,14 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         let p = &self.provider;
         if !model_ok(&p.model) {
-            return Err(ConfigError::Invalid("model is not a plain token".to_owned()));
+            return Err(ConfigError::Invalid(
+                "model is not a plain token".to_owned(),
+            ));
         }
         if !(1..=120).contains(&p.timeout_secs) {
-            return Err(ConfigError::Invalid("timeout_secs must be 1 to 120".to_owned()));
+            return Err(ConfigError::Invalid(
+                "timeout_secs must be 1 to 120".to_owned(),
+            ));
         }
         if !(16..=1000).contains(&p.max_output_tokens) {
             return Err(ConfigError::Invalid(
@@ -158,7 +162,9 @@ impl Config {
         }
         let b = &self.budget;
         if b.daily_calls > 1000 {
-            return Err(ConfigError::Invalid("daily_calls is at most 1000".to_owned()));
+            return Err(ConfigError::Invalid(
+                "daily_calls is at most 1000".to_owned(),
+            ));
         }
         if b.daily_tokens > 10_000_000 {
             return Err(ConfigError::Invalid(

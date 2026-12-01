@@ -8,6 +8,7 @@ mod build;
 mod config;
 mod endpoint;
 mod model;
+mod provider;
 mod store;
 
 pub use build::{Builder, RawItem};
@@ -16,5 +17,9 @@ pub use endpoint::{Endpoint, EndpointError};
 pub use model::{
     Bundle, Error, Facts, Item, Machine, Severity, Transition, Verdict, Verdicts, MAX_BUNDLE_BYTES,
     MAX_EVIDENCE_IDS, MAX_FACTS, MAX_HISTORY, MAX_ITEMS, MAX_TOKEN, SCHEMA_VERSION,
+};
+pub use provider::{
+    ModelReply, ModelRequest, OpenAiCompat, Provider, ProviderError, ScriptedProvider,
+    MAX_REPLY_CONTENT, MAX_RESPONSE_BYTES,
 };
 pub use store::BundleStore;

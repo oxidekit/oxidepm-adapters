@@ -69,7 +69,10 @@ impl Endpoint {
         if !url.path().starts_with("/v1/") {
             return Err(EndpointError::Path);
         }
-        let addrs = ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+        let addrs = ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
         Ok(Self { url, addrs })
     }
 
@@ -106,12 +109,24 @@ mod tests {
             ok("http://127.0.0.1:8091/v1/chat/completions").addrs(),
             &["127.0.0.1:8091".parse().unwrap()]
         );
-        assert_eq!(ok("http://127.5.6.7/v1/x").addrs(), &["127.5.6.7:80".parse().unwrap()]);
-        assert_eq!(ok("http://[::1]:9/v1/x").addrs(), &["[::1]:9".parse().unwrap()]);
-        assert_eq!(ok("https://127.0.0.1/v1/x").addrs(), &["127.0.0.1:443".parse().unwrap()]);
+        assert_eq!(
+            ok("http://127.5.6.7/v1/x").addrs(),
+            &["127.5.6.7:80".parse().unwrap()]
+        );
+        assert_eq!(
+            ok("http://[::1]:9/v1/x").addrs(),
+            &["[::1]:9".parse().unwrap()]
+        );
+        assert_eq!(
+            ok("https://127.0.0.1/v1/x").addrs(),
+            &["127.0.0.1:443".parse().unwrap()]
+        );
         assert_eq!(
             ok("http://localhost:8091/v1/x").addrs(),
-            &["127.0.0.1:8091".parse().unwrap(), "[::1]:8091".parse().unwrap()]
+            &[
+                "127.0.0.1:8091".parse().unwrap(),
+                "[::1]:8091".parse().unwrap()
+            ]
         );
         assert_eq!(ok("http://LOCALHOST:1/v1/x").addrs().len(), 2);
     }
@@ -143,16 +158,31 @@ mod tests {
     #[test]
     fn shape_rules_are_enforced() {
         assert_eq!(refused("ftp://127.0.0.1/v1/x"), EndpointError::Scheme);
-        assert_eq!(refused("http://user@127.0.0.1/v1/x"), EndpointError::Credentials);
-        assert_eq!(refused("http://u:p@127.0.0.1/v1/x"), EndpointError::Credentials);
-        assert_eq!(refused("http://127.0.0.1/v1/x?a=1"), EndpointError::QueryOrFragment);
-        assert_eq!(refused("http://127.0.0.1/v1/x#f"), EndpointError::QueryOrFragment);
+        assert_eq!(
+            refused("http://user@127.0.0.1/v1/x"),
+            EndpointError::Credentials
+        );
+        assert_eq!(
+            refused("http://u:p@127.0.0.1/v1/x"),
+            EndpointError::Credentials
+        );
+        assert_eq!(
+            refused("http://127.0.0.1/v1/x?a=1"),
+            EndpointError::QueryOrFragment
+        );
+        assert_eq!(
+            refused("http://127.0.0.1/v1/x#f"),
+            EndpointError::QueryOrFragment
+        );
         assert_eq!(refused("http://127.0.0.1/"), EndpointError::Path);
         assert_eq!(refused("http://127.0.0.1/v1"), EndpointError::Path);
         assert_eq!(refused("http://127.0.0.1/v2/x"), EndpointError::Path);
         assert_eq!(refused("http://127.0.0.1/v1/../x"), EndpointError::Path);
         assert_eq!(refused("nonsense"), EndpointError::NotAUrl);
-        assert_eq!(refused("http://127.0.0.1:99999/v1/x"), EndpointError::NotAUrl);
+        assert_eq!(
+            refused("http://127.0.0.1:99999/v1/x"),
+            EndpointError::NotAUrl
+        );
     }
 
     #[test]
