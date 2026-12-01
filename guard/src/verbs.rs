@@ -9,6 +9,7 @@ use oxidepm_adapter_guard::gate::{
     Env, Gate, Request, RetryRelease, Until, Yield, Yields, DONE_GRACE_SECONDS,
 };
 use oxidepm_adapter_guard::holds::HoldRule;
+use oxidepm_adapter_guard::ledger::forecast::Forecast;
 use oxidepm_adapter_guard::ledger::lane_states::{parse_updates, LaneStates};
 use oxidepm_adapter_guard::ledger::leftovers::{self, ReclaimRow};
 use oxidepm_adapter_guard::ledger::{self, Report as LedgerReport};
@@ -22,6 +23,7 @@ use tokio::time;
 use crate::Guard;
 
 const LEDGER_USAGE: &str = "Usage: oxidepm guard ledger [--lane NAME] [--json] | --grant | --leftovers [--json]\n       oxidepm guard ledger lane-state NAME=STATE [NAME=STATE...] | --list\n       oxidepm guard ledger protect-check PATH";
+const FORECAST_USAGE: &str = "       oxidepm guard ledger --forecast [--json]";
 const HOLD_USAGE: &str =
     "Usage: oxidepm guard hold add TAG --reason REASON --until RFC3339 | list | lift TAG";
 const GATE_USAGE: &str = "Usage: oxidepm guard gate acquire --project P --class C [--weight N] [--tag T]... [--lane L] [--label TEXT] [--log PATH] [--lease SECONDS] [--retry NAME] [--mutex KEY]\n       oxidepm guard gate release ID [--exit CODE [--conflict [--next-log PATH]]]\n       oxidepm guard gate renew ID --lease SECONDS\n       oxidepm guard gate cancel ID\n       oxidepm guard gate queue [--json]";
@@ -56,6 +58,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                     text.push_str(&metric.reason);
                     text.push('\n');
                 }
+                text.push_str(&forecast_text(status.status.forecast.values()));
                 text.extend(guard.active_holds().iter().map(rule_line));
                 let holds = guard.holds.borrow();
                 for hold in holds.app_holds.values() {
@@ -213,7 +216,20 @@ impl Guard {
         dry_run: bool,
     ) -> Result<(String, Value), String> {
         match args {
-            ["--help" | "help"] => Ok((format!("{LEDGER_USAGE}\n"), Value::Null)),
+            ["--help" | "help"] => Ok((format!("{LEDGER_USAGE}\n{FORECAST_USAGE}\n"), Value::Null)),
+            ["--forecast"] | ["--forecast", "--json"] | ["--json", "--forecast"] => {
+                let status = self.status.borrow();
+                let forecasts = &status.status.forecast;
+                let result = json!({"forecast": forecasts});
+                let text = if args.contains(&"--json") {
+                    format!("{result}\n")
+                } else if forecasts.is_empty() {
+                    "No mount forecasts available.\n".to_owned()
+                } else {
+                    forecast_text(forecasts.values())
+                };
+                Ok((text, result))
+            }
             ["--grant"] => {
                 let text = self
                     .ledger_roots
@@ -756,6 +772,16 @@ fn number<T: std::str::FromStr>(value: &str, option: &str) -> Result<T, String> 
 
 fn gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+fn forecast_text<'a>(forecasts: impl Iterator<Item = &'a Forecast>) -> String {
+    use std::fmt::Write;
+
+    let mut text = String::new();
+    for forecast in forecasts {
+        let _ = writeln!(text, "{}", forecast.line);
+    }
+    text
 }
 
 fn lane_state_error(error: std::io::Error) -> String {

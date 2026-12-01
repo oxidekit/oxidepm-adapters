@@ -4,7 +4,7 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,7 @@ use crate::holds::{AppHold, HoldRule, Holds};
 
 const STATE_FILE: &str = "state.json";
 const SCHEMA_VERSION: u64 = 2;
+const DISK_NOTE_INTERVAL: TimeDelta = TimeDelta::seconds(30);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -20,6 +21,8 @@ pub struct State {
     snapshot: Option<Snapshot>,
     #[serde(default, skip_serializing_if = "Holds::is_empty")]
     holds: Holds,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    disk_notes: BTreeMap<String, DateTime<Utc>>,
 }
 
 impl State {
@@ -43,6 +46,7 @@ impl State {
             schema_version: 1,
             snapshot: None,
             holds: Holds::default(),
+            disk_notes: BTreeMap::new(),
         }
     }
 
@@ -89,6 +93,34 @@ impl State {
         let mut next = self.clone();
         next.snapshot = Some(snapshot);
         self.commit(state_dir, next)
+    }
+
+    /// Commit the resource sample and reserve audit notes for new hard floor crossings.
+    pub fn save_sample(
+        &mut self,
+        state_dir: &Path,
+        snapshot: Snapshot,
+        crossings: Vec<String>,
+        now: DateTime<Utc>,
+    ) -> io::Result<Vec<String>> {
+        if crossings.is_empty() {
+            self.save(state_dir, snapshot)?;
+            return Ok(Vec::new());
+        }
+        let mut next = self.clone();
+        next.disk_notes
+            .retain(|_, last| now - *last < DISK_NOTE_INTERVAL);
+        let mut notes = Vec::new();
+        for mount in crossings {
+            if let std::collections::btree_map::Entry::Vacant(entry) = next.disk_notes.entry(mount)
+            {
+                notes.push(format!("mount {} crossed its hard disk floor", entry.key()));
+                entry.insert(now);
+            }
+        }
+        next.snapshot = Some(snapshot);
+        self.commit(state_dir, next)?;
+        Ok(notes)
     }
 
     pub fn add_hold(

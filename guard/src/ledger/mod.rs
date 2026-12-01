@@ -306,18 +306,23 @@ pub fn lower_thread_priority() -> bool {
 
 /// Run the ledger on the calling thread until `stop` is closed. Sleeps `period` between ticks
 /// and publishes the report after each tick that changed something.
-pub fn run(mut ledger: Ledger, period: Duration, stop: Receiver<()>, publish: impl Fn(Report)) {
+pub fn run(
+    mut ledger: Ledger,
+    period: Duration,
+    stop: Receiver<()>,
+    publish: impl Fn(Report, Option<&str>),
+) {
     let lowered = lower_thread_priority();
-    let announce = |ledger: &Ledger| {
+    let announce = |ledger: &Ledger, finished_lane: Option<&str>| {
         let mut report = ledger.report();
         report.priority_lowered = lowered;
-        publish(report);
+        publish(report, finished_lane);
     };
-    announce(&ledger);
+    announce(&ledger, None);
     loop {
         let tick = ledger.tick(Instant::now());
         if tick.lane.is_some() || tick.discovery_finished {
-            announce(&ledger);
+            announce(&ledger, tick.lane.as_deref().filter(|_| tick.finished));
         }
         match stop.recv_timeout(period) {
             Err(RecvTimeoutError::Timeout) => {}

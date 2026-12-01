@@ -11,6 +11,7 @@ use crate::Sampler;
 pub const LOAD_METRICS: [&str; 3] = ["load_1m", "load_5m", "load_15m"];
 pub const RAM_METRIC: &str = "ram_available_bytes";
 pub const SWAP_METRIC: &str = "swap_used_bytes";
+const DISK_METRIC_PREFIX: &str = "disk_free_bytes.";
 
 pub const PRESSURE_METRICS: [(&str, [&str; 2]); 3] = [
     ("cpu", ["psi_cpu_some_avg10", "psi_cpu_full_avg10"]),
@@ -44,7 +45,11 @@ pub enum Reading {
 pub type Sample = BTreeMap<String, Reading>;
 
 pub fn disk_metric(mount: &str) -> String {
-    format!("disk_free_bytes.{mount}")
+    format!("{DISK_METRIC_PREFIX}{mount}")
+}
+
+pub(crate) fn disk_mount(metric: &str) -> Option<&str> {
+    metric.strip_prefix(DISK_METRIC_PREFIX)
 }
 
 pub struct ProcSampler {

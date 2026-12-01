@@ -324,3 +324,182 @@ fn a_ticket_waits_for_the_mount_to_exit_hysteresis() {
         }
     }
 }
+
+#[test]
+fn hard_floor_is_published_and_audited_and_the_series_flushes() {
+    use oxidepm_runtime_testkit::{wait_for, Env};
+    use serde_json::{json, Value};
+
+    fn result(env: &Env, args: &[&str]) -> Value {
+        let call = env.cli(args);
+        assert_eq!(call.code, 0, "{}", call.all());
+        serde_json::from_str::<Value>(&call.stdout).unwrap()["result"].clone()
+    }
+
+    let mut env = Env::bare(&[]);
+    let state_dir = env.adapter_state_dir("guard");
+    let root = state_dir.join("build-root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("artifact"), [0; 4096]).unwrap();
+    install_guard(
+        &mut env,
+        &format!(
+            r#"
+            sample_interval_seconds = 1
+            minimum_dwell_seconds = 1
+            [mounts]
+            scratch = '/proc/meminfo'
+            [floors.disk_free_min_bytes]
+            scratch = 1000
+            [ledger.lanes.work]
+            roots = [{:?}]
+            mount = 'scratch'
+            [slot_rules.build]
+            min_slots = 1
+            max_slots = 1
+            "#,
+            root,
+        ),
+    );
+    let path = state_dir.join("status.v1.json");
+    let published = || -> Value {
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    };
+    assert!(wait_for(15, || published()["metrics"]
+        ["disk_free_bytes.scratch"]["state"]
+        == "freeze"));
+    let public = published();
+    let lane_reason = json!({"work": "disk_hard_floor_scratch"});
+    assert_eq!(
+        public["metrics"]["disk_free_bytes.scratch"]["critical"],
+        true
+    );
+    assert_eq!(public["paused_lanes"], lane_reason);
+    let forecast = &public["forecast"]["scratch"];
+    assert_eq!(forecast["floor_bytes"], 1100);
+    assert_eq!(forecast["hard_floor_bytes"], 1000);
+    assert_eq!(forecast["free_bytes"], 0);
+    assert!(forecast.get("hours_to_floor").unwrap().is_null());
+
+    let held = acquire(&env, "work");
+    assert_eq!(held.code, 10, "{}", held.all());
+    assert!(
+        held.stdout.contains("reason=disk_hard_floor_scratch"),
+        "{}",
+        held.all()
+    );
+
+    let status = result(&env, &["guard", "status", "--json"]);
+    assert_eq!(
+        status["metrics"]["disk_free_bytes.scratch"]["critical"],
+        true
+    );
+    assert_eq!(status["paused_lanes"], lane_reason);
+    assert_eq!(status["forecast"], public["forecast"]);
+    assert_eq!(status["public"]["forecast"], public["forecast"]);
+    let ledger = result(&env, &["guard", "ledger", "--forecast", "--json"]);
+    assert_eq!(ledger["forecast"], public["forecast"]);
+    let explain = env.cli(&["guard", "explain"]);
+    let forecast_text = env.cli(&["guard", "ledger", "--forecast"]);
+    let line = forecast["line"].as_str().unwrap();
+    for call in [explain, forecast_text] {
+        assert_eq!(call.code, 0, "{}", call.all());
+        assert!(
+            call.stdout.lines().any(|text| text == line),
+            "{}",
+            call.all()
+        );
+    }
+
+    let notes = || {
+        fs::read_to_string(env.home.join("audit/audit.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|line| line["adapter"]["name"] == "guard" && line["phase"] == "note")
+            .count()
+    };
+    assert!(wait_for(10, || notes() == 1));
+    assert!(wait_for(10, || published()["written_at"] != public["written_at"]));
+    assert_eq!(notes(), 1);
+
+    assert!(wait_for(10, || {
+        result(&env, &["guard", "ledger", "--lane", "work", "--json"])["lanes"]["work"]["figure"]
+            ["reach"]
+            == "ok"
+    }));
+    let disable = env.cli(&["adapter", "disable", "guard"]);
+    assert_eq!(disable.code, 0, "{}", disable.all());
+    let series_path = state_dir.join("series.json");
+    assert!(wait_for(10, || series_path.is_file()));
+    let saved: Value = serde_json::from_slice(&fs::read(&series_path).unwrap()).unwrap();
+    assert_eq!(saved["mounts"]["scratch"][0][1], 0);
+    assert!(saved["lanes"]["work"][0][1].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn hard_floor_notes_are_spaced_per_mount_across_restart() {
+    use std::time::{Duration, Instant};
+
+    use chrono::{DateTime, TimeDelta};
+    use oxidepm_adapter_guard::config::Config;
+    use oxidepm_adapter_guard::floors::Evaluator;
+    use oxidepm_adapter_guard::state::State;
+
+    let config = Config::parse(LANE_FLOOR).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let wall = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+    let mut state = State::read(dir.path()).unwrap();
+    let mut evaluator = Evaluator::new(&config, state.snapshot(), &At(start)).unwrap();
+    let mut sample = |second, free| {
+        let crossings = evaluator.refresh(&At(start + Duration::from_secs(second)), &Free(free));
+        state
+            .save_sample(
+                dir.path(),
+                evaluator.snapshot(),
+                crossings,
+                wall + TimeDelta::seconds(second as i64),
+            )
+            .unwrap()
+    };
+    let event = ["mount scratch crossed its hard disk floor"];
+    assert!(sample(0, 900).is_empty());
+    assert_eq!(sample(2, 900), event);
+    assert!(sample(4, 900).is_empty());
+    assert!(sample(6, 1100).is_empty());
+    assert!(sample(8, 900).is_empty());
+    assert!(sample(10, 1100).is_empty());
+
+    let mut restored = State::read(dir.path()).unwrap();
+    let mut evaluator = Evaluator::new(
+        &config,
+        restored.snapshot(),
+        &At(start + Duration::from_secs(10)),
+    )
+    .unwrap();
+    let mut sample = |second, free, extra_mount| {
+        let mut crossings =
+            evaluator.refresh(&At(start + Duration::from_secs(second)), &Free(free));
+        if extra_mount {
+            crossings.push("second".into());
+        }
+        restored
+            .save_sample(
+                dir.path(),
+                evaluator.snapshot(),
+                crossings,
+                wall + TimeDelta::seconds(second as i64),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        sample(12, 900, true),
+        ["mount second crossed its hard disk floor"]
+    );
+    assert!(sample(30, 1100, false).is_empty());
+    assert_eq!(sample(32, 900, false), event);
+}

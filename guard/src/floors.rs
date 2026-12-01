@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, ConfigError};
+use crate::ledger::forecast::{DiskFloors, Forecast};
 use crate::sample::{
-    disk_metric, MetricValue, Reading, LOAD_METRICS, PRESSURE_METRICS, RAM_METRIC, SWAP_METRIC,
+    disk_metric, disk_mount, MetricValue, Reading, LOAD_METRICS, PRESSURE_METRICS, RAM_METRIC,
+    SWAP_METRIC,
 };
 use crate::slots::{SlotChange, SlotSnapshot, Slots};
 use crate::{Clock, Sampler};
@@ -53,6 +55,7 @@ pub struct Status {
     pub slots: BTreeMap<String, u32>,
     pub slot_reasons: Vec<SlotChange>,
     pub paused_lanes: BTreeMap<String, String>,
+    pub forecast: BTreeMap<String, Forecast>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -62,6 +65,8 @@ pub struct MetricStatus {
     pub availability: Availability,
     pub sampler_stale: bool,
     pub reason: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub critical: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -146,6 +151,19 @@ pub(crate) struct Rule {
 }
 
 impl Rule {
+    fn disk_floors(self) -> Option<DiskFloors> {
+        let MetricValue::Bytes(soft_bytes) = self.thresholds.warn_enter else {
+            return None;
+        };
+        let MetricValue::Bytes(hard_bytes) = self.thresholds.freeze_enter else {
+            return None;
+        };
+        Some(DiskFloors {
+            soft_bytes,
+            hard_bytes,
+        })
+    }
+
     fn from_limit(kind: MetricKind, limit: MetricValue) -> Self {
         let [warn_exit, warn_enter, freeze_exit] = if kind.below_floor() {
             [120, 110, 105]
@@ -367,6 +385,7 @@ impl Metric {
             availability,
             sampler_stale,
             reason,
+            critical: snapshot.level == Level::Freeze && disk_mount(name).is_some(),
         }
     }
 }
@@ -424,15 +443,23 @@ impl Evaluator {
         })
     }
 
-    pub fn refresh(&mut self, clock: &impl Clock, sampler: &impl Sampler) {
+    /// Update the evaluator and report the mounts that entered their hard floor.
+    pub fn refresh(&mut self, clock: &impl Clock, sampler: &impl Sampler) -> Vec<String> {
         let sample = sampler.sample().ok();
         let now = clock.now();
+        let mut hard_crossings = Vec::new();
         for (name, metric) in &mut self.metrics {
+            let previous_level = metric.snapshot.level;
             metric.update(
                 sample.as_ref().and_then(|data| data.get(name)),
                 now,
                 self.dwell,
             );
+            if previous_level != Level::Freeze && metric.snapshot.level == Level::Freeze {
+                if let Some(mount) = disk_mount(name) {
+                    hard_crossings.push(mount.to_owned());
+                }
+            }
         }
         let desired = self
             .metrics
@@ -470,6 +497,24 @@ impl Evaluator {
         }
         self.slots
             .refresh(self.state, sample.as_ref(), floors_sampled, now);
+        hard_crossings
+    }
+
+    pub fn fresh_disk_readings(&self) -> impl Iterator<Item = (&str, u64, Option<DiskFloors>)> {
+        self.metrics.iter().filter_map(|(name, metric)| {
+            let mount = disk_mount(name)?;
+            let MetricValue::Bytes(free_bytes) = metric.snapshot.value? else {
+                return None;
+            };
+            (metric.snapshot.misses == 0)
+                .then(|| (mount, free_bytes, metric.rule.and_then(Rule::disk_floors)))
+        })
+    }
+
+    pub fn lanes_on_mount<'a>(&'a self, mount: &'a str) -> impl Iterator<Item = &'a str> {
+        self.lane_mounts
+            .iter()
+            .filter_map(move |(lane, mapped)| (mapped == mount).then_some(lane.as_str()))
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -495,6 +540,7 @@ impl Evaluator {
                 .collect(),
             slots: self.slots.counts(),
             slot_reasons: self.slots.history(),
+            forecast: BTreeMap::new(),
             paused_lanes: self
                 .lane_mounts
                 .iter()

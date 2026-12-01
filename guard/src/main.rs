@@ -9,18 +9,21 @@ use std::time::{Duration, Instant};
 
 use admission::{Admission, HoldStatus, Store};
 use async_trait::async_trait;
+use chrono::Utc;
 use gate_service::{GateService, Machine};
-use oxidepm_adapter_guard::config::Config;
+use oxidepm_adapter_guard::config::{Config, ForecastConfig};
 use oxidepm_adapter_guard::floors::Evaluator;
 use oxidepm_adapter_guard::gate::Gate;
+use oxidepm_adapter_guard::ledger::cache::Reach;
+use oxidepm_adapter_guard::ledger::forecast::Series;
 use oxidepm_adapter_guard::ledger::protect::Protection;
 use oxidepm_adapter_guard::ledger::{self, Ledger, Report as LedgerReport};
 use oxidepm_adapter_guard::sample::ProcSampler;
 use oxidepm_adapter_guard::state::State;
 use oxidepm_adapter_guard::Clock;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
-use oxidepm_adapter_sdk::{run_with_host, Exit, Output, Service};
-use tokio::sync::{watch, Notify};
+use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
+use tokio::sync::{mpsc as async_mpsc, watch, Notify};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, MissedTickBehavior};
 
@@ -38,45 +41,131 @@ struct Monitor {
     store: Store,
     status: watch::Sender<Arc<Machine>>,
     writer: watch::Receiver<Option<Arc<File>>>,
+    scans: async_mpsc::UnboundedReceiver<LaneSample>,
+    forecast: ForecastConfig,
+    host: Host,
+}
+
+struct LaneSample {
+    lane: String,
+    at: i64,
+    allocated_bytes: u64,
+}
+
+enum Work {
+    Sample,
+    RecordLane(LaneSample),
 }
 
 impl Monitor {
-    async fn run(mut self, period: Duration) {
+    async fn run(mut self, period: Duration, mut stop: watch::Receiver<bool>) {
         // Keep the directory lock while a blocking sample can still commit state.
-        if self.writer.wait_for(Option::is_some).await.is_err() {
+        let permit = tokio::select! {
+            _ = stop.changed() => return,
+            ready = self.writer.wait_for(Option::is_some) => match ready {
+                Ok(lock) => lock.clone().expect("writer lock"),
+                Err(_) => return,
+            },
+        };
+        let dir = self.store.dir.clone();
+        let config = self.forecast;
+        let Ok(mut series) =
+            task::spawn_blocking(move || Series::load(&dir, config, Utc::now().timestamp())).await
+        else {
             return;
-        }
+        };
         let mut timer = time::interval(period);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            timer.tick().await;
+            let work = tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                _ = timer.tick() => Work::Sample,
+                Some(sample) = self.scans.recv() => Work::RecordLane(sample),
+            };
             // Mount queries and state writes may block. Keep the protocol responsive.
             match task::spawn_blocking(move || {
-                self.evaluator.refresh(&SystemClock, &self.sampler);
-                if let Err(error) = self
-                    .store
-                    .state
-                    .lock()
-                    .unwrap()
-                    .save(&self.store.dir, self.evaluator.snapshot())
-                {
-                    eprintln!("guard: could not save state.json: {error}");
+                let notes = match work {
+                    Work::Sample => self.sample(&mut series),
+                    Work::RecordLane(sample) => {
+                        series.record_lane(&sample.lane, sample.at, sample.allocated_bytes);
+                        Vec::new()
+                    }
+                };
+                if let Err(error) = series.save_if_due(&self.store.dir, Utc::now().timestamp()) {
+                    eprintln!("guard: could not save series.json: {error}");
                 }
-                self.status.send_replace(Arc::new(Machine {
-                    status: self.evaluator.status(),
-                    sampled_at: Some(Instant::now()),
-                }));
-                self
+                (self, series, notes)
             })
             .await
             {
-                Ok(monitor) => self = monitor,
+                Ok((monitor, history, notes)) => {
+                    self = monitor;
+                    series = history;
+                    for note in notes {
+                        let host = self.host.clone();
+                        tokio::spawn(async move {
+                            match time::timeout(Duration::from_secs(2), host.audit_note(note)).await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    eprintln!("guard: could not send disk floor note: {error}")
+                                }
+                                Err(_) => eprintln!("guard: disk floor audit note timed out"),
+                            }
+                        });
+                    }
+                }
                 Err(error) => {
                     eprintln!("guard: sampling stopped: {error}");
                     return;
                 }
             }
         }
+        // The ledger has been told to stop. Include its final completed scan before saving.
+        while let Some(sample) = self.scans.recv().await {
+            series.record_lane(&sample.lane, sample.at, sample.allocated_bytes);
+        }
+        let _ = task::spawn_blocking(move || {
+            let _permit = permit;
+            if let Err(error) = series.flush(&self.store.dir, Utc::now().timestamp()) {
+                eprintln!("guard: could not save series.json: {error}");
+            }
+        })
+        .await;
+    }
+
+    fn sample(&mut self, series: &mut Series) -> Vec<String> {
+        let crossings = self.evaluator.refresh(&SystemClock, &self.sampler);
+        let now = Utc::now();
+        let mut status = self.evaluator.status();
+        for (mount, free_bytes, floors) in self.evaluator.fresh_disk_readings() {
+            series.record_mount(mount, now.timestamp(), free_bytes);
+            if let Some(floors) = floors {
+                let forecast = series.forecast(
+                    mount,
+                    now.timestamp(),
+                    free_bytes,
+                    floors,
+                    self.evaluator.lanes_on_mount(mount),
+                );
+                status.forecast.insert(mount.to_owned(), forecast);
+            }
+        }
+        let saved = self.store.state.lock().unwrap().save_sample(
+            &self.store.dir,
+            self.evaluator.snapshot(),
+            crossings,
+            now,
+        );
+        self.status.send_replace(Arc::new(Machine {
+            status,
+            sampled_at: Some(Instant::now()),
+        }));
+        saved.unwrap_or_else(|error| {
+            eprintln!("guard: could not save state.json: {error}");
+            Vec::new()
+        })
     }
 }
 
@@ -88,7 +177,8 @@ struct Guard {
     status: watch::Receiver<Arc<Machine>>,
     holds: watch::Receiver<HoldStatus>,
     wake: Arc<Notify>,
-    monitor: JoinHandle<()>,
+    monitor: Mutex<Option<JoinHandle<()>>>,
+    monitor_stop: watch::Sender<bool>,
     admission: JoinHandle<()>,
     ledger: watch::Receiver<LedgerReport>,
     ledger_roots: Vec<String>,
@@ -115,9 +205,13 @@ impl Service for Guard {
 
     async fn shutdown(self: Arc<Self>) {
         self.ledger_stop.lock().unwrap().take();
-        self.monitor.abort();
         self.gate_timer.abort();
         self.admission.abort();
+        self.monitor_stop.send_replace(true);
+        let monitor = self.monitor.lock().unwrap().take();
+        if let Some(monitor) = monitor {
+            let _ = monitor.await;
+        }
     }
 }
 
@@ -167,12 +261,17 @@ async fn main() {
             config.gate.job_log_bytes,
         ));
         let (write_permit, writer) = watch::channel(None);
+        let (scan_sender, scans) = async_mpsc::unbounded_channel();
+        let (monitor_stop, stop) = watch::channel(false);
         let monitor = Monitor {
             sampler: ProcSampler::new(std::mem::take(&mut config.mounts)),
             evaluator,
             store: store.clone(),
             status: sender,
             writer: writer.clone(),
+            scans,
+            forecast: config.forecast,
+            host: host.clone(),
         };
         let period = Duration::from_secs(u64::from(config.sample_interval_seconds));
         let hold_period = Duration::from_millis(u64::from(config.hold_sync_interval_ms));
@@ -189,14 +288,33 @@ async fn main() {
         let ledger_enabled = !ledger_roots.is_empty();
         tokio::spawn(async move {
             let mut writer = ledger_writer;
-            if !ledger_enabled || writer.wait_for(Option::is_some).await.is_err() {
+            if !ledger_enabled {
                 return;
             }
+            let permit = match writer.wait_for(Option::is_some).await {
+                Ok(lock) => lock.clone().expect("writer lock"),
+                Err(_) => return,
+            };
             // One dedicated thread, so lowering its priority leaves other work alone.
             let spawned = std::thread::Builder::new()
                 .name("guard-ledger".into())
                 .spawn(move || {
-                    ledger::run(ledger, ledger_period, ledger_stopped, |report| {
+                    let _permit = permit;
+                    ledger::run(ledger, ledger_period, ledger_stopped, |report, finished| {
+                        if let Some(lane) = finished {
+                            let item = &report.lanes[lane];
+                            if !item.orphan {
+                                if let Some(figure) =
+                                    item.figure.as_ref().filter(|fig| fig.reach == Reach::Ok)
+                                {
+                                    let _ = scan_sender.send(LaneSample {
+                                        lane: lane.to_owned(),
+                                        at: figure.scanned_at.timestamp(),
+                                        allocated_bytes: figure.allocated_bytes,
+                                    });
+                                }
+                            }
+                        }
                         ledger_report.send_replace(report);
                     })
                 });
@@ -219,7 +337,8 @@ async fn main() {
             status,
             holds,
             wake,
-            monitor: tokio::spawn(monitor.run(period)),
+            monitor: Mutex::new(Some(tokio::spawn(monitor.run(period, stop)))),
+            monitor_stop,
             admission: tokio::spawn(async move {
                 match admission.acquire_state().await {
                     Ok(Some(lock)) => {

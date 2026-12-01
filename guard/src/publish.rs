@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::floors::{GuardLevel, Level, Status};
 use crate::gate::{Snapshot, Until, Yield};
 use crate::holds::HoldRule;
+use crate::ledger::forecast::Forecast;
 use crate::sample::MetricValue;
 
 /// File name inside the state directory. A breaking change needs a new name.
@@ -44,6 +45,10 @@ pub struct PublicStatus {
     pub gate: PublicGate,
     #[serde(default)]
     pub yields: Vec<PublicYield>,
+    #[serde(default)]
+    pub forecast: BTreeMap<String, Forecast>,
+    #[serde(default)]
+    pub paused_lanes: BTreeMap<String, String>,
 }
 
 /// Slot numbers of one pool. `limit` is the number `guard gate` prints.
@@ -77,6 +82,8 @@ pub struct PublicYield {
 pub struct PublicMetric {
     pub value: Option<MetricValue>,
     pub state: Level,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub critical: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +203,8 @@ impl PublicStatus {
             state: status.state,
             gate: PublicGate::default(),
             yields: Vec::new(),
+            forecast: status.forecast.clone(),
+            paused_lanes: status.paused_lanes.clone(),
             slots: status
                 .slots
                 .iter()
@@ -217,6 +226,7 @@ impl PublicStatus {
                     let metric = PublicMetric {
                         value: metric.value,
                         state: metric.level,
+                        critical: metric.critical,
                     };
                     (name.clone(), metric)
                 })
@@ -397,6 +407,8 @@ mod tests {
             state: GuardLevel::Ok,
             gate: PublicGate::default(),
             yields: Vec::new(),
+            forecast: BTreeMap::new(),
+            paused_lanes: BTreeMap::new(),
             slots: BTreeMap::from([(
                 "build".to_owned(),
                 PoolSlots {
