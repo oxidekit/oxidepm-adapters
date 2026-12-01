@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 856 658" role="img" aria-labelledby="title desc caption">
+<title id="title">OxidePM terminal dashboard</title>
+<desc id="desc"> OxidePM Monitor   Processes  Details  Logs                                           3 apps  3 running
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────
+  Logs - web
+  [2026-12-01 02:15:04.624] Listening on http://127.0.0.1:8080
+  [2026-12-01 02:15:04.808] 127.0.0.1 - - [01/Dec/2026 02:15:04] "GET / HTTP/1.1" 200 -
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────
+ ↑↓ PgUp PgDn scroll   End latest   tab switch   q quit</desc>
+<style>text{font-family:ui-monospace,"DejaVu Sans Mono",monospace;font-size:13px;font-variant-ligatures:none;white-space:pre}.still{display:none}@media(prefers-reduced-motion:reduce){.playback{display:none}.still{display:inline}}</style>
+<rect width="856" height="658" rx="8" fill="#1a2733"/>
+<text x="20" y="23" fill="#e5bd7f" font-weight="700" textLength="120" lengthAdjust="spacingAndGlyphs" xml:space="preserve">OxidePM Monitor</text>
+<text x="156" y="23" fill="#e7e7ea" opacity="0.76" textLength="152" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> Processes  Details</text>
+<rect x="316" y="10" width="48" height="17" fill="#94bce3"/>
+<text x="316" y="23" fill="#1a2733" font-weight="700" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> Logs</text>
+<text x="700" y="23" fill="#e7e7ea" opacity="0.76" textLength="136" lengthAdjust="spacingAndGlyphs" xml:space="preserve">3 apps  3 running</text>
+<text x="20" y="40" fill="#e7e7ea" opacity="0.76" textLength="816" lengthAdjust="spacingAndGlyphs" xml:space="preserve">──────────────────────────────────────────────────────────────────────────────────────────────────────</text>
+<text x="20" y="57" fill="#94bce3" font-weight="700" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> Logs</text>
+<text x="60" y="57" fill="#e7e7ea" font-weight="700" textLength="48" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> - web</text>
+<text x="28" y="74" fill="#e7e7ea" opacity="0.76" textLength="200" lengthAdjust="spacingAndGlyphs" xml:space="preserve">[2026-12-01 02:15:04.624]</text>
+<text x="228" y="74" fill="#e7e7ea" textLength="280" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> Listening on http://127.0.0.1:8080</text>
+<text x="28" y="91" fill="#e7e7ea" opacity="0.76" textLength="200" lengthAdjust="spacingAndGlyphs" xml:space="preserve">[2026-12-01 02:15:04.808]</text>
+<text x="228" y="91" fill="#e7e7ea" textLength="480" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> 127.0.0.1 - - [01/Dec/2026 02:15:04] "GET / HTTP/1.1" 200 -</text>
+<text x="20" y="601" fill="#e7e7ea" opacity="0.76" textLength="816" lengthAdjust="spacingAndGlyphs" xml:space="preserve">──────────────────────────────────────────────────────────────────────────────────────────────────────</text>
+<text x="20" y="618" fill="#94bce3" font-weight="700" textLength="96" lengthAdjust="spacingAndGlyphs" xml:space="preserve">↑↓ PgUp PgDn</text>
+<text x="116" y="618" fill="#e7e7ea" opacity="0.76" textLength="56" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> scroll</text>
+<text x="196" y="618" fill="#94bce3" font-weight="700" textLength="24" lengthAdjust="spacingAndGlyphs" xml:space="preserve">End</text>
+<text x="220" y="618" fill="#e7e7ea" opacity="0.76" textLength="56" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> latest</text>
+<text x="300" y="618" fill="#94bce3" font-weight="700" textLength="24" lengthAdjust="spacingAndGlyphs" xml:space="preserve">tab</text>
+<text x="324" y="618" fill="#e7e7ea" opacity="0.76" textLength="56" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> switch</text>
+<text x="404" y="618" fill="#94bce3" font-weight="700" textLength="8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">q</text>
+<text x="412" y="618" fill="#e7e7ea" opacity="0.76" textLength="40" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> quit</text>
+<a href="https://github.com/oxidekit/oxidepm.com/blob/main/scripts/capture/session.sh"><text id="caption" x="12" y="645" fill="#e7e7ea">Recorded from a real run · Session script</text></a>
+</svg>

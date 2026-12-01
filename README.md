@@ -1,4 +1,52 @@
-# OxidePM adapters
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/logo-dark.svg">
+  <img src="docs/assets/readme/logo-light.svg" alt="OxidePM logo" width="64" height="64">
+</picture>
+
+<h1>OxidePM adapters</h1>
+
+<h3>Separate programs that add runtimes, tooling and integrations to OxidePM.</h3>
+
+<p>OxidePM is a process manager for Linux, written in Rust.</p>
+
+<p>
+  <a href="https://oxidepm.com/">Website</a> &nbsp;·&nbsp;
+  <a href="https://oxidepm.com/docs/">Docs</a> &nbsp;·&nbsp;
+  <a href="https://oxidepm.com/adapters/">Adapter catalogue</a> &nbsp;·&nbsp;
+  <a href="https://github.com/oxidekit/oxidepm">OxidePM core</a> &nbsp;·&nbsp;
+  <a href="https://github.com/oxidekit/oxidepm/blob/prod/SECURITY.md">Security</a>
+</p>
+
+<p>
+  <a href="https://github.com/oxidekit/oxidepm/releases/latest"><img alt="Latest stable OxidePM release" src="https://img.shields.io/github/v/release/oxidekit/oxidepm?label=OxidePM"></a>
+  <a href="https://github.com/oxidekit/oxidepm/releases"><img alt="Latest OxidePM pre-release" src="https://img.shields.io/github/v/release/oxidekit/oxidepm?include_prereleases&label=pre-release"></a>
+  <a href="https://github.com/oxidekit/oxidepm-adapters/actions/workflows/ci.yml"><img alt="CI status" src="https://img.shields.io/github/actions/workflow/status/oxidekit/oxidepm-adapters/ci.yml?branch=main&label=CI"></a>
+  <img alt="Licence: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue">
+  <img alt="Linux x86_64 and aarch64" src="https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64-informational">
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/tui-dark.svg">
+  <img src="docs/assets/readme/tui-light.svg" alt="The ui-tui adapter: the OxidePM Monitor dashboard showing the log of an app" width="720">
+</picture>
+
+<sub>The terminal dashboard of the <code>ui-tui</code> adapter, recorded from a 0.5.0-rc.4 development build (commit 20ac3b6), which is not released yet. The 0.4.0 release prints plainer output.</sub>
+
+</div>
+
+<p align="center">
+  <a href="#released-and-bundled-adapters">Released adapters</a> ·
+  <a href="#preview-adapters">Preview adapters</a> ·
+  <a href="#tests">Tests</a> ·
+  <a href="#the-notifier">Notifier</a> ·
+  <a href="#the-prometheus-exporter">Prometheus exporter</a> ·
+  <a href="#the-web-api">Web API</a> ·
+  <a href="#the-terminal-dashboard">Dashboard</a> ·
+  <a href="#the-runtime-adapters">Runtimes</a> ·
+  <a href="#release-bundles">Release bundles</a>
+</p>
 
 OxidePM adapters are separate programs that `oxidepmd` starts, supervises and talks to over the
 adapter protocol (JSON lines on stdin and stdout). OxidePM runs on Linux only (x86_64 and aarch64, glibc).
@@ -55,7 +103,8 @@ accept it; this table summarises each manifest.
 
 `runs` and `unreal` start programs and read widely, so read their grants carefully before you enable them.
 
-### Try a preview adapter from source
+<details>
+<summary><b>Try a preview adapter from source</b></summary>
 
 You need the core repository checked out next to this one as `../oxidepm`. `sentinel`, `ledger`
 and `runs` declare a minimum daemon of 0.5.0-rc.4, which is on the `prod` branch of the core repository
@@ -79,6 +128,8 @@ Take the digest from `target/guard-bundle/SHA256SUMS` and the fingerprint from t
 read an optional `config.toml` from their state directory, so write it before you enable them.
 Use `aarch64-unknown-linux-gnu` for an ARM64 host. Use a throwaway `OXIDEPM_HOME` while you try them.
 
+</details>
+
 ## Tests
 
 `cargo test` runs the unit tests and the integration tests. The integration tests build and start
@@ -88,6 +139,9 @@ checkout), package and import adapters from release-style bundles or by their pi
 enable them, and drive them with the daemon's own lifecycle events. Every test uses a private home.
 
 ## The notifier
+
+<details>
+<summary>Configuration for Telegram, Discord, Slack and webhook notifications</summary>
 
 Import and enable it with `oxidepm adapter import --bundled notifier --enable`. Its configuration is
 `config.toml` in its state directory (`oxidepm notify status` prints the path):
@@ -115,7 +169,12 @@ secret = "..."   # signs every request: X-OxidePM-Timestamp and X-OxidePM-Signat
 A file that does not parse is an error that `oxidepm notify status` shows; it is never replaced, and
 nothing is sent until it is fixed. The file is read again when it changes.
 
+</details>
+
 ## The Prometheus exporter
+
+<details>
+<summary>Scrape configuration, metrics and access rules</summary>
 
 `exporter-prometheus` is a service with read access to the daemon. It listens on `127.0.0.1:9616`
 and, on each scrape, asks the daemon for the status of the apps (`host.request` `Status`; at most
@@ -154,7 +213,12 @@ key = "at least 16 characters"  # required for any address that is not loopback
 * The sandbox lets the adapter bind the ports its manifest lists (`network.listen`), which is `9616`
   as shipped. Another port needs a build whose manifest lists it, and a new consent at `enable`.
 
+</details>
+
 ## The web API
+
+<details>
+<summary>Keys, scope, rate limits and configuration</summary>
 
 `ui-web` is a service with the `lifecycle` level and the scope `opted-in`. It listens on
 `127.0.0.1:9615` and answers REST and WebSocket requests by asking the daemon (`host.request`) as the
@@ -202,7 +266,12 @@ allowed_hosts = ["pm.example.org"]  # optional: names a proxy forwards in the Ho
 shipped adapter never has it; an adapter build whose manifest asks for `admin` and an interactive
 terminal at `enable` is the way to give it.
 
+</details>
+
 ## The terminal dashboard
+
+<details>
+<summary>How the dashboard runs and its keys</summary>
 
 `oxidepm monit` is a session verb of the `ui-tui` adapter. Import and enable it with
 `oxidepm adapter import --bundled ui-tui --enable`.
@@ -226,7 +295,12 @@ cursor, input mode) when the dashboard ends, fails or panics.
 
 It needs a terminal for both input and output and takes no arguments.
 
+</details>
+
 ## The runtime adapters
+
+<details>
+<summary>runtime-node, runtime-python, runtime-go and runtime-rust</summary>
 
 A runtime adapter tells the daemon what to run for an app whose `runtime` it provides. It returns
 data: the steps to run before the app starts (`runtime.prepare`), and the program, arguments and
@@ -283,7 +357,12 @@ in `logs/<name>-build.log` and the last lines in the error.
   refused, because the question to cargo is asked without the app's environment; use the
   configuration file.
 
+</details>
+
 ## Development and deployment adapters
+
+<details>
+<summary>watch, check, init, git-start and deploy</summary>
 
 Import and enable each adapter as needed, for example
 `oxidepm adapter import --bundled watch --enable`.
@@ -309,7 +388,12 @@ Import and enable each adapter as needed, for example
   executable. Restart failures exit with status 3. Both verbs support `--dry-run`.
   The daemon may pass an agent socket through `SSH_AUTH_SOCK` on Linux with Landlock ABI 9 or later.
 
+</details>
+
 ## Release bundles
+
+<details>
+<summary>Bundle tool, tags and importing an adapter built from source</summary>
 
 OxidePM release archives carry the thirteen released adapters under `share/oxidepm/adapters`.
 The previews (`guard`, `sentinel`, `ledger`, `runs`, `unreal`) and the `explainer` library are not part of them.
@@ -346,6 +430,8 @@ oxidepm adapter import ./target/watch-bundle/watch-0.5.0-rc.3.tar.gz --sha256 <d
 The bundle builder takes a catalog URL even for archives you import locally.
 The archives are the same bytes for the same inputs. The sequence number of an index must be higher
 than that of the last one published, and the index is valid for 90 days (`--valid-days`).
+
+</details>
 
 ## License
 
