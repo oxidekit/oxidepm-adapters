@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::roots::{lock, read_json, MANIFEST_LOCK};
 use super::rows::{valid_hash, Row};
 
-const LIMIT: usize = 20_000;
+pub(super) const MAX_ROWS: usize = 20_000;
 const HEAD: &str = "manifest.head";
 const MAX_LINE: usize = 64 * 1024;
 
@@ -19,6 +19,16 @@ pub(super) enum Op {
     Add,
     Update,
     Remove,
+}
+
+impl Op {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Update => "update",
+            Self::Remove => "remove",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -59,8 +69,10 @@ impl Snapshot {
         let current = self.rows.get(&entry.path);
         match entry.op {
             Op::Add if current.is_none() => {
-                if self.rows.len() == LIMIT {
-                    return Err(invalid(format!("the manifest holds at most {LIMIT} rows")));
+                if self.rows.len() == MAX_ROWS {
+                    return Err(invalid(format!(
+                        "the manifest holds at most {MAX_ROWS} rows"
+                    )));
                 }
                 self.rows.insert(entry.path, entry.row);
             }
@@ -155,6 +167,9 @@ fn replay(dir: &PrivateDir, write: bool) -> io::Result<Snapshot> {
     })?;
     if snapshot.head.records < saved.records {
         return Err(journal.bad_line(snapshot.head.records + 1, "record is missing"));
+    }
+    if !suffix.is_empty() && snapshot.head.records <= saved.records {
+        return Err(journal.bad_line(snapshot.head.records, "committed record is incomplete"));
     }
     if snapshot.head.records > saved.records {
         journal.append(&suffix)?;

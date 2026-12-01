@@ -1,23 +1,31 @@
 //! Named roots and the artifact manifest.
 
+mod add;
+mod hash_file;
 mod roots;
 mod rows;
 mod store;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use oxidepm_adapter_ledger::files::PrivateDir;
 use oxidepm_adapter_ledger::journal::hash;
 use oxidepm_adapter_proto::messages::ActorView;
-use serde_json::json;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
 
 use crate::protect::{self, require_human, usage, Reply};
 use store::Manifest;
 
+// Leave room for the result envelope and cursor in a protocol frame.
+const RESULT_ITEMS_BYTES: usize = 192 * 1024;
+
 const HELP: &str = "Usage: oxidepm artifacts COMMAND\n\
     root add NAME\n\
     root list\n\
+    add --root NAME PATH... [--kind K] [--lane L] [--class C] [--proof P] [--protected] [--note TEXT] [--update]\n\
     head --root NAME\n";
 
 pub fn execute(
@@ -40,6 +48,14 @@ pub fn execute(
             roots::add(state, cwd, name, dry_run)
         }
         ["root", "list"] => roots::list(state),
+        ["add", rest @ ..] => {
+            let args = Arguments::parse(
+                rest,
+                &["--kind", "--lane", "--class", "--proof", "--note"],
+                &["--protected", "--update"],
+            )?;
+            add::execute(CommandContext::new(state, cwd, args, dry_run)?, actor)
+        }
         ["head", rest @ ..] => {
             let args = Arguments::parse(rest, &[], &[])?;
             if !args.paths.is_empty() {
@@ -61,6 +77,30 @@ pub fn execute(
             ))
         }
         _ => Err(usage(HELP)),
+    }
+}
+
+struct CommandContext<'a> {
+    args: Arguments<'a>,
+    name: &'a str,
+    root: PathBuf,
+    relative_cwd: PathBuf,
+    dir: PrivateDir,
+    dry_run: bool,
+}
+
+impl<'a> CommandContext<'a> {
+    fn new(state: &Path, cwd: &Path, args: Arguments<'a>, dry_run: bool) -> io::Result<Self> {
+        let name = args.root()?;
+        let (root, relative_cwd, dir) = roots::select(state, cwd, name)?;
+        Ok(Self {
+            args,
+            name,
+            root,
+            relative_cwd,
+            dir,
+            dry_run,
+        })
     }
 }
 
@@ -101,6 +141,19 @@ impl<'a> Arguments<'a> {
 
     fn value(&self, flag: &str) -> Option<&'a str> {
         self.options.get(flag).copied().flatten()
+    }
+
+    fn flag(&self, flag: &str) -> bool {
+        self.options.contains_key(flag)
+    }
+
+    fn parse_value<T: DeserializeOwned>(&self, flag: &str) -> io::Result<Option<T>> {
+        self.value(flag)
+            .map(|value| {
+                serde_json::from_value(Value::String(value.into()))
+                    .map_err(|_| usage(format!("invalid value {value:?} for {flag}")))
+            })
+            .transpose()
     }
 
     fn root(&self) -> io::Result<&'a str> {

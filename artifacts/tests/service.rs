@@ -124,3 +124,50 @@ fn the_agent_socket_cannot_add_a_rule() {
     let listed = result(invoke(&env, &[], &["protect", "list"]));
     assert_eq!(listed["rules"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn a_relayed_add_hashes_a_file_under_the_working_directory_grant() {
+    let Some(env) = setup() else { return };
+    fs::write(env.project().join("build.log"), b"abc").unwrap();
+    let bound = result(invoke(&env, &[], &["root", "add", "project"]));
+    assert_eq!(bound["root"]["path"], env.project().to_str().unwrap());
+    let added = result(invoke(
+        &env,
+        &[],
+        &[
+            "add",
+            "--root",
+            "project",
+            "build.log",
+            "--proof",
+            "owner-seen",
+        ],
+    ));
+    assert_eq!(added["changes"][0]["path"], "build.log");
+    assert_eq!(
+        added["changes"][0]["sha256"],
+        oxidepm_adapter_ledger::journal::hash(b"abc")
+    );
+}
+
+#[test]
+fn the_agent_socket_cannot_set_a_human_proof_class() {
+    let Some(env) = setup() else { return };
+    result(invoke(&env, &[], &["root", "add", "project"]));
+    fs::write(env.project().join("build.log"), b"abc").unwrap();
+    for proof in ["player-seen", "owner-seen"] {
+        let refused = agent_rpc(
+            &env,
+            json!({
+                "type": "adapter", "op": "invoke", "verb": "artifacts",
+                "cwd": env.project(),
+                "argv": ["add", "--root", "project", "--proof", proof, "build.log"],
+            }),
+        );
+        assert_eq!(refused["code"], "E_POLICY_DENIED", "{refused}");
+    }
+    assert_eq!(
+        result(invoke(&env, &[], &["head", "--root", "project"]))["records"],
+        0
+    );
+}

@@ -163,3 +163,213 @@ fn chain_refuses_an_oversized_record() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(error.to_string(), "manifest line 1: record too large");
 }
+
+#[test]
+fn add_hashes_from_the_working_directory_and_records_root_relative_paths() {
+    let fx = Fixture::new();
+    fx.bind();
+    let cwd = fx.root.join("logs");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("run.log"), b"abc").unwrap();
+    let added = fx
+        .invoke(
+            &cwd,
+            "human",
+            false,
+            &["add", "--root", "project", "./run.log", "--kind", "log"],
+        )
+        .unwrap();
+    assert_eq!(added.data["changes"][0]["path"], "logs/run.log");
+    assert_eq!(
+        added.data["changes"][0]["sha256"],
+        oxidepm_adapter_ledger::journal::hash(b"abc")
+    );
+    assert_eq!(added.data["changes"][0]["size"], 3);
+    assert_eq!(
+        fx.run(&["head", "--root", "project"]).unwrap().data["records"],
+        1
+    );
+}
+
+#[test]
+fn add_previews_and_requires_an_explicit_update_for_changed_bytes() {
+    let fx = Fixture::new();
+    fx.bind();
+    let path = fx.root.join("file");
+    fs::write(&path, b"one").unwrap();
+    let args = ["add", "--root", "project", "file"];
+    let preview = fx.invoke(&fx.root, "human", true, &args).unwrap();
+    assert_eq!(preview.data["dry_run"], true);
+    assert_eq!(preview.data["changes"][0]["op"], "add");
+    assert!(!fx.state.join("manifests/project/manifest.jsonl").exists());
+    fx.run(&args).unwrap();
+    assert_eq!(fx.run(&args).unwrap().data["changes"][0]["op"], "unchanged");
+    fs::write(&path, b"two").unwrap();
+    assert!(fx.run(&args).unwrap_err().to_string().contains("--update"));
+    let update = fx
+        .run(&["add", "--root", "project", "--update", "file"])
+        .unwrap();
+    assert_eq!(update.data["changes"][0]["op"], "update");
+    assert_eq!(
+        fx.run(&["head", "--root", "project"]).unwrap().data["records"],
+        2
+    );
+}
+
+#[test]
+fn add_refuses_invalid_paths_and_nonregular_files_without_recording_any_row() {
+    let fx = Fixture::new();
+    fx.bind();
+    let outside = fx.dir.path().join("outside");
+    fs::write(&outside, b"outside").unwrap();
+    fs::write(fx.root.join("file"), b"inside").unwrap();
+    fs::create_dir(fx.root.join("directory")).unwrap();
+    symlink(&outside, fx.root.join("shortcut")).unwrap();
+    symlink(fx.dir.path(), fx.root.join("parent")).unwrap();
+    let fifo = fx.root.join("pipe");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR,
+        0,
+    )
+    .unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(fx.root.join("socket")).unwrap();
+    for path in [
+        "../outside",
+        outside.to_str().unwrap(),
+        "",
+        "file/",
+        "a//b",
+        "shortcut",
+        "parent/outside",
+        "directory",
+        "pipe",
+        "socket",
+    ] {
+        let error = fx
+            .run(&["add", "--root", "project", "file", path])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("a path must")
+                || error.to_string().contains("not a regular file"),
+            "{path:?}: {error}"
+        );
+    }
+    assert!(!fx.state.join("manifests/project/manifest.jsonl").exists());
+}
+
+#[test]
+fn add_enforces_path_count_and_length_limits() {
+    let fx = Fixture::new();
+    fx.bind();
+    let args = ["add", "--root", "project"]
+        .into_iter()
+        .chain(["file"; 65])
+        .collect::<Vec<_>>();
+    let error = fx.run(&args).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("64 paths"), "{error}");
+    let error = fx
+        .run(&["add", "--root", "project", &"x".repeat(1025)])
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("1024 bytes"), "{error}");
+}
+
+#[test]
+fn add_requires_a_human_for_seen_proof_classes() {
+    let fx = Fixture::new();
+    fx.bind();
+    fs::write(fx.root.join("file"), b"abc").unwrap();
+    for class in ["player-seen", "owner-seen"] {
+        let args = ["add", "--root", "project", "--proof", class, "file"];
+        assert_eq!(
+            fx.invoke(&fx.root, "ai", false, &args).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    let machine = fx
+        .invoke(
+            &fx.root,
+            "ai",
+            false,
+            &["add", "--root", "project", "--proof", "unit", "file"],
+        )
+        .unwrap();
+    assert_eq!(machine.data["changes"][0]["op"], "add");
+}
+
+#[test]
+fn add_reports_where_the_hashing_limit_stopped_the_call() {
+    let fx = Fixture::new();
+    fx.bind();
+    fs::write(fx.root.join("small"), b"abc").unwrap();
+    let large = fs::File::create(fx.root.join("large")).unwrap();
+    large.set_len(16 * 1024 * 1024 * 1024).unwrap();
+    let reply = fx
+        .run(&["add", "--root", "project", "small", "large"])
+        .unwrap();
+    assert_ne!(reply.exit_code, 0);
+    assert_eq!(reply.data["bytes_hashed"], 3);
+    assert_eq!(reply.data["next_path"], "large");
+    assert!(reply.text.contains("16 GiB"));
+    assert_eq!(
+        fx.run(&["head", "--root", "project"]).unwrap().data["records"],
+        1
+    );
+}
+
+#[test]
+fn concurrent_writers_record_all_adds_in_one_chain() {
+    let fx = Fixture::new();
+    fx.bind();
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for worker in 0..8 {
+            let (fx, barrier) = (&fx, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for item in 0..8 {
+                    let name = format!("file-{worker}-{item}");
+                    fs::write(fx.root.join(&name), name.as_bytes()).unwrap();
+                    fx.run(&["add", "--root", "project", &name]).unwrap();
+                }
+            });
+        }
+    });
+    let head = fx.run(&["head", "--root", "project"]).unwrap();
+    assert_eq!(head.data["records"], 64);
+}
+
+#[test]
+fn random_paths_never_record_a_file_outside_the_root() {
+    let fx = Fixture::new();
+    fx.bind();
+    fs::write(fx.dir.path().join("a"), b"outside").unwrap();
+    fs::write(fx.root.join("a"), b"inside").unwrap();
+    symlink(fx.dir.path(), fx.root.join("s")).unwrap();
+    let expected = oxidepm_adapter_ledger::journal::hash(b"inside");
+    let alphabet = ['a', 's', '/', '.', '-', '\\', '\0', '\n', 'é'];
+    let mut seed = 43937u64;
+    let mut successes = 0;
+    for index in 0..1000 {
+        let mut path = String::new();
+        let width = index % 17;
+        for _ in 0..width {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            path.push(alphabet[(seed >> 32) as usize % alphabet.len()]);
+        }
+        if let Ok(reply) = fx.run(&["add", "--root", "project", "--", &path]) {
+            assert_eq!(reply.data["changes"][0]["path"], "a", "{path:?}");
+            assert_eq!(reply.data["changes"][0]["sha256"], expected, "{path:?}");
+            successes += 1;
+        }
+    }
+    assert!(successes > 0);
+    assert_eq!(
+        fx.run(&["head", "--root", "project"]).unwrap().data["records"],
+        1
+    );
+}
