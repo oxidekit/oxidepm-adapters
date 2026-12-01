@@ -2,6 +2,8 @@
 
 The web adapter exposes process status and lifecycle controls over HTTP and streams lifecycle events over WebSocket. The listener checks the Host and Origin headers. Supply its configured access key with the `X-API-Key` header for authenticated HTTP routes.
 
+See the [view API reference](docs/VIEW-API.md) for the read routes, source formats, and limits.
+
 ## Lanes
 
 Use `GET /api/lanes` or `oxidepm web lanes` to see registered apps and lane runner records together. The HTTP route requires the web access key and an allowed Host. The command prints one line per lane with its name, state, agent, and wait reason. With `oxidepm web lanes --json`, the CLI puts the HTTP document in its standard `result` field. If the document exceeds the command's relay limit, retrieve it through the HTTP route.
@@ -78,9 +80,9 @@ Write sources under `$OXIDEPM_HOME/adapters/state/ui-web/sources/`, using
 | `sources.items` | `items.json` |
 | `sources.questions` | `questions.jsonl` |
 
-The machine and agent routes use the first two files. In `config.toml`, each
-source defaults to a 120-second freshness limit and accepts 10 to 86400
-seconds. For example, configure the machine source as follows.
+In `config.toml`, each source defaults to a 120-second freshness limit and
+accepts 10 to 86400 seconds. For example, configure the machine source as
+follows.
 
 ```toml
 [sources.machine]
@@ -92,14 +94,9 @@ limit, `stale_since` is the file's modification time in RFC 3339. It is null
 for fresh or unavailable files. Source errors are reported in the JSON
 response with HTTP 200.
 
-The reader accepts regular files owned by the adapter user that are writable
-only by the owner. It rejects symbolic links and files over 256 KiB or with
-more than eight levels of objects or arrays per JSON value. It limits text
-values to 2 KiB, removes control characters, and drops fields with
-secret-related names at every depth. Keep credentials out of source values.
-Writers should create the `sources` directory with mode `0700` and publish
-each file by renaming a complete temporary file with mode `0600` in that
-directory.
+Keep credentials out of source values. The
+[view API reference](docs/VIEW-API.md#source-files) lists file permissions,
+size limits, and writer contracts.
 
 ## Feeders
 
@@ -117,3 +114,13 @@ argument, for example `-- 30`. The default is 15 seconds. The feeder
 replaces `machine.json` atomically after a successful Guard call. It leaves
 the last file and its modification time in place on failure so the API can
 report its age. The script exits with status 1 after three consecutive failures.
+
+The Sentinel feeder needs an enabled Sentinel adapter and the same CLI
+and `jq` tools.
+
+```sh
+oxidepm start feeders/feed-sentinel.sh --name view-feed-sentinel
+```
+
+It publishes `items.json` every 10 seconds by default and uses the same
+failure handling as the Guard feeder.
