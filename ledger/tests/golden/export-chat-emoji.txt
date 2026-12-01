@@ -1,0 +1,4 @@
+release: 56% (road 2)
+beta 🟡🟡🟡⚪⚪⚪⚪⚪⚪⚪ running [Build] Publish the packages — Packages for both architectures
+gamma 🟢🟢🟢🟢🟢🟢🟢🟢🟢🟢 done [Build] Update the release notes
+alpha ⚪⚪⚪⚪⚪⚪⚪⚪⚪⚪ open [Verify] Check the release [stale]

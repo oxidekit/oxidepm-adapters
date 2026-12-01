@@ -5,13 +5,13 @@ use std::path::Path;
 use oxidepm_adapter_ledger::decisions::{no_decision, number_arg, DecisionStatus, DecisionView};
 use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceLink};
 use oxidepm_adapter_ledger::lint::removed_decisions;
+use oxidepm_adapter_ledger::paging::page;
 use oxidepm_adapter_ledger::roads::RoadRequest;
 use oxidepm_adapter_ledger::stage::StageApprovals;
 use oxidepm_adapter_ledger::stale;
 use oxidepm_adapter_ledger::{Change, Operation, RowState, Store};
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams};
 use oxidepm_adapter_sdk::Host;
-use serde::Serialize;
 use serde_json::{json, Value};
 
 const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
@@ -32,10 +32,6 @@ const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     decision supersede NAME NUMBER SUCCESSOR\n\
     decision import NAME [--] MARKDOWN_TEXT\n\
     lint NAME --decisions [--after NUMBER] [--] BRIEF_TEXT\n";
-
-// Leave room for the response envelope under the adapter protocol's frame limit.
-const PAGE_BYTES: usize = 192 * 1024;
-const PAGE_ITEMS: usize = 100;
 
 pub struct Reply {
     pub text: String,
@@ -540,19 +536,6 @@ fn write_evidence(text: &mut String, link: &EvidenceLink) {
         write!(text, " ({})", verification.as_str()).expect("write to string");
     }
     text.push('\n');
-}
-
-fn page<T: Serialize>(values: impl Iterator<Item = T>) -> io::Result<(Vec<T>, bool)> {
-    let mut page = Vec::new();
-    let mut bytes = 0;
-    for value in values {
-        bytes += serde_json::to_vec(&value)?.len() + 1;
-        if page.len() == PAGE_ITEMS || bytes > PAGE_BYTES {
-            return Ok((page, true));
-        }
-        page.push(value);
-    }
-    Ok((page, false))
 }
 
 fn operation(op: Operation) -> &'static str {

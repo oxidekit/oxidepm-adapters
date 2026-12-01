@@ -1,0 +1,9 @@
+# release: 56% (road 2)
+
+Road jump: 71% → 43% (The scope was redrawn)
+
+| ID | Title | Stage | State | Dots | Progress |
+| --- | --- | --- | --- | --- | --- |
+| beta | Publish the packages — Packages for both architectures | Build | running | ●●●○○○○○○○ | 30% |
+| gamma | Update the release notes | Build | done | ●●●●●●●●●● | 100% |
+| alpha | Check the release [stale] | Verify | open | ○○○○○○○○○○ | 0% |

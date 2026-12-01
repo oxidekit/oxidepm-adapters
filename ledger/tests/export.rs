@@ -246,3 +246,282 @@ fn check_schema_fields(root: &Value, schema: &Value, data: &Value) {
         }
     }
 }
+
+#[test]
+fn formats_match_their_goldens_and_hide_private_values() {
+    use oxidepm_adapter_ledger::export::{bar, chat, json, markdown};
+
+    let ledger = example();
+    let view = public_export(&ledger, NOW);
+    let selection = view.select(None, None).unwrap();
+    for (output, golden) in [
+        (
+            json(&view).unwrap(),
+            include_str!("golden/export-json.json"),
+        ),
+        (markdown(&selection), include_str!("golden/export-md.txt")),
+        (
+            bar(&selection).unwrap(),
+            include_str!("golden/export-bar.json"),
+        ),
+        (
+            chat(&selection, false),
+            include_str!("golden/export-chat.txt"),
+        ),
+        (
+            chat(&selection, true),
+            include_str!("golden/export-chat-emoji.txt"),
+        ),
+    ] {
+        assert!(!output.contains(CANARY));
+        assert_eq!(output, golden);
+    }
+}
+
+#[test]
+fn text_formats_escape_controls_and_preserve_character_boundaries() {
+    use oxidepm_adapter_ledger::export::{bar, chat, json, markdown};
+
+    let mut ledger = example();
+    let row = ledger.snapshot.rows.get_mut("beta").unwrap();
+    row.title = format!("line\n\u{1b}[31m\u{85} | <b> {}", "🦀".repeat(5_000));
+    row.detail_public = "é".repeat(400);
+    row.stage = "Build\tBreak".into();
+    let view = public_export(&ledger, NOW);
+    let selection = view.select(None, None).unwrap();
+    let chat = chat(&selection, false);
+    let md = markdown(&selection);
+    let bar: Value = serde_json::from_str(&bar(&selection).unwrap()).unwrap();
+    for format in [&chat, &md, bar["tooltip"].as_str().unwrap()] {
+        assert!(format.contains("line\\n\\u{1b}"));
+        assert!(format.contains("\\u{85}"));
+        assert!(format.contains(&format!("{}…", "é".repeat(299))));
+        assert!(format.contains("🦀…"));
+        assert!(!format.contains(&"🦀".repeat(100)));
+        assert!(!format.contains('\u{1b}'));
+        assert!(!format.contains('\u{85}'));
+        assert!(!format.contains('\t'));
+    }
+    assert!(md.contains(r"\| \<b\>"));
+    let output = json(&view).unwrap();
+    assert_eq!(output.lines().count(), 1);
+    assert!(!output.contains('\u{85}'));
+    let data: Value = serde_json::from_str(&output).unwrap();
+    let row = &ledger.snapshot.rows["beta"];
+    assert_eq!(data["rows"][1]["title"], row.title);
+    assert_eq!(data["rows"][1]["detail_public"], row.detail_public);
+}
+
+#[test]
+fn bar_classes_follow_staleness_and_the_jump_clock() {
+    use oxidepm_adapter_ledger::export::bar;
+
+    let mut ledger = example();
+    let at = NOW - 3_600_000;
+    let class = |ledger: &Ledger, now| {
+        let view = public_export(ledger, now);
+        let output = bar(&view.select(None, None).unwrap()).unwrap();
+        let value: Value = serde_json::from_str(&output).unwrap();
+        value["class"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(class(&ledger, at - 1), "warn");
+    assert_eq!(class(&ledger, at), "crit");
+    assert_eq!(class(&ledger, at + DAY - 1), "crit");
+    assert_eq!(class(&ledger, at + DAY), "warn");
+
+    let road = ledger
+        .records
+        .iter_mut()
+        .find_map(|record| record.entry.road.as_mut())
+        .unwrap();
+    road.before_percent = 52;
+    assert_eq!(class(&ledger, at), "warn");
+    let road = ledger
+        .records
+        .iter_mut()
+        .find_map(|record| record.entry.road.as_mut())
+        .unwrap();
+    road.before_percent = 53;
+    assert_eq!(class(&ledger, at), "crit");
+
+    ledger
+        .snapshot
+        .rows
+        .get_mut("alpha")
+        .unwrap()
+        .stale_after_days = Some(30);
+    assert_eq!(class(&ledger, at + DAY), "ok");
+    ledger.snapshot.rows.clear();
+    assert_eq!(class(&ledger, NOW), "idle");
+}
+
+#[test]
+fn pages_preserve_stage_order_and_keep_each_row_once() {
+    use oxidepm_adapter_ledger::export::json;
+
+    let ledger = rows(500, false);
+    let mut after = None;
+    let mut ids = Vec::new();
+    let mut page_sizes = Vec::new();
+    loop {
+        let view = public_export(&ledger, NOW);
+        let page = view.select(None, after.as_deref()).unwrap().page().unwrap();
+        let output = json(&page).unwrap();
+        assert!(output.len() <= 192 * 1024);
+        assert!(!output.contains(CANARY));
+        let data: Value = serde_json::from_str(&output).unwrap();
+        let page = data["rows"].as_array().unwrap();
+        page_sizes.push(page.len());
+        ids.extend(
+            page.iter()
+                .map(|row| row["id"].as_str().unwrap().to_owned()),
+        );
+        after = data["next_after"].as_str().map(str::to_owned);
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(page_sizes, [100; 5]);
+    let mut expected: Vec<_> = ledger.snapshot.rows.values().collect();
+    expected.sort_unstable_by_key(|row| (&row.stage, &row.id));
+    assert_eq!(
+        ids,
+        expected
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    let view = public_export(&ledger, NOW);
+    assert!(view.select(Some("stage1"), Some("row0000")).is_err());
+    let selection = view.select(Some("stage1"), Some("row0001")).unwrap();
+    let page = selection.page().unwrap();
+    let data = serde_json::to_value(page).unwrap();
+    assert_eq!(data["rows"][0]["id"], "row0004");
+    assert!(data["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["stage"] == "stage1"));
+}
+
+#[test]
+fn exports_stay_below_the_frame_limit_and_report_omitted_rows() {
+    use oxidepm_adapter_ledger::export::{bar, chat, json, markdown};
+    use oxidepm_adapter_proto::limits::Limits;
+
+    let ledger = rows(500, true);
+    let view = public_export(&ledger, NOW);
+    let selection = view.select(None, None).unwrap();
+    for output in [
+        markdown(&selection),
+        chat(&selection, false),
+        chat(&selection, true),
+    ] {
+        assert!(output.len() <= Limits::PROTOCOL_1.invoke_output_frame);
+        assert!(output.ends_with("+440 more rows\n"));
+        assert!(!output.contains(CANARY));
+    }
+    let widget: Value = serde_json::from_str(&bar(&selection).unwrap()).unwrap();
+    let tooltip = widget["tooltip"].as_str().unwrap();
+    assert!(tooltip.chars().count() <= 1024);
+    let shown = tooltip.lines().count() - 2;
+    assert!((1..=60).contains(&shown));
+    assert!(tooltip.ends_with(&format!("+{} more rows", 500 - shown)));
+    assert!(!tooltip.contains(CANARY));
+
+    let mut count = 0;
+    let mut cursor = None;
+    loop {
+        let selection = view.select(None, cursor.as_deref()).unwrap();
+        let page = selection.page().unwrap();
+        let text = json(&page).unwrap();
+        assert!(text.len() <= Limits::PROTOCOL_1.invoke_output_frame);
+        assert!(!text.contains(CANARY));
+        let data: Value = serde_json::from_str(&text).unwrap();
+        let page_size = data["rows"].as_array().unwrap().len();
+        assert!((1..100).contains(&page_size));
+        count += page_size;
+        cursor = data["next_after"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(count, 500);
+}
+
+#[test]
+fn deterministic_rows_keep_exports_bounded_and_private() {
+    use oxidepm_adapter_ledger::export::{bar, chat, json, markdown};
+    use oxidepm_adapter_proto::limits::Limits;
+
+    let mut ledger = rows(1_000, false);
+    let mut random = 37u64;
+    for row in ledger.snapshot.rows.values_mut() {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+        row.steps = ((random >> 32) % 11) as u8;
+        row.state = [RowState::Open, RowState::Running, RowState::Done][(random % 3) as usize];
+        row.title = "🐚[]|\r\u{7f}".repeat(((random >> 48) % 200 + 1) as usize);
+        row.detail_public = "blue".repeat(((random >> 44) % 300) as usize);
+    }
+
+    let view = public_export(&ledger, NOW);
+    let selection = view.select(None, None).unwrap();
+    for output in [
+        bar(&selection).unwrap(),
+        chat(&selection, false),
+        chat(&selection, true),
+        markdown(&selection),
+    ] {
+        assert!(!output.contains(CANARY));
+        assert!(output.len() <= Limits::PROTOCOL_1.invoke_output_frame);
+    }
+    let mut count = 0;
+    let mut cursor = None;
+    loop {
+        let page = view
+            .select(None, cursor.as_deref())
+            .unwrap()
+            .page()
+            .unwrap();
+        let output = json(&page).unwrap();
+        assert!(!output.contains(CANARY));
+        let data: Value = serde_json::from_str(&output).unwrap();
+        count += data["rows"].as_array().unwrap().len();
+        cursor = data["next_after"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(count, 1_000);
+}
+
+fn rows(count: u32, large: bool) -> Ledger {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = Store::open(dir.path(), "many").unwrap().read().unwrap();
+    for n in 0..count {
+        let id = format!("row{n:04}");
+        let mut row = common::row(&id, 1, 0, RowState::Open);
+        row.stage = format!("stage{}", n % 3);
+        row.title = if large {
+            "x".repeat(1_200)
+        } else {
+            "Deliver".into()
+        };
+        row.detail_public = if large {
+            "y".repeat(1_500)
+        } else {
+            String::new()
+        };
+        row.detail_private = CANARY.into();
+        row.updated_by = CANARY.into();
+        row.feeder = Some(CANARY.into());
+        row.evidence = vec![
+            link(EvidenceKind::Gate, CANARY),
+            link(EvidenceKind::Manifest, CANARY),
+        ];
+        row.validate().unwrap();
+        ledger.snapshot.rows.insert(id, row);
+    }
+    ledger
+}

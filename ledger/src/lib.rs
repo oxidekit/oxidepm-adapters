@@ -8,6 +8,8 @@ pub mod files;
 pub mod journal;
 pub mod lint;
 mod lock;
+#[doc(hidden)]
+pub mod paging;
 pub mod roads;
 mod row;
 pub mod stage;
