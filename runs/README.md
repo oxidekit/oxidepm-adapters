@@ -68,7 +68,7 @@ reply names the file and its size and does not echo it.
 
 | Grant | Value | Used for |
 | --- | --- | --- |
-| host | read, opted-in apps only | none yet |
+| host | read, opted-in apps only (the narrowest the format allows) | not used |
 | network | none | the sandbox must enforce this |
 | fs read | any | the program and its tools need the system files |
 | fs write | the adapter state directory and the directory the command was started in | the record, the logs and the program's own work |
