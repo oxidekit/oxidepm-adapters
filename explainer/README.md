@@ -1,15 +1,94 @@
-# Explainer: evidence bundles
+# Explainer
 
-This crate defines the evidence bundle, the only input an optional explanation model is ever
-shown, and the code that builds, stores and reads it. It also holds the model layer: a provider
-interface, a client for a model server on this machine, strict checks on what comes back and a
-daily budget (see "Model layer"). It is a library. It has no manifest, no permissions and no
-service, and it is not part of the release bundle.
+Explainer builds evidence bundles and can ask a local model to suggest what to check next.
+It runs as an optional OxidePM service on Linux (x86_64 and aarch64 with glibc). The model is
+off by default.
 
-## What a model is ever shown
+## Enable and configure
+
+After importing the adapter, review the displayed permissions and accept the displayed
+fingerprint.
+
+```sh
+oxidepm adapter enable explainer --accept FINGERPRINT
+oxidepm explain status
+```
+
+The outbound network permission requires explicit consent. `--yes` is refused. Once the
+adapter is enabled, edit `<OXIDEPM_HOME>/adapters/state/explainer/config.toml` to turn on the
+model. `oxidepm explain status` prints the actual path and shows the current settings, counters
+and daily budget. The service reads your changes on the next command. Edit the file directly
+to change settings.
+
+All keys are optional. The values below are the defaults.
+
+```toml
+[provider]
+enabled = false
+kind = "chat-completions"             # the only kind
+endpoint = "http://127.0.0.1:8091/v1/chat/completions"
+model = "local"
+timeout_secs = 30                     # 1 to 120
+max_output_tokens = 400               # 16 to 1000
+
+[budget]
+daily_calls = 20                      # at most 1000
+daily_tokens = 100000                 # at most 10000000
+per_item_cooldown_secs = 600          # 0 to 86400
+```
+
+For a local quick start, run a server that speaks the chat completions protocol, such as
+`llama-server`.
+
+```sh
+llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8091
+```
+
+In the `[provider]` section set `enabled = true` and set `model` if your server requires a
+particular model name. The default endpoint points to that port.
+
+## What the grant allows
+
+Explainer reads and writes its own state directory. The grant allows outbound connections.
+The adapter connects only to the loopback address and port in its configuration. The kernel
+does not enforce the host list in the grant.
+
+The endpoint must be an HTTP or HTTPS URL with a literal loopback address (`127.0.0.0/8` or
+`::1`) or `localhost`, and a path that starts with `/v1/`. It may use an explicit port or the
+scheme's default port. User names, passwords, query strings and fragments are refused. The
+client resolves `localhost` to the two loopback addresses locally, bypasses proxies, refuses
+redirects and reads at most 64 KiB of a reply.
+
+## What is sent
 
 A bundle is one JSON document of at most 32 KiB, described by
-`schemas/evidence-bundle.schema.json`.
+`schemas/evidence-bundle.schema.json`. The model receives a fixed system prompt and the compact
+bundle JSON as its user message. The example below shows a bundle with a single disk reading.
+
+```json
+{
+  "schema_version": 1,
+  "bundle_id": "b-94d4be6a1e049daa",
+  "created": 2000,
+  "truncated": false,
+  "dropped_items": 0,
+  "scrubbed": 0,
+  "items": [
+    {
+      "id": "disk:worker",
+      "kind": "disk",
+      "app": "worker",
+      "severity": "warning",
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "facts": {"numbers": {"value": 9}, "enums": {}, "ages": {"open_secs": 1}},
+      "evidence_ids": ["disk:1"]
+    }
+  ],
+  "machine": {"load_centi": null, "mem_used_pct": null, "swap_used_pct": null, "disk_free_mib": 80},
+  "history": []
+}
+```
 
 | Part | Content |
 | --- | --- |
@@ -47,17 +126,27 @@ Validation does not trust the writer.
 
 ## Building from sentinel
 
-`RawItem::from_sentinel` takes a sentinel item and its transition and keeps its id, kind,
-severity, reading, ages and evidence ids. `Builder` takes the items, machine numbers and
-earlier feedback, and returns a bundle.
+Pass the item list from sentinel's JSON result. Feedback becomes a bundle verdict. You can
+also pass a machine readings object with `--machine`. The JSON arguments for a bundle build
+may total up to 100 KiB.
 
-## Model layer
+```sh
+items=$(oxidepm sentinel items --json | jq -c '.result')
+oxidepm explain bundle build --items "$items"
+```
 
-Explanations are optional and off until `enabled = true` is set in `<state>/config.toml`.
+The command prints the stored bundle id. Use `oxidepm explain bundle add BUNDLE_JSON` to store
+an existing bundle whose id matches its content. `oxidepm explain bundles` lists stored ids.
+Use `oxidepm explain run BUNDLE_ID --dry-run` to preview the request body size and destination.
+A preview makes zero calls and spends zero budget.
 
-**What is sent.** One request per bundle: a fixed system prompt (`src/prompt.rs`, at most 1,200
-bytes) and, as the user message, the bundle's compact JSON and nothing else. The request is
-built from a bundle alone, so no log line, path or other text can reach the model.
+## What it can not do
+
+Explainer reads evidence bundles without accessing app logs. The protocol declares a
+read-only, opted-in host grant. The adapter makes zero host calls and takes zero actions on
+apps. Treat every result as a suggestion for a person to check.
+
+## Model output and budget
 
 **What comes back.** The text must be exactly one JSON object with the keys `severity`,
 `summary`, `evidence_ids`, `confidence`, `suggested_next_check` and `recipient`, described by
@@ -65,8 +154,11 @@ built from a bundle alone, so no log line, path or other text can reach the mode
 object, repeated or unknown keys, values outside their limits and evidence ids that are not in
 the bundle are all dropped. So is a summary or suggested check that contains a control
 character, a newline, a backtick, `$(`, `&&`, `||`, `;`, `|`, `>` or `<`. A kept answer is
-stored as plain JSON text, labelled "model suggestion, unverified", and linked to its bundle id.
-It is never run: this crate has no client that can act on a host.
+stored as plain JSON text, linked to its bundle id and displayed with the label
+“Model suggestion, unverified.” Use `oxidepm explain list` or
+`oxidepm explain show EXPLANATION_ID` to see stored suggestions. Both `list` and `bundles`
+return up to 16 entries at a time and print the cursor for `--after ID` when more are available.
+`oxidepm explain verify` checks the explanation journal and the stored bundle checksums.
 
 Unusable text is asked for once more with the same prompt. After a second failure nothing is
 stored and the rejection is counted in `<state>/stats.json`, with the calls made, the answers
@@ -74,40 +166,7 @@ accepted, the provider errors and the reasons for skipping.
 
 **Budget.** `<state>/budget.json` counts the calls and estimated tokens of the current UTC day.
 A call is counted before it is made, under a file lock, so two processes cannot pass the cap
-together; the real usage replaces the estimate when the server reports it. The same set of items
-is explained at most once per cooldown. An explanation is kept per bundle id, so asking again
-for the same bundle costs nothing. A bundle with no items is never sent.
-
-**Settings.** All keys are optional and unknown keys are refused.
-
-```toml
-[provider]
-enabled = false                      # explanations are off until this is true
-kind = "chat-completions"            # the only kind
-endpoint = "http://127.0.0.1:8091/v1/chat/completions"
-model = "local"
-timeout_secs = 30                    # 1 to 120
-max_output_tokens = 400              # 16 to 1000
-
-[budget]
-daily_calls = 20                     # at most 1000
-daily_tokens = 100000                # at most 10000000
-per_item_cooldown_secs = 600         # 0 to 86400
-```
-
-**Loopback only.** In this release the endpoint must be `http` or `https` with a literal
-loopback address (`127.0.0.0/8` or `::1`) or the name `localhost`, an explicit or default port,
-a path that starts with `/v1/`, and no user name, password, query or fragment. Any other host
-is refused with "remote model endpoints are not enabled in this release". The name `localhost`
-is taken as the two loopback addresses without asking a resolver. The client sends no proxy
-traffic, never follows a redirect and reads at most 64 KiB of a reply. The host list is checked
-by the adapter, not enforced by the kernel.
-
-**Local model quick start.** Run any server that speaks the chat completions protocol on
-this machine, for example a llama.cpp style server on `127.0.0.1:8091`:
-
-```sh
-llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8091
-```
-
-Then write `enabled = true` in `<state>/config.toml`. The default endpoint already points there.
+together. The real usage replaces the estimate when the server reports it. The same set of
+items is explained at most once per cooldown. An explanation is kept per bundle id, so asking
+again for the same bundle costs nothing. A bundle with no items is never sent. Only one model
+run may be in progress at a time.
