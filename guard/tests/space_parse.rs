@@ -57,3 +57,144 @@ fn no_code_in_the_crate_can_spawn_a_process() {
         }
     }
 }
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use oxidepm_adapter_guard::space::usage::{self, MountStats, ReadError};
+
+fn sysfs_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sysfs")
+}
+
+const BTRFS: MountStats = MountStats {
+    filesystem_type: 0x9123_683e,
+    total_bytes: 636_737_290_240,
+    free_bytes: 491_021_643_776,
+};
+
+fn copy_fixture() -> tempfile::TempDir {
+    fn copy(from: &Path, to: &Path) {
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                fs::create_dir(&target).unwrap();
+                copy(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    copy(&sysfs_fixture(), root.path());
+    root
+}
+
+fn allocation(root: &Path) -> PathBuf {
+    root.join("fs/btrfs").join(UUID).join("allocation")
+}
+
+#[test]
+fn reports_saved_device_and_chunk_counters() {
+    let usage = usage::read(&sysfs_fixture(), UUID, BTRFS).unwrap();
+    assert_eq!(usage.df_free_bytes, BTRFS.free_bytes);
+    assert_eq!(usage.device_total_bytes, 1_000_204_886_016);
+    assert_eq!(usage.allocated_bytes, 649_638_969_344);
+    assert_eq!(usage.unallocated_bytes, 350_565_916_672);
+    assert_eq!(usage.data_used_bytes, 496_280_489_984);
+    assert_eq!(usage.metadata_used_bytes, 3_189_833_728);
+    assert_eq!(usage.data_free_in_allocated_chunks_bytes, 140_456_800_256);
+    assert_eq!(usage.metadata_free_bytes, 3_252_617_216);
+    assert_eq!(usage.system_total_bytes, 8_388_608);
+    assert_eq!(usage.system_used_bytes, 98_304);
+    assert_eq!(usage.global_reserve_bytes, 536_870_912);
+    assert_eq!(usage.data_profiles, ["single"]);
+    assert_eq!(usage.metadata_profiles, ["dup"]);
+    assert_eq!(usage.system_profiles, ["dup"]);
+    assert!((usage.allocation_ratio - 1.0100295).abs() < 0.000_001);
+    assert!(usage
+        .data_free_explanation
+        .contains("inside allocated data chunks"));
+    assert!(!usage.uuid_unverified);
+}
+
+#[test]
+fn missing_or_malformed_counter_makes_the_filesystem_unavailable() {
+    let root = copy_fixture();
+    let path = allocation(root.path()).join("system/bytes_reserved");
+    for bad in ["1\n2\n", "+1\n", "-1\n", "1 2\n", "18446744073709551616\n"] {
+        fs::write(&path, bad).unwrap();
+        let Err(ReadError::Unavailable(reason)) = usage::read(root.path(), UUID, BTRFS) else {
+            panic!("accepted {bad:?}");
+        };
+        assert!(reason.contains("bytes_reserved"), "{reason}");
+    }
+    fs::remove_file(path).unwrap();
+    let Err(ReadError::Unavailable(reason)) = usage::read(root.path(), UUID, BTRFS) else {
+        panic!("missing counter was accepted");
+    };
+    assert!(reason.contains("bytes_reserved"), "{reason}");
+}
+
+#[test]
+fn mixed_and_parity_profiles_are_unsupported() {
+    let root = copy_fixture();
+    let mixed = allocation(root.path()).join("mixed");
+    fs::create_dir(&mixed).unwrap();
+    let Err(ReadError::Unsupported(reason)) = usage::read(root.path(), UUID, BTRFS) else {
+        panic!("mixed layout was accepted");
+    };
+    assert!(reason.contains("mixed"), "{reason}");
+
+    fs::remove_dir(&mixed).unwrap();
+    fs::create_dir(allocation(root.path()).join("data/raid6")).unwrap();
+    let Err(ReadError::Unsupported(reason)) = usage::read(root.path(), UUID, BTRFS) else {
+        panic!("parity profile was accepted");
+    };
+    assert!(reason.contains("raid6"), "{reason}");
+}
+
+#[test]
+fn a_missing_device_size_is_unsupported() {
+    let root = copy_fixture();
+    fs::remove_file(root.path().join("class/block/disk0/size")).unwrap();
+    let Err(ReadError::Unsupported(reason)) = usage::read(root.path(), UUID, BTRFS) else {
+        panic!("missing size was accepted");
+    };
+    assert!(reason.contains("disk0"), "{reason}");
+}
+
+#[test]
+fn non_btrfs_mount_needs_no_sysfs() {
+    let mount = MountStats {
+        filesystem_type: 0x0102_1994,
+        ..BTRFS
+    };
+    assert_eq!(
+        usage::read(Path::new("/missing"), UUID, mount),
+        Err(ReadError::NotBtrfs)
+    );
+}
+
+#[test]
+fn flags_uuid_when_mount_total_fails_the_cross_check() {
+    let mount = MountStats {
+        total_bytes: BTRFS.total_bytes - (1 << 20),
+        ..BTRFS
+    };
+    assert!(
+        !usage::read(&sysfs_fixture(), UUID, mount)
+            .unwrap()
+            .uuid_unverified
+    );
+    let mount = MountStats {
+        total_bytes: mount.total_bytes - 1,
+        ..BTRFS
+    };
+    assert!(
+        usage::read(&sysfs_fixture(), UUID, mount)
+            .unwrap()
+            .uuid_unverified
+    );
+}

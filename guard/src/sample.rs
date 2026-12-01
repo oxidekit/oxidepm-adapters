@@ -179,12 +179,16 @@ fn parse_pressure(text: &str) -> [Option<Reading>; 2] {
 
 fn disk_free_bytes(path: &Path) -> Option<u64> {
     let stats = rustix::fs::statfs(path).ok()?;
+    stats.f_bavail.checked_mul(statfs_block_size(&stats)?)
+}
+
+pub(crate) fn statfs_block_size(stats: &rustix::fs::StatFs) -> Option<u64> {
     let block = if stats.f_frsize > 0 {
         stats.f_frsize
     } else {
         stats.f_bsize
     };
-    stats.f_bavail.checked_mul(u64::try_from(block).ok()?)
+    u64::try_from(block).ok()
 }
 
 #[cfg(test)]

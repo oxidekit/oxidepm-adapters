@@ -6,6 +6,7 @@ pub mod ledger;
 pub mod publish;
 pub mod sample;
 pub mod slots;
+pub mod space;
 pub mod state;
 
 pub use sample::Sample;
