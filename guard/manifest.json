@@ -4,7 +4,7 @@
   "version": "0.5.0-rc.4",
   "kind": "service",
   "summary": "Machine resource and build admission rules.",
-  "description": "Reports machine resource status and manages app holds by tag. Stores configuration and state in the adapter's private directory.",
+  "description": "Reports machine resource status, manages app holds by tag, and schedules build tickets. Stores configuration and state in the adapter's private directory.",
   "tags": ["guard"],
   "protocol": [1],
   "min_daemon": "0.5.0-rc.3",
@@ -13,12 +13,12 @@
     "verbs": [
       {
         "name": "guard",
-        "summary": "Show Guard status and manage app hold rules.",
+        "summary": "Show Guard status and manage app holds and build tickets.",
         "tier": "caution",
         "mode": "relayed",
         "dry_run": true,
         "writes": true,
-        "args_summary": "status [--json] | explain | gate [--json] | hold add|list|lift | ledger | space | yield"
+        "args_summary": "status [--json] | explain | gate [--json|help] | hold add|list|lift | ledger | space | yield"
       }
     ]
   },

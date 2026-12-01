@@ -2,8 +2,7 @@
 //!
 //! Guard writes `status.v1.json` into its state directory. The same structure is
 //! returned under `public` by `oxidepm guard status --json`, so every consumer
-//! reads one schema. The snapshot never carries hold reasons, app names, paths or
-//! actor labels, because those are free text written by people.
+//! reads one schema. It omits app names, hold owners, job labels and job log paths.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -16,11 +15,13 @@ use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
 
 use crate::floors::{GuardLevel, Level, Status};
+use crate::gate::Snapshot;
 use crate::holds::HoldRule;
 use crate::sample::MetricValue;
 
 /// File name inside the state directory. A breaking change needs a new name.
 pub const FILE_NAME: &str = "status.v1.json";
+pub const GATE_FILE_NAME: &str = "gate.status.txt";
 /// Version of the layout in [`FILE_NAME`].
 pub const SCHEMA_VERSION: u32 = 1;
 /// Largest file the reader accepts.
@@ -39,10 +40,11 @@ pub struct PublicStatus {
     pub slots: BTreeMap<String, PoolSlots>,
     pub holds: Vec<PublicHold>,
     pub metrics: BTreeMap<String, PublicMetric>,
+    #[serde(default)]
+    pub gate: PublicGate,
 }
 
-/// Slot numbers of one pool. `limit` is the number `guard gate` prints. Guard does
-/// not hand out turns yet, so `in_use` and `waiting` are 0 and `free` equals `limit`.
+/// Slot numbers of one pool. `limit` is the number `guard gate` prints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolSlots {
     pub limit: u32,
@@ -65,6 +67,101 @@ pub struct PublicMetric {
     pub state: Level,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicGate {
+    pub queue: Vec<PublicWaiter>,
+    pub running: Vec<PublicLease>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicWaiter {
+    pub ticket: String,
+    pub project: String,
+    pub class: String,
+    pub position: usize,
+    pub reason: String,
+    pub waited_seconds: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicLease {
+    pub ticket: String,
+    pub project: String,
+    pub class: String,
+    pub weight: u32,
+    #[serde(with = "rfc3339")]
+    pub lease_expires: DateTime<Utc>,
+}
+
+impl PublicGate {
+    pub fn new(snapshot: Snapshot<'_>, now: DateTime<Utc>) -> Self {
+        Self {
+            queue: snapshot
+                .queued
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| PublicWaiter {
+                    ticket: entry.ticket.id.clone(),
+                    project: entry.ticket.project.clone(),
+                    class: entry.ticket.class.clone(),
+                    position: index + 1,
+                    reason: entry
+                        .reason
+                        .as_deref()
+                        .unwrap_or("waiting_for_slots")
+                        .into(),
+                    waited_seconds: (now - entry.ticket.created_at).num_seconds().max(0),
+                })
+                .collect(),
+            running: snapshot
+                .running
+                .iter()
+                .map(|ticket| PublicLease {
+                    ticket: ticket.id.clone(),
+                    project: ticket.project.clone(),
+                    class: ticket.class.clone(),
+                    weight: ticket.weight,
+                    lease_expires: ticket
+                        .lease_expires_at
+                        .expect("running ticket has a deadline"),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn ticket_lines(&self) -> String {
+        use std::fmt::Write;
+
+        let mut text = String::new();
+        for entry in &self.queue {
+            let _ = writeln!(
+                text,
+                "ticket={} state=queued position={} pool={} reason={} lease_expires=-",
+                entry.ticket,
+                entry.position,
+                entry.class,
+                reason_token(&entry.reason)
+            );
+        }
+        for entry in &self.running {
+            let _ = writeln!(
+                text,
+                "ticket={} state=running position=0 pool={} reason=- lease_expires={}",
+                entry.ticket,
+                entry.class,
+                entry
+                    .lease_expires
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+            );
+        }
+        text
+    }
+}
+
+pub fn reason_token(reason: &str) -> String {
+    reason.split_whitespace().collect::<Vec<_>>().join("_")
+}
+
 impl PublicStatus {
     pub fn new(
         status: &Status,
@@ -85,6 +182,7 @@ impl PublicStatus {
             written_at: now,
             interval_seconds,
             state: status.state,
+            gate: PublicGate::default(),
             slots: status
                 .slots
                 .iter()
@@ -113,6 +211,22 @@ impl PublicStatus {
         }
     }
 
+    pub fn with_gate(mut self, gate: PublicGate) -> Self {
+        for entry in &gate.queue {
+            if let Some(pool) = self.slots.get_mut(&entry.class) {
+                pool.waiting = pool.waiting.saturating_add(1);
+            }
+        }
+        for entry in &gate.running {
+            if let Some(pool) = self.slots.get_mut(&entry.class) {
+                pool.in_use = pool.in_use.saturating_add(entry.weight);
+                pool.free = pool.limit.saturating_sub(pool.in_use);
+            }
+        }
+        self.gate = gate;
+        self
+    }
+
     /// True when everything except the write time matches.
     pub fn same_content(&self, other: &Self) -> bool {
         let mut other = other.clone();
@@ -124,6 +238,7 @@ impl PublicStatus {
 /// Writes the snapshot when it changed, and at least once per interval.
 pub struct Publisher {
     path: PathBuf,
+    gate_path: PathBuf,
     interval: Duration,
     min_gap: Duration,
     last: Option<(Instant, PublicStatus)>,
@@ -134,6 +249,7 @@ impl Publisher {
     pub fn new(state_dir: &Path, interval_seconds: u32, min_gap: Duration) -> Self {
         Self {
             path: state_dir.join(FILE_NAME),
+            gate_path: state_dir.join(GATE_FILE_NAME),
             interval: Duration::from_secs(u64::from(interval_seconds)),
             min_gap,
             last: None,
@@ -149,11 +265,22 @@ impl Publisher {
                 return Ok(false);
             }
         }
+        self.publish_now(status, now)?;
+        Ok(true)
+    }
+
+    /// Publish a gate change immediately, even within the usual sample write interval.
+    pub fn publish_now(&mut self, status: PublicStatus, now: Instant) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(&status)?;
         bytes.push(b'\n');
         write_atomic(&self.path, &bytes, true)?;
+        write_atomic(
+            &self.gate_path,
+            status.gate.ticket_lines().as_bytes(),
+            false,
+        )?;
         self.last = Some((now, status));
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -242,6 +369,7 @@ mod tests {
             written_at: "2030-01-01T00:00:00Z".parse().unwrap(),
             interval_seconds: 10,
             state: GuardLevel::Ok,
+            gate: PublicGate::default(),
             slots: BTreeMap::from([(
                 "build".to_owned(),
                 PoolSlots {

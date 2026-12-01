@@ -1,9 +1,12 @@
+use std::fs::File;
+use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
+use oxidepm_adapter_guard::gate::{Env, Gate, Request};
 use oxidepm_adapter_guard::holds::HoldRule;
 use oxidepm_adapter_guard::ledger::{self, Report as LedgerReport};
-use oxidepm_adapter_guard::publish::PublicStatus;
+use oxidepm_adapter_guard::publish::{reason_token, PublicGate, PublicWaiter};
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::Output;
 use serde_json::{json, Value};
@@ -14,24 +17,24 @@ use crate::Guard;
 const LEDGER_USAGE: &str = "Usage: oxidepm guard ledger [--lane NAME] [--json] | --grant";
 const HOLD_USAGE: &str =
     "Usage: oxidepm guard hold add TAG --reason REASON --until RFC3339 | list | lift TAG";
+const GATE_USAGE: &str = "Usage: oxidepm guard gate acquire --project P --class C [--weight N] [--tag T]... [--lane L] [--label TEXT] [--log PATH] [--lease SECONDS]\n       oxidepm guard gate release ID [--exit CODE]\n       oxidepm guard gate renew ID --lease SECONDS\n       oxidepm guard gate cancel ID\n       oxidepm guard gate queue [--json]";
 
 /// Run one `guard` verb call and shape its reply.
 pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> InvokeResult {
     let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
     let message = match (call.verb.as_str(), args.as_slice()) {
             ("guard", ["status"] | ["status", "--json"]) => {
-                let mut status = json!(&*guard.status.borrow());
+                let public = match guard.gate.public().await {
+                    Ok(public) => public,
+                    Err(error) => return refuse(out, error),
+                };
+                let mut status = json!(&guard.status.borrow().status);
                 status["active_holds"] = json!(guard.active_holds());
                 let holds = guard.holds.borrow();
                 status["app_holds"] = json!(holds.app_holds);
                 status["hold_issues"] = json!(holds.hold_issues);
                 status["hold_sync_error"] = json!(holds.hold_sync_error);
-                status["public"] = json!(PublicStatus::new(
-                    &guard.status.borrow(),
-                    &guard.active_holds(),
-                    guard.interval_seconds,
-                    Utc::now()
-                ));
+                status["public"] = json!(public);
                 out.stdout(format!("{status}\n"));
                 return InvokeResult {
                     exit_code: 0,
@@ -41,7 +44,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
             ("guard", ["explain"]) => {
                 let status = guard.status.borrow();
                 let mut text = String::new();
-                for metric in status.metrics.values() {
+                for metric in status.status.metrics.values() {
                     text.push_str(&metric.reason);
                     text.push('\n');
                 }
@@ -62,16 +65,24 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                     result: None,
                 };
             }
+            ("guard", ["gate", ..]) if call.actor.class != "human" => {
+                "only a person may use Guard build tickets".into()
+            }
             ("guard", ["gate"] | ["gate", "--json"]) => {
+                let public = match guard.gate.public().await {
+                    Ok(public) => public,
+                    Err(error) => return refuse(out, error),
+                };
                 let status = guard.status.borrow();
-                let result = json!({ "slots": status.slots });
+                let slots = &status.status.slots;
+                // The CLI prints the result only in JSON mode.
+                let result = json!({ "slots": slots, "queue": public.gate.queue });
                 let text = if args.len() == 2 {
                     format!("{result}\n")
-                } else if status.slots.is_empty() {
+                } else if slots.is_empty() {
                     "No slot pools configured.\n".to_owned()
                 } else {
-                    status
-                        .slots
+                    slots
                         .iter()
                         .map(|(pool, slots)| format!("{pool} {slots}\n"))
                         .collect()
@@ -80,6 +91,19 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 return InvokeResult {
                     exit_code: 0,
                     result: Some(result),
+                };
+            }
+            ("guard", ["gate", "help" | "--help"]) => {
+                out.stdout(format!("{GATE_USAGE}\nQueued calls return 10. Read gate.status.txt to wait for a turn.\n"));
+                return InvokeResult { exit_code: 0, result: None };
+            }
+            ("guard", ["gate", "acquire" | "release" | "renew" | "cancel" | "queue", ..]) => {
+                return match guard.gate_command(&args[1..], call.dry_run).await {
+                    Ok(reply) => {
+                        out.stdout(reply.text);
+                        InvokeResult { exit_code: reply.code, result: Some(reply.result) }
+                    }
+                    Err(error) => refuse(out, error),
                 };
             }
             ("guard", ["hold", args @ ..]) => {
@@ -106,6 +130,10 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
             }
             _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant".to_string(),
         };
+    refuse(out, message)
+}
+
+fn refuse(out: Output, message: String) -> InvokeResult {
     out.stderr(format!("{message}\n"));
     InvokeResult {
         exit_code: 2,
@@ -114,6 +142,33 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
 }
 
 impl Guard {
+    async fn gate_command(&self, args: &[&str], dry_run: bool) -> Result<GateReply, String> {
+        let command = GateCommand::parse(args)?;
+        let permit = if dry_run {
+            None
+        } else {
+            let permit = self
+                .wait_for_writer()
+                .await
+                .map_err(|error| format!("E_GUARD_GATE_UNAVAILABLE: {error}"))?;
+            let mut status = self.status.clone();
+            time::timeout(Duration::from_secs(2), async {
+                status
+                    .wait_for(|machine| machine.sampled_at.is_some())
+                    .await
+                    .map(drop)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                "E_GUARD_GATE_UNAVAILABLE: Guard has not sampled the machine".to_owned()
+            })?;
+            Some(permit)
+        };
+        self.gate.invoke(command, permit).await
+    }
+
     fn ledger_command(&self, args: &[&str]) -> Result<(String, Value), String> {
         match args {
             ["--grant"] => {
@@ -204,6 +259,7 @@ impl Guard {
                         .add_hold(&self.store.dir, rule.clone(), Utc::now())
                         .map_err(|error| error.to_string())?;
                     self.wake.notify_one();
+                    self.gate.wake.notify_one();
                 }
                 let verb = if dry_run { "Would add" } else { "Added" };
                 Ok((
@@ -227,6 +283,7 @@ impl Guard {
                         .lift_holds(&self.store.dir, tag, Utc::now())
                         .map_err(|error| error.to_string())?;
                     self.wake.notify_one();
+                    self.gate.wake.notify_one();
                     lifted
                 };
                 if lifted == 0 {
@@ -242,15 +299,192 @@ impl Guard {
         }
     }
 
-    async fn wait_for_writer(&self) -> Result<(), String> {
+    async fn wait_for_writer(&self) -> Result<Arc<File>, String> {
         let mut writer = self.writer.clone();
         time::timeout(Duration::from_secs(2), async {
-            writer.wait_for(Option::is_some).await.map(drop)
+            writer
+                .wait_for(Option::is_some)
+                .await
+                .map(|lock| lock.clone().expect("writer lock"))
         })
         .await
         .map_err(|_| "Guard is still starting. Try again shortly.")?
         .map_err(|_| "Guard could not open its state for writing".into())
     }
+}
+
+pub(crate) enum GateCommand {
+    Acquire(Request),
+    Release(String, Option<i32>),
+    Renew(String, i64),
+    Cancel(String),
+    Queue,
+}
+
+pub(crate) struct GateReply {
+    code: i32,
+    text: String,
+    result: Value,
+}
+
+impl GateCommand {
+    fn parse(args: &[&str]) -> Result<Self, String> {
+        let command = match args {
+            ["acquire", options @ ..] => Self::Acquire(acquire_options(options)?),
+            ["release", id] => Self::Release((*id).into(), None),
+            ["release", id, "--exit", code] => {
+                Self::Release((*id).into(), Some(number(code, "--exit")?))
+            }
+            ["renew", id, "--lease", seconds] => {
+                Self::Renew((*id).into(), number(seconds, "--lease")?)
+            }
+            ["cancel", id] => Self::Cancel((*id).into()),
+            ["queue"] | ["queue", "--json"] => Self::Queue,
+            _ => return Err(GATE_USAGE.into()),
+        };
+        Ok(command)
+    }
+
+    pub fn apply(
+        self,
+        gate: &mut Gate,
+        now: DateTime<Utc>,
+        env: &Env<'_>,
+        dry_run: bool,
+    ) -> Result<GateReply, String> {
+        let (code, line, mut result) = match self {
+            Self::Acquire(request) => {
+                if gate.history_full() {
+                    return Err("E_GUARD_GATE_UNAVAILABLE: job history has not been saved".into());
+                }
+                let id = gate
+                    .submit(request, now, env)
+                    .map_err(|error| error.to_string())?
+                    .id;
+                gate.tick(now, env);
+                let snapshot = gate.snapshot();
+                match snapshot.running.iter().find(|ticket| ticket.id == id) {
+                    Some(ticket) => {
+                        let expires = ticket
+                            .lease_expires_at
+                            .expect("running ticket has a deadline");
+                        let expires = expires.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+                        (
+                            0,
+                            format!("ticket={id} state=granted lease_expires={expires}\n"),
+                            json!({"ticket": id, "state": "granted", "lease_expires": expires}),
+                        )
+                    }
+                    None => {
+                        let PublicWaiter {
+                            position, reason, ..
+                        } = PublicGate::new(snapshot, now)
+                            .queue
+                            .into_iter()
+                            .find(|entry| entry.ticket == id)
+                            .expect("new ticket is active");
+                        let reason = reason_token(&reason);
+                        (
+                            10,
+                            format!(
+                                "ticket={id} state=queued position={position} reason={reason}\n"
+                            ),
+                            json!({"ticket": id, "state": "queued", "position": position, "reason": reason}),
+                        )
+                    }
+                }
+            }
+            Self::Release(id, code) => {
+                // A caller can also give up its request while it is waiting.
+                let queued = gate
+                    .snapshot()
+                    .queued
+                    .iter()
+                    .any(|entry| entry.ticket.id == id);
+                if queued {
+                    gate.cancel(&id, now)
+                } else {
+                    gate.release(&id, code, now)
+                }
+                .map_err(|error| error.to_string())?;
+                (0, format!("Released {id}.\n"), json!({"ticket": id}))
+            }
+            Self::Renew(id, seconds) => {
+                let expires = gate
+                    .renew(&id, seconds, now)
+                    .map_err(|error| error.to_string())?;
+                let expires = expires.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+                (
+                    0,
+                    format!("ticket={id} lease_expires={expires}\n"),
+                    json!({"ticket": id, "lease_expires": expires}),
+                )
+            }
+            Self::Cancel(id) => {
+                gate.cancel(&id, now).map_err(|error| error.to_string())?;
+                (0, format!("Cancelled {id}.\n"), json!({"ticket": id}))
+            }
+            Self::Queue => {
+                let public = PublicGate::new(gate.snapshot(), now);
+                return Ok(GateReply {
+                    code: 0,
+                    text: public.ticket_lines(),
+                    result: json!(public),
+                });
+            }
+        };
+        if dry_run {
+            result["dry_run"] = json!(true);
+        }
+        let text = if dry_run {
+            format!("Would apply: {line}")
+        } else {
+            line
+        };
+        Ok(GateReply {
+            code: if dry_run { 0 } else { code },
+            text,
+            result,
+        })
+    }
+}
+
+fn acquire_options(args: &[&str]) -> Result<Request, String> {
+    let args = args.strip_prefix(&["--"]).unwrap_or(args);
+    let (mut project, mut class, mut weight, mut lane, mut label, mut log_path, mut lease_seconds) =
+        (None, None, None, None, None, None, None);
+    let mut tags = Vec::new();
+    for pair in args.chunks(2) {
+        match pair {
+            ["--project", value] if project.is_none() => project = Some((*value).into()),
+            ["--class", value] if class.is_none() => class = Some((*value).into()),
+            ["--weight", value] if weight.is_none() => weight = Some(number(value, "--weight")?),
+            ["--tag", value] => tags.push((*value).into()),
+            ["--lane", value] if lane.is_none() => lane = Some((*value).into()),
+            ["--label", value] if label.is_none() => label = Some((*value).into()),
+            ["--log", value] if log_path.is_none() => log_path = Some((*value).into()),
+            ["--lease", value] if lease_seconds.is_none() => {
+                lease_seconds = Some(number(value, "--lease")?);
+            }
+            _ => return Err(GATE_USAGE.into()),
+        }
+    }
+    Ok(Request {
+        project: project.ok_or(GATE_USAGE)?,
+        class: class.ok_or(GATE_USAGE)?,
+        weight: weight.unwrap_or(1),
+        tags,
+        lane,
+        label: label.unwrap_or_default(),
+        log_path,
+        lease_seconds,
+    })
+}
+
+fn number<T: std::str::FromStr>(value: &str, option: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{option} requires an integer"))
 }
 
 fn gib(bytes: u64) -> String {

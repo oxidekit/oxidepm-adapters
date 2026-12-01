@@ -1,4 +1,5 @@
 mod admission;
+mod gate_service;
 mod verbs;
 
 use std::fs::File;
@@ -8,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use admission::{Admission, HoldStatus, Store};
 use async_trait::async_trait;
-use chrono::Utc;
+use gate_service::{GateService, Machine};
 use oxidepm_adapter_guard::config::Config;
-use oxidepm_adapter_guard::floors::{Evaluator, Status};
+use oxidepm_adapter_guard::floors::Evaluator;
+use oxidepm_adapter_guard::gate::Gate;
 use oxidepm_adapter_guard::ledger::{self, Ledger, Report as LedgerReport};
-use oxidepm_adapter_guard::publish::{self, PublicStatus, Publisher};
 use oxidepm_adapter_guard::sample::ProcSampler;
 use oxidepm_adapter_guard::state::State;
 use oxidepm_adapter_guard::Clock;
@@ -21,9 +22,6 @@ use oxidepm_adapter_sdk::{run_with_host, Exit, Output, Service};
 use tokio::sync::{watch, Notify};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, MissedTickBehavior};
-
-/// Shortest time between two writes of the status file.
-const PUBLISH_PERIOD: Duration = Duration::from_secs(1);
 
 struct SystemClock;
 
@@ -37,7 +35,7 @@ struct Monitor {
     sampler: ProcSampler,
     evaluator: Evaluator,
     store: Store,
-    status: watch::Sender<Status>,
+    status: watch::Sender<Arc<Machine>>,
     writer: watch::Receiver<Option<Arc<File>>>,
 }
 
@@ -63,7 +61,10 @@ impl Monitor {
                 {
                     eprintln!("guard: could not save state.json: {error}");
                 }
-                self.status.send_replace(self.evaluator.status());
+                self.status.send_replace(Arc::new(Machine {
+                    status: self.evaluator.status(),
+                    sampled_at: Some(Instant::now()),
+                }));
                 self
             })
             .await
@@ -78,80 +79,12 @@ impl Monitor {
     }
 }
 
-/// Keeps `status.v1.json` current. Writes happen on a blocking thread.
-struct StatusFile {
-    publisher: Publisher,
-    store: Store,
-    status: watch::Receiver<Status>,
-    writer: watch::Receiver<Option<Arc<File>>>,
-    interval_seconds: u32,
-}
-
-impl StatusFile {
-    async fn run(mut self) {
-        // Wait for the directory lock and for the first sample.
-        if self.writer.wait_for(Option::is_some).await.is_err()
-            || self.status.changed().await.is_err()
-        {
-            return;
-        }
-        let mut last_sample = Instant::now();
-        let mut failing = false;
-        let mut timer = time::interval(PUBLISH_PERIOD);
-        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            timer.tick().await;
-            if self.status.has_changed().unwrap_or(false) {
-                self.status.mark_unchanged();
-                last_sample = Instant::now();
-            }
-            // Without new samples the numbers are old. Let the file go stale.
-            if last_sample.elapsed() > Duration::from_secs(3 * u64::from(self.interval_seconds)) {
-                continue;
-            }
-            let now = Utc::now();
-            let holds: Vec<_> = self
-                .store
-                .state
-                .lock()
-                .unwrap()
-                .active_holds(now)
-                .cloned()
-                .collect();
-            let public =
-                PublicStatus::new(&self.status.borrow(), &holds, self.interval_seconds, now);
-            match task::spawn_blocking(move || {
-                let result = self.publisher.publish(public, Instant::now());
-                (self, result)
-            })
-            .await
-            {
-                Ok((file, result)) => {
-                    self = file;
-                    match result {
-                        Err(error) if !failing => {
-                            eprintln!("guard: could not write {}: {error}", publish::FILE_NAME);
-                            failing = true;
-                        }
-                        Ok(_) => failing = false,
-                        Err(_) => {}
-                    }
-                }
-                Err(error) => {
-                    eprintln!("guard: status file stopped: {error}");
-                    return;
-                }
-            }
-        }
-    }
-}
-
 struct Guard {
-    interval_seconds: u32,
-    status_file: JoinHandle<()>,
+    gate: Arc<GateService>,
+    gate_timer: JoinHandle<()>,
     store: Store,
     writer: watch::Receiver<Option<Arc<File>>>,
-    status: watch::Receiver<Status>,
+    status: watch::Receiver<Arc<Machine>>,
     holds: watch::Receiver<HoldStatus>,
     wake: Arc<Notify>,
     monitor: JoinHandle<()>,
@@ -166,17 +99,21 @@ impl Service for Guard {
     async fn event(self: Arc<Self>, event: EventParams) {
         if event.family == "lifecycle" {
             self.wake.notify_one();
+            self.gate.wake.notify_one();
         }
     }
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
+        if !call.dry_run {
+            self.gate.wake.notify_one();
+        }
         verbs::dispatch(&self, call, out).await
     }
 
     async fn shutdown(self: Arc<Self>) {
         self.ledger_stop.lock().unwrap().take();
         self.monitor.abort();
-        self.status_file.abort();
+        self.gate_timer.abort();
         self.admission.abort();
     }
 }
@@ -204,10 +141,22 @@ async fn main() {
             dir: state_dir.to_owned(),
             state: Arc::new(Mutex::new(state)),
         };
-        let (sender, status) = watch::channel(evaluator.status());
+        let (sender, status) = watch::channel(Arc::new(Machine {
+            status: evaluator.status(),
+            sampled_at: None,
+        }));
+        let gate = Gate::read(state_dir, &config)
+            .unwrap_or_else(|error| refuse(format_args!("gate.json: {error}")));
+        let gate = Arc::new(GateService::new(
+            gate,
+            store.clone(),
+            status.clone(),
+            config.sample_interval_seconds,
+            config.gate.job_log_bytes,
+        ));
         let (write_permit, writer) = watch::channel(None);
         let monitor = Monitor {
-            sampler: ProcSampler::new(config.mounts),
+            sampler: ProcSampler::new(std::mem::take(&mut config.mounts)),
             evaluator,
             store: store.clone(),
             status: sender,
@@ -220,7 +169,7 @@ async fn main() {
         let admission = Admission {
             host,
             store: store.clone(),
-            tags: config.tags,
+            tags: std::mem::take(&mut config.tags),
             wake: wake.clone(),
             status: hold_status,
         };
@@ -243,16 +192,11 @@ async fn main() {
                 eprintln!("guard: could not start the disk ledger: {error}");
             }
         });
-        let status_file = StatusFile {
-            publisher: Publisher::new(state_dir, config.sample_interval_seconds, PUBLISH_PERIOD),
-            store: store.clone(),
-            status: status.clone(),
-            writer: writer.clone(),
-            interval_seconds: config.sample_interval_seconds,
-        };
+        let gate_period = Duration::from_millis(config.gate.tick_ms as u64);
+        let gate_timer = tokio::spawn(gate.clone().run(writer.clone(), gate_period));
         Guard {
-            interval_seconds: config.sample_interval_seconds,
-            status_file: tokio::spawn(status_file.run()),
+            gate: gate.clone(),
+            gate_timer,
             ledger: ledger_status,
             ledger_roots,
             ledger_stop: Mutex::new(Some(ledger_stop)),
@@ -265,6 +209,14 @@ async fn main() {
             admission: tokio::spawn(async move {
                 match admission.acquire_state().await {
                     Ok(Some(lock)) => {
+                        // A previous Guard could have committed tickets while this one waited.
+                        match Gate::load(&admission.store.dir, &config) {
+                            Ok(loaded) => *gate.gate.lock().unwrap() = loaded,
+                            Err(error) => {
+                                eprintln!("guard: could not load gate.json: {error}");
+                                return;
+                            }
+                        }
                         write_permit.send_replace(Some(Arc::new(lock)));
                         admission.run(hold_period).await;
                     }

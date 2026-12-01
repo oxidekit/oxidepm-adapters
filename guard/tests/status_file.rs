@@ -9,7 +9,7 @@ use chrono::{TimeDelta, Utc};
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::{Evaluator, Snapshot};
 use oxidepm_adapter_guard::publish::{
-    read, PoolSlots, PublicStatus, Publisher, Reading, FILE_NAME,
+    read, PoolSlots, PublicStatus, Publisher, Reading, FILE_NAME, GATE_FILE_NAME,
 };
 use oxidepm_adapter_guard::sample::{MetricValue, Reading as Value_, SWAP_METRIC};
 use oxidepm_adapter_guard::{Clock, Sample, Sampler};
@@ -332,11 +332,12 @@ fn the_file_is_replaced_atomically() {
         (writer.join().unwrap(), reader.join().unwrap())
     });
     assert!(writes > 10 && reads > 10, "{writes} writes, {reads} reads");
-    let entries: Vec<_> = fs::read_dir(dir.path())
+    let mut entries: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(entries, [FILE_NAME]);
+    entries.sort();
+    assert_eq!(entries, [GATE_FILE_NAME, FILE_NAME]);
 }
 
 #[test]
