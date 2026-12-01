@@ -20,6 +20,7 @@ pub struct Config {
     pub release_spacing_seconds: u32,
     pub floors: Floors,
     pub mounts: BTreeMap<String, PathBuf>,
+    pub space: BTreeMap<String, SpaceConfig>,
     pub tags: BTreeMap<String, Vec<String>>,
     pub slot_rules: BTreeMap<String, SlotRule>,
     pub protected_paths: Vec<PathBuf>,
@@ -39,6 +40,7 @@ impl Default for Config {
             release_spacing_seconds: 30,
             floors: Floors::default(),
             mounts: BTreeMap::new(),
+            space: BTreeMap::new(),
             tags: BTreeMap::new(),
             slot_rules: BTreeMap::new(),
             protected_paths: Vec::new(),
@@ -238,6 +240,70 @@ impl ForecastConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpaceConfig {
+    pub mount: String,
+    pub uuid: String,
+    pub unallocated_min_bytes: u64,
+    pub metadata_used_max_percent: f64,
+}
+
+impl Default for SpaceConfig {
+    fn default() -> Self {
+        Self {
+            mount: String::new(),
+            uuid: String::new(),
+            unallocated_min_bytes: 5 * (1 << 30),
+            metadata_used_max_percent: 80.0,
+        }
+    }
+}
+
+pub(crate) fn valid_filesystem_uuid(uuid: &str) -> bool {
+    uuid.len() == 36
+        && uuid.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+impl SpaceConfig {
+    fn validate(&self, name: &str, mounts: &BTreeMap<String, PathBuf>) -> Result<(), ConfigError> {
+        let invalid = |detail| ConfigError::new("E_GUARD_CONFIG_SPACE", detail);
+        if check_tag(name).is_err() {
+            return Err(invalid(format!("invalid space name {name:?}")));
+        }
+        if self.uuid.is_empty() {
+            return Err(invalid(format!("space.{name}.uuid is required")));
+        }
+        if !valid_filesystem_uuid(&self.uuid) {
+            return Err(invalid(format!(
+                "space.{name}.uuid must be a filesystem UUID"
+            )));
+        }
+        if !mounts.contains_key(&self.mount) {
+            return Err(invalid(format!(
+                "space.{name}.mount needs a configured mount"
+            )));
+        }
+        if self.unallocated_min_bytes == 0 {
+            return Err(invalid(format!(
+                "space.{name}.unallocated_min_bytes must be positive"
+            )));
+        }
+        if !(self.metadata_used_max_percent > 0.0 && self.metadata_used_max_percent <= 100.0) {
+            return Err(invalid(format!(
+                "space.{name}.metadata_used_max_percent must be greater than 0 and at most 100"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Floors {
@@ -367,6 +433,9 @@ impl Config {
                     format!("disk floor for {mount:?} needs a configured mount and a positive byte count"),
                 ));
             }
+        }
+        for (name, settings) in &self.space {
+            settings.validate(name, &self.mounts)?;
         }
         metric_rules(self)?;
 

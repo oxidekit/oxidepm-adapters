@@ -401,5 +401,6 @@ async fn main() {
 
 fn refuse(reason: impl std::fmt::Display) -> ! {
     eprintln!("guard: {reason}");
-    std::process::exit(1)
+    // SAFETY: Exit the adapter with a failure status after reporting the refusal.
+    unsafe { libc::_exit(1) }
 }
