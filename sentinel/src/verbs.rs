@@ -82,15 +82,16 @@ impl Command {
                     .count();
                 Reply::ok(
                     format!(
-                        "Daemon status: {} (polls every {interval}s)\nOpen items: {open}\nLedger entries: {} (would publish)\nOutput errors: {}\n",
+                        "Daemon status: {} (polls every {interval}s)\nOpen items: {open}\nLedger entries: {} (would publish)\nOutput errors: {}\nDropped by rate: {}\n",
                         source.as_str(),
                         store.records().len(),
                         store.output_errors(),
+                        store.dropped_by_rate(),
                     ),
                     json!({
                         "source": source, "poll_interval_secs": interval, "open_items": open,
                         "ledger_entries": store.records().len(), "disposition": "would_publish",
-                        "output_errors": store.output_errors()
+                        "output_errors": store.output_errors(), "dropped_by_rate": store.dropped_by_rate()
                     }),
                 )
             }

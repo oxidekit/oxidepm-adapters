@@ -153,8 +153,8 @@ impl Store {
         }
         ledger.flush(dir, &checkpoint.pending)?;
         checkpoint.finish_feedback(dir)?;
-        let mut outputs = Outputs::new(config);
-        outputs.emit(dir, &checkpoint.engine, now);
+        let mut outputs = Outputs::new(config, ledger.last_sequence());
+        outputs.emit(dir, ledger.records.iter(), &checkpoint.engine, now);
         Ok(Self {
             dir: dir.to_path_buf(),
             checkpoint,
@@ -170,7 +170,7 @@ impl Store {
             checkpoint: load_checkpoint(dir)?,
             ledger: Ledger::open(dir, false)?,
             write_state: WriteState::Preview,
-            outputs: Outputs::new(OutputConfig::default()),
+            outputs: Outputs::new(OutputConfig::default(), 0),
         })
     }
 
@@ -188,6 +188,10 @@ impl Store {
 
     pub fn output_errors(&self) -> u64 {
         self.outputs.errors()
+    }
+
+    pub fn dropped_by_rate(&self) -> u64 {
+        self.outputs.dropped_by_rate()
     }
 
     pub fn stats(&self) -> &BTreeMap<String, RuleStats> {
@@ -347,7 +351,21 @@ impl Store {
         checkpoint.finish_feedback(&self.dir)?;
         self.checkpoint = checkpoint;
         self.write_state = WriteState::Ready;
-        self.outputs.emit(&self.dir, &self.checkpoint.engine, now);
+        // Keep all records from this commit, even if a large batch rotated both ledger
+        // segments. Retained older records give the spool a chance to repair a failed write.
+        let pending = &self.checkpoint.pending;
+        let records = self
+            .ledger
+            .records
+            .iter()
+            .take_while(|record| {
+                pending
+                    .first()
+                    .is_none_or(|first| record.sequence < first.sequence)
+            })
+            .chain(pending);
+        self.outputs
+            .emit(&self.dir, records, &self.checkpoint.engine, now);
         Ok(())
     }
 }

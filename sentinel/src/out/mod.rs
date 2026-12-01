@@ -1,7 +1,9 @@
 //! Publish small, structured views of Sentinel's private state.
 
 mod feed;
+mod inbox;
 mod sanitize;
+mod spool;
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -9,16 +11,18 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use rustix::fs::{open, openat, renameat, unlinkat, AtFlags, Mode, OFlags};
+use rustix::fs::{mkdirat, open, openat, renameat, unlinkat, AtFlags, Mode, OFlags};
 use rustix::process::geteuid;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::OutputConfig;
-use crate::delta::{Engine, Item, Subject};
+use crate::delta::{Engine, Item, Severity, Subject, Transition};
+use crate::store::Record;
 
 const FEED: &str = "feed.json";
 const FEED_TEMP: &str = ".feed.json.tmp";
+const MAX_ALERT_BYTES: usize = 2 * 1024;
 const PRIVATE_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -27,26 +31,90 @@ const DIRECTORY: OFlags = OFlags::RDONLY
 
 pub struct Outputs {
     config: OutputConfig,
+    spool: spool::Spool,
+    inbox_through: u64,
     errors: u64,
     reported: BTreeSet<(&'static str, String)>,
 }
 
 impl Outputs {
-    pub fn new(config: OutputConfig) -> Self {
+    pub fn new(config: OutputConfig, inbox_through: u64) -> Self {
         Self {
             config,
+            spool: spool::Spool::default(),
+            inbox_through,
             errors: 0,
             reported: BTreeSet::new(),
         }
     }
 
-    pub fn emit(&mut self, dir: &Path, engine: &Engine, now: u64) {
-        let result = (|| {
-            let dir = open(dir, DIRECTORY, Mode::empty())?;
-            let snapshot = feed::Snapshot::new(engine, now, self.config.bar_top_items, 0);
-            atomic_json(&dir, FEED_TEMP, FEED, &snapshot.feed())
-        })();
-        self.report("write feed", result);
+    pub fn emit<'a>(
+        &mut self,
+        dir: &Path,
+        records: impl Iterator<Item = &'a Record> + Clone,
+        engine: &Engine,
+        now: u64,
+    ) {
+        let dir = match open(dir, DIRECTORY, Mode::empty()) {
+            Ok(dir) => File::from(dir),
+            Err(error) => {
+                self.report("open state directory", Err(error.into()));
+                return;
+            }
+        };
+        let spool = match self.spool.directory(&dir) {
+            Ok(spool) => Some(spool),
+            Err(error) => {
+                self.report("open alert directory", Err(error));
+                None
+            }
+        };
+        if let Some(spool) = &spool {
+            let result = self
+                .spool
+                .emit(&dir, spool, records.clone(), self.config, now);
+            self.report("publish alerts", result);
+        }
+
+        let snapshot = feed::Snapshot::new(
+            engine,
+            now,
+            self.config.bar_top_items,
+            self.dropped_by_rate(),
+        );
+        self.report(
+            "write feed",
+            atomic_json(&dir, FEED_TEMP, FEED, &snapshot.feed()),
+        );
+        if let Some(spool) = &spool {
+            self.report(
+                "write alert snapshot",
+                atomic_json(spool, ".snapshot.json.tmp", "snapshot.json", &snapshot),
+            );
+        }
+
+        let through = self.inbox_through;
+        let mut new = records
+            .skip_while(|record| record.sequence <= through)
+            .peekable();
+        if new.peek().is_some() {
+            match inbox::directory(&dir) {
+                Ok(inbox) => {
+                    for record in new {
+                        self.report("append inbox", inbox::append(&inbox, record));
+                        self.inbox_through = record.sequence;
+                    }
+                }
+                Err(error) => {
+                    self.report("open inbox directory", Err(error));
+                    self.inbox_through = new.last().expect("new inbox records").sequence;
+                }
+            }
+        }
+    }
+
+    pub fn dropped_by_rate(&self) -> u64 {
+        self.spool.dropped_by_rate()
     }
 
     pub fn errors(&self) -> u64 {
@@ -81,7 +149,9 @@ pub fn read_bar(dir: &Path) -> io::Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+#[derive(Serialize)]
 struct ItemFields {
+    #[serde(rename = "item")]
     id: String,
     kind: String,
     app: String,
@@ -107,6 +177,71 @@ impl ItemFields {
                 .collect(),
         }
     }
+}
+
+#[derive(Serialize)]
+struct AlertRecord {
+    schema: u8,
+    delivery_id: String,
+    transition: Transition,
+    #[serde(flatten)]
+    fields: ItemFields,
+    severity: Severity,
+    reading: Option<u64>,
+    at: u64,
+}
+
+impl AlertRecord {
+    fn new(record: &Record) -> Self {
+        let item = &record.alert.item;
+        Self {
+            schema: 1,
+            delivery_id: record.sequence.to_string(),
+            transition: record.alert.transition,
+            fields: ItemFields::new(item),
+            severity: item.sample.severity,
+            reading: item.sample.value.numeric(),
+            at: record.at,
+        }
+    }
+
+    fn line(mut self) -> io::Result<Vec<u8>> {
+        loop {
+            let mut bytes = serde_json::to_vec(&self)?;
+            if bytes.len() < MAX_ALERT_BYTES {
+                bytes.push(b'\n');
+                return Ok(bytes);
+            }
+            if self.fields.evidence.pop().is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "alert exceeds its size limit",
+                ));
+            }
+        }
+    }
+}
+
+fn private_directory(parent: &File, name: &str) -> io::Result<File> {
+    const MODE: Mode = Mode::RWXU;
+    match mkdirat(parent, name, MODE) {
+        Ok(()) => fsync_directory(parent)?,
+        Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let dir = File::from(openat(parent, name, DIRECTORY, Mode::empty())?);
+    let metadata = dir.metadata()?;
+    if metadata.uid() != geteuid().as_raw() || metadata.mode() & 0o7777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected an owner-only directory with mode 0700",
+        ));
+    }
+    Ok(dir)
+}
+
+fn fsync_directory(dir: &File) -> io::Result<()> {
+    Ok(rustix::fs::fsync(dir)?)
 }
 
 fn open_private(dir: impl std::os::fd::AsFd, name: &str, flags: OFlags) -> io::Result<File> {

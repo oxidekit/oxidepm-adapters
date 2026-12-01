@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sentinel alert transition",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "delivery_id", "transition", "item", "kind", "severity", "app", "reading", "evidence", "at"],
+  "properties": {
+    "schema": { "type": "integer", "minimum": 1, "maximum": 1 },
+    "delivery_id": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$", "maxLength": 20 },
+    "transition": { "type": "string", "enum": ["NEW", "WORSENING", "RESOLVED"], "maxLength": 9 },
+    "item": { "type": "string", "maxLength": 128 },
+    "kind": { "type": "string", "maxLength": 64 },
+    "severity": { "type": "string", "enum": ["warning", "critical"], "maxLength": 8 },
+    "app": { "type": "string", "maxLength": 64 },
+    "reading": { "type": ["integer", "null"], "minimum": 0 },
+    "evidence": {
+      "type": "array",
+      "maxItems": 32,
+      "items": { "type": "string", "maxLength": 96 }
+    },
+    "at": { "type": "integer", "minimum": 0 }
+  }
+}
