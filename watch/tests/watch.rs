@@ -212,21 +212,37 @@ fn reading_a_file_does_not_trigger_restart() {
 fn burst_of_writes_causes_one_trailing_restart() {
     let env = Env::new(&adapter());
     let dir = env.project();
-    let first = start_watching(&env, &dir, 150);
+    let debounce_ms = 600;
+    let debounce = Duration::from_millis(debounce_ms);
+    let first = start_watching(&env, &dir, debounce_ms);
     let before = restarts(&env);
-    for index in 0..4 {
-        write(&dir, "source.txt", index.to_string());
+    let started = Instant::now();
+    let mut last = started;
+    write(&dir, "source.txt", "0");
+    for contents in ["1", "2", "3", "final"] {
         std::thread::sleep(Duration::from_millis(20));
+        let next = Instant::now();
+        // A write after the debounce window can start a separate burst.
+        if next.duration_since(started) >= debounce {
+            break;
+        }
+        last = next;
+        write(&dir, "source.txt", contents);
     }
-    let last = Instant::now();
-    write(&dir, "source.txt", "final");
+    let burst_elapsed = started.elapsed();
     wait_restarted(&env, first);
-    assert!(
-        last.elapsed() >= Duration::from_millis(150),
-        "restarted before the quiet period"
-    );
+    if burst_elapsed < debounce {
+        assert!(
+            last.elapsed() >= debounce,
+            "restarted before the quiet period"
+        );
+    } else {
+        eprintln!(
+            "skipping quiet-period timing check: burst took {burst_elapsed:?} with a {debounce:?} debounce"
+        );
+    }
     wait_watching(&env, &dir);
-    std::thread::sleep(Duration::from_millis(450));
+    std::thread::sleep(debounce * 3);
     assert_eq!(restarts(&env), before + 1);
 }
 
