@@ -25,6 +25,7 @@ pub struct Config {
     pub protected_paths: Vec<PathBuf>,
     pub protected_names: Vec<String>,
     pub ledger: LedgerConfig,
+    pub forecast: ForecastConfig,
     pub gate: GateConfig,
     pub retry: BTreeMap<String, RetryConfig>,
 }
@@ -43,6 +44,7 @@ impl Default for Config {
             protected_paths: Vec::new(),
             protected_names: Vec::new(),
             ledger: LedgerConfig::default(),
+            forecast: ForecastConfig::default(),
             gate: GateConfig::default(),
             retry: BTreeMap::new(),
         }
@@ -200,6 +202,40 @@ impl Default for ReclaimConfig {
 #[serde(deny_unknown_fields)]
 pub struct LaneConfig {
     pub roots: Vec<PathBuf>,
+    pub mount: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForecastConfig {
+    pub interval_seconds: u32,
+    pub window_hours: u32,
+    pub retain_days: u32,
+}
+
+impl Default for ForecastConfig {
+    fn default() -> Self {
+        Self {
+            interval_seconds: 300,
+            window_hours: 24,
+            retain_days: 7,
+        }
+    }
+}
+
+impl ForecastConfig {
+    fn validate(self) -> Result<(), ConfigError> {
+        let detail = if !(1..=3600).contains(&self.interval_seconds) {
+            "forecast.interval_seconds must be between 1 and 3600"
+        } else if !(1..=7).contains(&self.retain_days) {
+            "forecast.retain_days must be between 1 and 7"
+        } else if !(1..=self.retain_days * 24).contains(&self.window_hours) {
+            "forecast.window_hours must be positive and fit within forecast.retain_days"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::new("E_GUARD_CONFIG_FORECAST", detail))
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
@@ -269,8 +305,17 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(text)
-            .map_err(|error| ConfigError::new("E_GUARD_CONFIG_TOML", error.message()))?;
+        let config: Self = toml::from_str(text).map_err(|error| {
+            // Distinguish an invalid forecast table from other TOML errors.
+            if let Ok(config) = toml::from_str::<toml::Table>(text) {
+                if let Some(forecast) = config.get("forecast") {
+                    if let Err(error) = forecast.clone().try_into::<ForecastConfig>() {
+                        return ConfigError::new("E_GUARD_CONFIG_FORECAST", error.message());
+                    }
+                }
+            }
+            ConfigError::new("E_GUARD_CONFIG_TOML", error.message())
+        })?;
         config.validate()?;
         Ok(config)
     }
@@ -344,7 +389,8 @@ impl Config {
         }
 
         slots::validate(self)?;
-        self.ledger.validate()?;
+        self.ledger.validate(&self.mounts)?;
+        self.forecast.validate()?;
         self.gate.validate()?;
         for (name, policy) in &self.retry {
             check_tag(name).map_err(|_| {
@@ -396,7 +442,7 @@ impl LedgerConfig {
         paths
     }
 
-    fn validate(&self) -> Result<(), ConfigError> {
+    fn validate(&self, mounts: &BTreeMap<String, PathBuf>) -> Result<(), ConfigError> {
         let fail = |detail: String| Err(ConfigError::new("E_GUARD_CONFIG_LEDGER", detail));
         for (name, value) in [
             ("tick_seconds", self.tick_seconds),
@@ -414,6 +460,11 @@ impl LedgerConfig {
             }
             if lane.roots.is_empty() {
                 return fail(format!("lane {name:?} needs at least one root"));
+            }
+            if let Some(mount) = &lane.mount {
+                if !mounts.contains_key(mount) {
+                    return fail(format!("lane {name:?} names an unknown mount {mount:?}"));
+                }
             }
         }
         let roots = self.roots();
@@ -731,6 +782,55 @@ mod tests {
         assert_eq!(config.ledger.max_entries_per_tick, 500);
         assert_eq!(config.ledger.roots().len(), 2);
         assert_eq!(Config::parse("").unwrap().ledger, LedgerConfig::default());
+    }
+
+    #[test]
+    fn reads_forecast_settings_and_lane_mounts() {
+        let config = Config::parse(
+            "[forecast]\ninterval_seconds = 120\nwindow_hours = 12\nretain_days = 2\n\
+             [mounts]\nscratch = '/srv'\n\
+             [ledger.lanes.build]\nroots = ['/srv/build']\nmount = 'scratch'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.forecast,
+            ForecastConfig {
+                interval_seconds: 120,
+                window_hours: 12,
+                retain_days: 2,
+            }
+        );
+        assert_eq!(
+            config.ledger.lanes["build"].mount.as_deref(),
+            Some("scratch")
+        );
+        assert_eq!(
+            Config::parse("").unwrap().forecast,
+            ForecastConfig::default()
+        );
+    }
+
+    #[test]
+    fn names_invalid_forecast_settings() {
+        for settings in [
+            "interval_seconds = 0",
+            "interval_seconds = -1",
+            "interval_seconds = 3601",
+            "window_hours = 0",
+            "window_hours = 25\nretain_days = 1",
+            "retain_days = 0",
+            "retain_days = 8",
+            "unknown = 1",
+        ] {
+            assert_error(
+                &format!("[forecast]\n{settings}"),
+                "E_GUARD_CONFIG_FORECAST",
+            );
+        }
+        assert_error(
+            "[ledger.lanes.build]\nroots = ['/srv/build']\nmount = 'missing'\n",
+            "E_GUARD_CONFIG_LEDGER",
+        );
     }
 
     #[test]
