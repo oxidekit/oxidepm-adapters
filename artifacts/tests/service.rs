@@ -171,3 +171,72 @@ fn the_agent_socket_cannot_set_a_human_proof_class() {
         0
     );
 }
+
+#[test]
+fn manifest_json_and_cwd_grant_stay_consistent_under_the_daemon() {
+    let Some(env) = setup() else { return };
+    let project = env.project();
+    let nested = project.join("out");
+    fs::create_dir(&nested).unwrap();
+    fs::write(project.join("sibling.log"), b"abc").unwrap();
+    fs::write(nested.join("build.log"), b"abc").unwrap();
+    result(invoke(&env, &[], &["root", "add", "project"]));
+    result(invoke(
+        &env,
+        &[],
+        &["add", "--root", "project", "sibling.log"],
+    ));
+    let subdir_add = result(invoke_in(
+        &env,
+        &nested,
+        &[
+            "add",
+            "--root",
+            "project",
+            "build.log",
+            "--kind",
+            "log",
+            "--lane",
+            "build",
+        ],
+    ));
+    assert_eq!(subdir_add["changes"][0]["path"], "out/build.log");
+
+    let mut list = result(invoke(
+        &env,
+        &[],
+        &["list", "--root", "project", "--lane", "build"],
+    ));
+    assert!(list["rows"][0]["created"].as_u64().unwrap() > 0);
+    list["rows"][0]["created"] = json!(0);
+    let verify = invoke_in(&env, &nested, &["verify", "--root", "project"]);
+    assert_eq!(verify.code, 4, "{}", verify.all());
+    let verify: Value = serde_json::from_str(&verify.stdout).unwrap();
+    let golden: Value = serde_json::from_str(include_str!("golden/manifest-result.json")).unwrap();
+    assert_eq!(json!({"list": list, "verify": verify["result"]}), golden);
+}
+
+fn invoke_in(
+    env: &oxidepm_runtime_testkit::Env,
+    cwd: &std::path::Path,
+    argv: &[&str],
+) -> oxidepm_runtime_testkit::Run {
+    use std::process::{Command, Stdio};
+
+    let result = Command::new(&oxidepm_runtime_testkit::core_bins().cli)
+        .args(["--json", "artifacts"])
+        .args(argv)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", &env.home)
+        .env("OXIDEPM_HOME", &env.home)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    oxidepm_runtime_testkit::Run {
+        code: result.status.code().unwrap_or(-1),
+        stdout: String::from_utf8(result.stdout).unwrap(),
+        stderr: String::from_utf8(result.stderr).unwrap(),
+    }
+}

@@ -126,7 +126,8 @@ Use `--` before a filename that starts with a hyphen.
 
 The filesystem grant covers files under the working directory. Run `verify`
 from the root to read files throughout it. A call from a subdirectory can
-inspect the manifest and hash files within that subdirectory.
+inspect the manifest and hash files within that subdirectory. Verification
+reports rows elsewhere in the root as `unreadable`.
 
 ## The manifest
 
@@ -166,7 +167,8 @@ Adding the same path with the same SHA-256 leaves its row as it is. An update
 keeps the row's original creation time and any explicit protection mark.
 
 A root holds up to 20,000 rows. Its history is a hash-chained journal in
-`manifests/NAME/manifest.jsonl` with a saved head that detects a missing tail.
+`manifests/NAME/manifest.jsonl` with a saved head that detects a missing tail. The journal also follows the
+sandbox file size limit.
 `head` prints the hash of the last record, or the SHA-256 of empty input for a
 new manifest. For a ledger entry, use the displayed JSON as its manifest
 evidence link.

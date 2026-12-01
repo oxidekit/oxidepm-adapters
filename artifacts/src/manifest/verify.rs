@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::io;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -54,18 +55,21 @@ pub(super) fn execute(ctx: CommandContext<'_>) -> io::Result<Reply> {
             report.stop(last_checked, &row.path, "time budget reached");
             break;
         }
-        let status = match hash_file::hash(&root, &row.path, Some(row.size), u64::MAX, within_time)
-        {
-            Ok((actual, _)) if actual == row.sha256 => None,
-            Ok(_) | Err(Failure::Changed) => Some("hash_changed"),
-            Err(Failure::Missing) => Some("missing"),
-            Err(Failure::NotRegular) => Some("not_regular"),
-            Err(Failure::SizeChanged) => Some("size_changed"),
-            Err(Failure::Unreadable(_)) => Some("unreadable"),
-            Err(Failure::Limit) => {
-                report.stop(last_checked, &row.path, "time budget reached");
-                break;
+        let status = if Path::new(&row.path).starts_with(&ctx.relative_cwd) {
+            match hash_file::hash(&root, &row.path, Some(row.size), u64::MAX, within_time) {
+                Ok((actual, _)) if actual == row.sha256 => None,
+                Ok(_) | Err(Failure::Changed) => Some("hash_changed"),
+                Err(Failure::Missing) => Some("missing"),
+                Err(Failure::NotRegular) => Some("not_regular"),
+                Err(Failure::SizeChanged) => Some("size_changed"),
+                Err(Failure::Unreadable(_)) => Some("unreadable"),
+                Err(Failure::Limit) => {
+                    report.stop(last_checked, &row.path, "time budget reached");
+                    break;
+                }
             }
+        } else {
+            Some("unreadable")
         };
         if let Some(status) = status {
             if !report

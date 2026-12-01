@@ -623,3 +623,147 @@ fn verify_applies_lane_and_budget_with_a_resumable_cursor() {
         );
     }
 }
+
+#[test]
+fn add_refuses_to_overfill_the_manifest() {
+    use std::io::{BufWriter, Write};
+
+    use oxidepm_adapter_ledger::journal::hash;
+
+    let fx = Fixture::new();
+    fx.bind();
+    let dir = fx.state.join("manifests/project");
+    let journal = dir.join("manifest.jsonl");
+    let mut writer = BufWriter::new(fs::File::create(&journal).unwrap());
+    let mut last = None;
+    let empty = hash(b"");
+    for sequence in 1..=20_000 {
+        let path = format!("item-{sequence:05}");
+        let previous = serde_json::to_string(&last).unwrap();
+        let entry = format!(
+            concat!(
+                r#"{{"sequence":{sequence},"previous_sha256":{previous},"op":"add","path":"{path}","row":{{"#,
+                r#""path":"{path}","sha256":"{empty}","size":0,"kind":"other","lane":"default","created":0,"#,
+                r#""retention_class":"default","proof_class":"compiled","protected":false,"note":null}}}}"#,
+            ),
+            sequence = sequence,
+            previous = previous,
+            path = path,
+            empty = empty,
+        );
+        let checksum = hash(entry.as_bytes());
+        let line = format!("{{\"entry\":{entry},\"sha256\":\"{checksum}\"}}\n");
+        writer.write_all(line.as_bytes()).unwrap();
+        last = Some(hash(line.as_bytes()));
+    }
+    writer.flush().unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    let checkpoint = dir.join("manifest.head");
+    fs::write(
+        &checkpoint,
+        json!({"records": 20_000, "sha256": last}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&checkpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let before = fs::metadata(&journal).unwrap().len();
+
+    fs::write(fx.root.join("overflow"), b"abc").unwrap();
+    let error = fx
+        .run(&["add", "--root", "project", "overflow"])
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("20000 rows"), "{error}");
+    assert_eq!(fs::metadata(&journal).unwrap().len(), before);
+}
+
+#[test]
+fn a_writer_can_finish_an_interrupted_append_but_verify_leaves_it_alone() {
+    let fx = Fixture::new();
+    fx.bind();
+    let dir = fx.state.join("manifests/project");
+    let (journal, head) = (dir.join("manifest.jsonl"), dir.join("manifest.head"));
+    fs::write(fx.root.join("first"), b"one").unwrap();
+    fs::write(fx.root.join("second"), b"two").unwrap();
+    fx.run(&["add", "--root", "project", "first"]).unwrap();
+    let checkpoint = fs::read(&head).unwrap();
+    let prefix = fs::read(&journal).unwrap();
+    fx.run(&["add", "--root", "project", "second"]).unwrap();
+    let whole = fs::read(&journal).unwrap();
+    let suffix = &whole[prefix.len()..];
+    let pending = dir.join("manifest.pending");
+    fs::write(&pending, suffix).unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
+    let partial = &whole[..prefix.len() + 20];
+    fs::write(&journal, partial).unwrap();
+    fs::write(&head, &checkpoint).unwrap();
+
+    let refused = fx.run(&["verify", "--root", "project"]).unwrap();
+    assert_eq!(refused.exit_code, 4);
+    assert!(refused.data["chain_error"]
+        .as_str()
+        .unwrap()
+        .contains("line 2"));
+    assert_eq!(fs::read(&journal).unwrap(), partial);
+    assert_eq!(fs::read(&head).unwrap(), checkpoint);
+    assert_eq!(fs::read(&pending).unwrap(), suffix);
+
+    let writer = fx.run(&["add", "--root", "project", "second"]).unwrap();
+    assert_eq!(writer.data["changes"][0]["op"], "unchanged");
+    assert_eq!(fs::read(&journal).unwrap(), whole);
+    assert!(!pending.exists());
+    assert_eq!(
+        fx.run(&["verify", "--root", "project"]).unwrap().exit_code,
+        0
+    );
+}
+
+#[test]
+fn the_file_size_limit_leaves_the_existing_manifest_intact() {
+    use rustix::process::{getrlimit, setrlimit, Resource};
+
+    const LIMITED_CHILD: &str = "OXIDEPM_TEST_LIMIT_MANIFEST_FILE";
+    if std::env::var_os(LIMITED_CHILD).is_none() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_file_size_limit_leaves_the_existing_manifest_intact",
+                "--nocapture",
+            ])
+            .env(LIMITED_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}\n{}\n{}",
+            run.status,
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        return;
+    }
+
+    let fx = Fixture::new();
+    fx.bind();
+    fs::write(fx.root.join("first"), b"one").unwrap();
+    fs::write(fx.root.join("other"), b"two").unwrap();
+    fx.run(&["add", "--root", "project", "first"]).unwrap();
+    let dir = fx.state.join("manifests/project");
+    let journal = dir.join("manifest.jsonl");
+    let original = fs::read(&journal).unwrap();
+
+    // SAFETY: This process runs only this test. Ignoring the signal lets a failed
+    // write report its I/O error without terminating the test process.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    let mut limit = getrlimit(Resource::Fsize);
+    limit.current = Some(original.len() as u64 + 100);
+    setrlimit(Resource::Fsize, limit).unwrap();
+
+    let error = fx.run(&["add", "--root", "project", "other"]).unwrap_err();
+    assert!(error.to_string().contains("file size limit"), "{error}");
+    assert_eq!(fs::read(journal).unwrap(), original);
+    assert!(!dir.join("manifest.pending").exists());
+    assert_eq!(
+        fx.run(&["verify", "--root", "project"]).unwrap().exit_code,
+        0
+    );
+}

@@ -155,7 +155,7 @@ impl<'a> Journal<'a> {
                 dir.file(self.file, OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE)?
             }
         };
-        let mut file = file.ok_or_else(|| invalid("journal directory was removed"))?;
+        let mut file = file.ok_or_else(|| invalid("ledger directory was removed"))?;
         file.write_all(bytes)?;
         file.sync_data()?;
         match self.dir {

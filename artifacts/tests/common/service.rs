@@ -28,6 +28,9 @@ pub fn setup() -> Option<Env> {
     let enforced = status["sandbox"]["landlock_unix_connect"]
         .as_bool()
         .unwrap();
+    if std::env::var("OXIDEPM_TEST_LANDLOCK_ABI").as_deref() == Ok("8") {
+        assert!(!enforced, "{status}");
+    }
     let enable = env.cli_raw(&[
         "adapter",
         "enable",

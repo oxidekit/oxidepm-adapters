@@ -33,6 +33,7 @@ pub(super) fn execute(ctx: CommandContext<'_>, actor: &ActorView) -> io::Result<
     check_note(note)?;
 
     let inputs = paths(args, &ctx)?;
+    let mut manifest = Manifest::open(ctx.dir, !ctx.dry_run)?;
     let root = hash_file::open_root(&ctx.root)?;
     let mut bytes_hashed = 0;
     let mut result_bytes = RESULT_ITEMS_BYTES;
@@ -70,7 +71,6 @@ pub(super) fn execute(ctx: CommandContext<'_>, actor: &ActorView) -> io::Result<
         });
     }
 
-    let mut manifest = Manifest::open(ctx.dir, !ctx.dry_run)?;
     let current = &manifest.snapshot.rows;
     let mut new_rows = 0;
     let mut pending = Vec::new();

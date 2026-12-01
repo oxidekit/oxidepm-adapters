@@ -21,15 +21,13 @@ impl Service for ArtifactsService {
     async fn event(self: Arc<Self>, _event: EventParams) {}
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
-        let command = call.argv.first().map(String::as_str);
-        let manifest_call = command != Some("protect");
-        let hashes_files = matches!(command, Some("add" | "verify"));
+        let manifest_call = call.argv.first().map(String::as_str) != Some("protect");
         let reply = if call.verb == "artifacts" {
             let mut task = tokio::task::spawn_blocking(move || {
-                let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
                 if !manifest_call {
                     protect::execute(&self.state, &self.host, &call)
                 } else {
+                    let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
                     manifest::execute(
                         &self.state,
                         Path::new(&call.cwd),
@@ -45,8 +43,8 @@ impl Service for ArtifactsService {
             loop {
                 tokio::select! {
                     result = &mut task => break result.unwrap_or_else(|error| Err(io::Error::other(error))),
-                    _ = heartbeat.tick(), if hashes_files => {
-                        out.stderr("Still checking artifact files.\n");
+                    _ = heartbeat.tick(), if manifest_call => {
+                        out.stderr("Still working on the artifact manifest.\n");
                     }
                 }
             }

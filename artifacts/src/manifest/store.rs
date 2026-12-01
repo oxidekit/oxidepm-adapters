@@ -4,12 +4,15 @@ use std::io;
 
 use oxidepm_adapter_ledger::files::{invalid, PrivateDir};
 use oxidepm_adapter_ledger::journal::{hash, Journal, Record};
+use rustix::fs::OFlags;
+use rustix::process::{getrlimit, Resource};
 use serde::{Deserialize, Serialize};
 
 use super::roots::{lock, read_json, MANIFEST_LOCK};
 use super::rows::{valid_hash, Row};
 
 pub(super) const MAX_ROWS: usize = 20_000;
+const LOG: &str = "manifest.jsonl";
 const HEAD: &str = "manifest.head";
 const MAX_LINE: usize = 64 * 1024;
 
@@ -137,6 +140,7 @@ impl Manifest {
         }
         self.snapshot.apply(record, &line)?;
         if self.write {
+            check_journal_capacity(&self.dir, line.len())?;
             let journal = journal(&self.dir);
             journal.stage_and_append(&line)?;
             save_head(&self.dir, &self.snapshot.head)?;
@@ -176,6 +180,7 @@ fn replay(dir: &PrivateDir, write: bool) -> io::Result<Snapshot> {
         return Err(journal.bad_line(snapshot.head.records, "committed record is incomplete"));
     }
     if snapshot.head.records > saved.records {
+        check_journal_capacity(dir, suffix.len())?;
         journal.append(&suffix)?;
         save_head(dir, &snapshot.head)?;
     }
@@ -197,4 +202,23 @@ fn journal(dir: &PrivateDir) -> Journal<'_> {
 
 fn save_head(dir: &PrivateDir, head: &Head) -> io::Result<()> {
     dir.write_atomic(HEAD, &serde_json::to_vec(head)?)
+}
+
+fn check_journal_capacity(dir: &PrivateDir, additional: usize) -> io::Result<()> {
+    let Some(limit) = getrlimit(Resource::Fsize)
+        .current
+        .filter(|_| additional != 0)
+    else {
+        return Ok(());
+    };
+    let length = match dir.file(LOG, OFlags::RDONLY)? {
+        Some(file) => file.metadata()?.len(),
+        None => 0,
+    };
+    if length.saturating_add(additional as u64) > limit {
+        return Err(io::Error::other(format!(
+            "appending would exceed the journal file size limit ({limit} bytes)"
+        )));
+    }
+    Ok(())
 }

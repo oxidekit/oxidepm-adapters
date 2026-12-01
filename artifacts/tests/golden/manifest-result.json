@@ -1,0 +1,34 @@
+{
+  "list": {
+    "next_after": null,
+    "root": "project",
+    "rows": [
+      {
+        "created": 0,
+        "kind": "log",
+        "lane": "build",
+        "note": null,
+        "path": "out/build.log",
+        "proof_class": "compiled",
+        "protected": false,
+        "retention_class": "default",
+        "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "size": 3
+      }
+    ]
+  },
+  "verify": {
+    "chain_error": null,
+    "checked": 2,
+    "complete": true,
+    "matched": 1,
+    "mismatch_count": 1,
+    "mismatches": [
+      { "path": "sibling.log", "status": "unreadable" }
+    ],
+    "next_after": null,
+    "next_path": null,
+    "root": "project",
+    "stop_reason": null
+  }
+}
