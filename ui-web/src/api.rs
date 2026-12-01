@@ -29,9 +29,12 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::sync::{watch, Semaphore};
 
+use crate::config::LanesConfig;
 use crate::daemon::{Daemon, Fail, Limiter};
 use crate::guard::{self, Refusal, Rules, WS_PROTOCOL};
 use crate::hub::Hub;
+use crate::lanes::Document;
+use crate::sources::Sources;
 
 /// The adapter's name, as an app lists it under `adapters`.
 pub const ADAPTER: &str = "ui-web";
@@ -158,6 +161,10 @@ pub struct Shared {
     pub hub: Hub,
     limiter: Limiter,
     status: tokio::sync::Mutex<Option<CachedApps>>,
+    status_snapshot: tokio::sync::Mutex<Option<CachedApps>>,
+    sources: Sources,
+    lanes_config: LanesConfig,
+    source_scan: Arc<tokio::sync::Mutex<()>>,
     ws_slots: Arc<Semaphore>,
     in_flight: Arc<Semaphore>,
 }
@@ -169,6 +176,8 @@ impl Shared {
         rules: Rules,
         grant: Grant,
         hub: Hub,
+        sources: Sources,
+        lanes_config: LanesConfig,
     ) -> Arc<Shared> {
         Arc::new(Shared {
             daemon,
@@ -178,6 +187,10 @@ impl Shared {
             hub,
             limiter: Limiter::standard(),
             status: tokio::sync::Mutex::new(None),
+            status_snapshot: tokio::sync::Mutex::new(None),
+            sources,
+            lanes_config,
+            source_scan: Arc::new(tokio::sync::Mutex::new(())),
             ws_slots: Arc::new(Semaphore::new(MAX_WS)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         })
@@ -233,18 +246,54 @@ impl Shared {
 
     /// The apps, at most one question a second however many clients ask; a failure is reused too.
     async fn apps(&self) -> Result<Arc<Value>, ApiError> {
-        let mut last = self.status.lock().await;
+        self.cached_apps(&self.status, "status").await
+    }
+
+    async fn cached_apps(
+        &self,
+        cache: &tokio::sync::Mutex<Option<CachedApps>>,
+        request: &str,
+    ) -> Result<Arc<Value>, ApiError> {
+        let mut last = cache.lock().await;
         if let Some((at, answer)) = last.as_ref() {
             if at.elapsed() < STATUS_TTL {
                 return answer.clone();
             }
         }
         let answer = self
-            .ask_for(json!({ "type": "status" }), "status")
+            .ask_for(json!({ "type": request }), request)
             .await
             .map(|r| Arc::new(r["apps"].clone()));
         *last = Some((Instant::now(), answer.clone()));
         answer
+    }
+
+    pub async fn lanes(&self) -> Result<Document, ApiError> {
+        let (apps, snapshots) = tokio::try_join!(
+            self.apps(),
+            self.cached_apps(&self.status_snapshot, "status_snapshot")
+        )?;
+        let sources = self.sources.clone();
+        let config = self.lanes_config;
+        // A timed-out HTTP request can leave the blocking read in progress.
+        let scan = self.source_scan.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _scan = scan;
+            Document::load(&apps, &snapshots, &sources, config, chrono::Utc::now())
+        })
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not read lane sources",
+            )
+        })?
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "the daemon sent an invalid status reply",
+            )
+        })
     }
 }
 
@@ -256,6 +305,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/ping", get(ping))
+        .route("/api/lanes", get(lanes))
         .route("/api/processes", get(list).post(start))
         .route("/api/processes/:selector", get(show).delete(delete))
         .route("/api/processes/:selector/stop", post(stop))
@@ -374,6 +424,10 @@ fn cors_headers(response: &mut Response, origin: &str) {
         h.insert("access-control-allow-origin", value);
         h.append(VARY, HeaderValue::from_static("Origin"));
     }
+}
+
+async fn lanes(State(sh): State<Arc<Shared>>) -> Result<axum::Json<Document>, ApiError> {
+    Ok(axum::Json(sh.lanes().await?))
 }
 
 async fn not_found() -> ApiError {
@@ -853,6 +907,8 @@ mod tests {
             rules,
             grant(level),
             Hub::new(),
+            Sources::new(std::path::PathBuf::new()),
+            LanesConfig::default(),
         ))
     }
 
@@ -1318,6 +1374,8 @@ mod tests {
             rules,
             grant(HostLevel::Lifecycle),
             Hub::new(),
+            Sources::new(std::path::PathBuf::new()),
+            LanesConfig::default(),
         );
         let router = router(shared.clone());
         shared.set_key("another-key-another-key-another".to_string());

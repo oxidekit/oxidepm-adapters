@@ -1852,6 +1852,7 @@ version = "0.5.0-rc.4"
 dependencies = [
  "async-trait",
  "axum",
+ "chrono",
  "flate2",
  "futures",
  "getrandom 0.2.17",
@@ -1862,6 +1863,7 @@ dependencies = [
  "oxidepm-adapter-sdk",
  "oxidepm-core",
  "oxidepm-runtime-testkit",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

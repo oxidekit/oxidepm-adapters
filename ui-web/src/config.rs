@@ -25,6 +25,7 @@ pub struct Config {
     pub key: Option<String>,
     pub origin: Option<String>,
     pub allowed_hosts: Vec<String>,
+    pub lanes: LanesConfig,
 }
 
 impl Default for Config {
@@ -34,6 +35,23 @@ impl Default for Config {
             key: None,
             origin: None,
             allowed_hosts: Vec::new(),
+            lanes: LanesConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LanesConfig {
+    pub stuck_after_secs: u64,
+    pub stale_after_secs: u64,
+}
+
+impl Default for LanesConfig {
+    fn default() -> Self {
+        Self {
+            stuck_after_secs: 600,
+            stale_after_secs: 300,
         }
     }
 }
@@ -49,6 +67,8 @@ struct File {
     origin: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     allowed_hosts: Vec<String>,
+    #[serde(default)]
+    lanes: LanesConfig,
 }
 
 /// The configuration in `path`; `None` when there is no such file.
@@ -125,11 +145,20 @@ pub fn parse(text: &str) -> Result<Config, String> {
         }
         allowed_hosts.push(host.to_ascii_lowercase());
     }
+    for (name, value) in [
+        ("stuck_after_secs", file.lanes.stuck_after_secs),
+        ("stale_after_secs", file.lanes.stale_after_secs),
+    ] {
+        if !(30..=86_400).contains(&value) {
+            return Err(format!("lanes.{name} must be between 30 and 86400 seconds"));
+        }
+    }
     Ok(Config {
         listen,
         key: file.key,
         origin: file.origin,
         allowed_hosts,
+        lanes: file.lanes,
     })
 }
 
@@ -140,6 +169,7 @@ pub fn render(config: &Config) -> String {
         key: config.key.clone(),
         origin: config.origin.clone(),
         allowed_hosts: config.allowed_hosts.clone(),
+        lanes: config.lanes,
     };
     let body = toml::to_string(&file).unwrap_or_default();
     format!(
@@ -239,6 +269,10 @@ mod tests {
             key: Some(KEY.to_string()),
             origin: Some("https://pm.example.org".to_string()),
             allowed_hosts: vec!["pm.example.org".to_string()],
+            lanes: LanesConfig {
+                stuck_after_secs: 30,
+                stale_after_secs: 86_400,
+            },
         };
         assert_eq!(parse(&render(&c)).unwrap(), c);
         let bare = Config {

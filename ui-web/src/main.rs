@@ -6,8 +6,10 @@ mod config;
 mod daemon;
 mod guard;
 mod hub;
+mod lanes;
 mod server;
 mod service;
+mod sources;
 
 use oxidepm_adapter_sdk::Exit;
 

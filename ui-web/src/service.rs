@@ -26,6 +26,7 @@ use crate::daemon::HostDaemon;
 use crate::guard::Rules;
 use crate::hub::Hub;
 use crate::server;
+use crate::sources::Sources;
 
 /// How long to wait before trying to bind again (the port may be held by a process that is leaving).
 const REBIND: Duration = Duration::from_secs(5);
@@ -146,6 +147,8 @@ impl Web {
             rules,
             self.grant,
             self.hub.clone(),
+            Sources::new(self.state_dir.clone()),
+            config.lanes,
         );
         let task = tokio::spawn(accept(config.listen, api::router(shared.clone())));
         let mut inner = self.lock();
