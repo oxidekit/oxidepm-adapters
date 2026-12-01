@@ -24,6 +24,7 @@ pub struct Config {
     pub slot_rules: BTreeMap<String, SlotRule>,
     pub protected_paths: Vec<PathBuf>,
     pub ledger: LedgerConfig,
+    pub gate: GateConfig,
 }
 
 impl Default for Config {
@@ -39,7 +40,63 @@ impl Default for Config {
             slot_rules: BTreeMap::new(),
             protected_paths: Vec::new(),
             ledger: LedgerConfig::default(),
+            gate: GateConfig::default(),
         }
+    }
+}
+
+pub(crate) const MAX_GATE_LEASE_SECONDS: i64 = 86_400;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GateConfig {
+    pub lease_seconds: i64,
+    pub aging_seconds_per_slot: i64,
+    pub starvation_seconds: i64,
+    pub max_queue: i64,
+    pub max_queue_per_project: i64,
+    pub job_log_bytes: i64,
+    pub tick_ms: i64,
+}
+
+impl Default for GateConfig {
+    fn default() -> Self {
+        Self {
+            lease_seconds: 7200,
+            aging_seconds_per_slot: 60,
+            starvation_seconds: 900,
+            max_queue: 256,
+            max_queue_per_project: 64,
+            job_log_bytes: 8 * 1024 * 1024,
+            tick_ms: 1000,
+        }
+    }
+}
+
+impl GateConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let max_u32 = i64::from(u32::MAX);
+        for (key, value, max) in [
+            ("lease_seconds", self.lease_seconds, MAX_GATE_LEASE_SECONDS),
+            (
+                "aging_seconds_per_slot",
+                self.aging_seconds_per_slot,
+                max_u32,
+            ),
+            ("starvation_seconds", self.starvation_seconds, max_u32),
+            ("max_queue", self.max_queue, max_u32),
+            ("max_queue_per_project", self.max_queue_per_project, max_u32),
+            ("job_log_bytes", self.job_log_bytes, i64::MAX),
+            ("tick_ms", self.tick_ms, max_u32),
+        ] {
+            if !(1..=max).contains(&value) {
+                return Err(ConfigError::new(
+                    "E_GUARD_CONFIG_GATE",
+                    format!("gate.{key} must be in 1..={max}"),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -217,6 +274,7 @@ impl Config {
 
         slots::validate(self)?;
         self.ledger.validate()?;
+        self.gate.validate()?;
         for path in &self.protected_paths {
             if !valid_path(path) {
                 return Err(ConfigError::new(
@@ -398,6 +456,38 @@ mod tests {
         assert_eq!(config.sample_interval_seconds, 10);
         assert_eq!(config.minimum_dwell_seconds, 30);
         assert_eq!(config.release_spacing_seconds, 30);
+    }
+
+    #[test]
+    fn reads_gate_settings_and_defaults() {
+        let defaults = Config::parse("").unwrap();
+        let explicit = Config::parse(
+            "[gate]\nlease_seconds = 7200\naging_seconds_per_slot = 60\nstarvation_seconds = 900\nmax_queue = 256\nmax_queue_per_project = 64\njob_log_bytes = 8388608\ntick_ms = 1000\n",
+        )
+        .unwrap();
+        assert_eq!(explicit, defaults);
+        assert_ne!(
+            Config::parse("[gate]\nlease_seconds = 1\n").unwrap(),
+            defaults
+        );
+    }
+
+    #[test]
+    fn refuses_out_of_range_gate_settings() {
+        for (key, too_large) in [
+            ("lease_seconds", Some(86_401_i64)),
+            ("aging_seconds_per_slot", Some(4_294_967_296)),
+            ("starvation_seconds", Some(4_294_967_296)),
+            ("max_queue", Some(4_294_967_296)),
+            ("max_queue_per_project", Some(4_294_967_296)),
+            ("job_log_bytes", None),
+            ("tick_ms", Some(4_294_967_296)),
+        ] {
+            for value in [-1, 0].into_iter().chain(too_large) {
+                assert_error(&format!("[gate]\n{key} = {value}"), "E_GUARD_CONFIG_GATE");
+            }
+        }
+        assert_error("[gate]\nunknown = 1", "E_GUARD_CONFIG_TOML");
     }
 
     #[test]

@@ -90,6 +90,22 @@ declarations and do not widen this grant. Disk ledger roots need their own
 read entries, described under Disk ledger.
 Mount space is sampled using `statfs` with ordinary path traversal permissions.
 
+### Gate settings
+
+Use the `[gate]` table to configure the queue engine. Each value is a positive
+integer. The lease is limited to 86,400 seconds. The log size accepts any
+positive TOML integer. The remaining settings accept values up to 4,294,967,295.
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `lease_seconds` | Time a granted ticket can hold slots | 7,200 seconds |
+| `aging_seconds_per_slot` | Wait time that offsets one slot a project already holds | 60 seconds |
+| `starvation_seconds` | Wait time after which a ticket can reserve its pool | 900 seconds |
+| `max_queue` | Maximum waiting tickets across all projects | 256 |
+| `max_queue_per_project` | Maximum waiting tickets for one project | 64 |
+| `job_log_bytes` | Size limit before job log rotation | 8 MiB |
+| `tick_ms` | Interval between queue checks | 1,000 milliseconds |
+
 ## Disk ledger
 
 The ledger reports how many bytes each lane's directories use, for example a
