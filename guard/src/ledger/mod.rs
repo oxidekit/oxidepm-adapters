@@ -6,6 +6,9 @@
 
 pub mod btrfs_du;
 pub mod cache;
+pub mod lane_states;
+pub mod leftovers;
+mod orphans;
 pub mod protect;
 pub mod scan;
 
@@ -20,6 +23,7 @@ use serde::Serialize;
 
 use crate::config::LedgerConfig;
 use cache::{Cache, CachedLane, Figure};
+use orphans::{Discovery, OrphanRoot};
 use protect::Protection;
 use scan::{Budget, LaneScan, Step};
 
@@ -29,6 +33,8 @@ struct Lane {
     figure: Option<Figure>,
     rescan_required: bool,
     due: Instant,
+    orphan: bool,
+    contains_lane: bool,
 }
 
 /// What one tick did.
@@ -37,6 +43,7 @@ pub struct Tick {
     pub lane: Option<String>,
     pub ops: u32,
     pub finished: bool,
+    discovery_finished: bool,
 }
 
 /// The ledger as reported to callers.
@@ -51,6 +58,10 @@ pub struct LaneReport {
     pub roots: Vec<PathBuf>,
     pub scanning: bool,
     pub figure: Option<Figure>,
+    #[serde(skip)]
+    pub orphan: bool,
+    #[serde(skip)]
+    pub contains_lane: bool,
 }
 
 pub struct Ledger {
@@ -62,6 +73,8 @@ pub struct Ledger {
     rescan: Duration,
     cache: Cache,
     protection: Arc<Protection>,
+    discovery: Option<Discovery>,
+    discover_next: bool,
 }
 
 impl Ledger {
@@ -105,6 +118,8 @@ impl Ledger {
                     figure,
                     rescan_required: !same_protection && cache.lanes.contains_key(name),
                     due,
+                    orphan: false,
+                    contains_lane: false,
                 },
             );
         }
@@ -112,6 +127,10 @@ impl Ledger {
             cache.lanes.clear();
         }
         cache.protection = Some(protection.as_ref().clone());
+        let discovery = (!config.orphans.parents.is_empty()).then(|| {
+            let roots: Vec<_> = config.roots().into_iter().map(Path::to_owned).collect();
+            Discovery::new(config.orphans.parents.clone(), &roots, now)
+        });
         Self {
             dir: dir.to_owned(),
             order: lanes.keys().cloned().collect(),
@@ -124,11 +143,20 @@ impl Ledger {
             rescan,
             cache,
             protection,
+            discovery,
+            discover_next: true,
         }
     }
 
     /// Advance the next lane that has a pass running or is due, by one budget of work.
     pub fn tick(&mut self, now: Instant) -> Tick {
+        if self.discover_next {
+            if let Some(tick) = self.discover(now) {
+                self.discover_next = false;
+                return tick;
+            }
+        }
+        self.discover_next = true;
         let count = self.order.len();
         for offset in 0..count {
             let index = (self.cursor + offset) % count;
@@ -150,6 +178,7 @@ impl Ledger {
                     lane: Some(name),
                     ops,
                     finished: false,
+                    discovery_finished: false,
                 },
                 Step::Done { ops, figure } => {
                     lane.scan = None;
@@ -170,11 +199,68 @@ impl Ledger {
                         lane: Some(name),
                         ops,
                         finished: true,
+                        discovery_finished: false,
                     }
                 }
             };
         }
-        Tick::default()
+        self.discover(now).unwrap_or_default()
+    }
+
+    fn discover(&mut self, now: Instant) -> Option<Tick> {
+        let discovery = self
+            .discovery
+            .as_mut()
+            .filter(|discovery| now >= discovery.due)?;
+        let (ops, roots) = discovery.step(self.budget, now, self.rescan);
+        let discovery_finished = roots.is_some();
+        if let Some(roots) = roots {
+            self.update_orphans(roots, now);
+        }
+        Some(Tick {
+            ops,
+            discovery_finished,
+            ..Tick::default()
+        })
+    }
+
+    fn update_orphans(&mut self, roots: impl Iterator<Item = OrphanRoot>, now: Instant) {
+        let mut discovered = BTreeMap::new();
+        let mut counts = BTreeMap::new();
+        for root in roots {
+            let child = root.path.file_name().expect("orphan child has a name");
+            let name = format!("orphan:{}", child.to_string_lossy());
+            let count = counts.entry(name.clone()).or_insert(0);
+            *count += 1;
+            let name = if *count == 1 {
+                name
+            } else {
+                format!("{name}/{count}")
+            };
+            discovered.insert(name, root);
+        }
+        self.lanes.retain(|name, lane| {
+            !lane.orphan
+                || discovered
+                    .get(name)
+                    .is_some_and(|root| lane.roots == [root.path.as_path()])
+        });
+        self.cache
+            .lanes
+            .retain(|name, _| self.lanes.contains_key(name));
+        for (name, root) in discovered {
+            let lane = self.lanes.entry(name).or_insert_with(|| Lane {
+                roots: vec![root.path],
+                scan: None,
+                figure: None,
+                rescan_required: false,
+                due: now,
+                orphan: true,
+                contains_lane: root.contains_lane,
+            });
+            lane.contains_lane = root.contains_lane;
+        }
+        self.order = self.lanes.keys().cloned().collect();
     }
 
     pub fn report(&self) -> Report {
@@ -189,6 +275,8 @@ impl Ledger {
                             roots: lane.roots.clone(),
                             scanning: lane.scan.is_some() || lane.rescan_required,
                             figure: lane.figure.clone(),
+                            orphan: lane.orphan,
+                            contains_lane: lane.contains_lane,
                         },
                     )
                 })
@@ -222,7 +310,7 @@ pub fn run(mut ledger: Ledger, period: Duration, stop: Receiver<()>, publish: im
     announce(&ledger);
     loop {
         let tick = ledger.tick(Instant::now());
-        if tick.finished || tick.lane.is_some() {
+        if tick.lane.is_some() || tick.discovery_finished {
             announce(&ledger);
         }
         match stop.recv_timeout(period) {

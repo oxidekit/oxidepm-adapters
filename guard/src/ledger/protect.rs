@@ -65,6 +65,12 @@ impl Protection {
         self.paths.is_empty() && self.names.is_empty()
     }
 
+    pub(super) fn has_descendant(&self, path: &Path) -> bool {
+        self.paths
+            .iter()
+            .any(|configured| configured.starts_with(path))
+    }
+
     fn entry_match(&self, path: &Path, file_id: Option<FileId>) -> Option<Match> {
         if file_id.is_some_and(|id| self.directories.contains(&id)) {
             Some(Match::Directory)
@@ -182,7 +188,7 @@ mod tests {
         fs::write(&kept, b"record").unwrap();
         let link = dir.path().join("link");
         symlink(&kept, &link).unwrap();
-        let protection = Protection::new(&[link.clone()], &[]);
+        let protection = Protection::new(std::slice::from_ref(&link), &[]);
         assert_eq!(protection.check(&link), Some(Match::Path));
         assert_eq!(protection.check(&kept), Some(Match::Path));
     }

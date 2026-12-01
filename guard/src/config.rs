@@ -160,6 +160,8 @@ pub struct LedgerConfig {
     pub max_millis_per_tick: u32,
     pub rescan_interval_seconds: u32,
     pub lanes: BTreeMap<String, LaneConfig>,
+    pub orphans: OrphanConfig,
+    pub leftovers: ReclaimConfig,
 }
 
 impl Default for LedgerConfig {
@@ -170,7 +172,27 @@ impl Default for LedgerConfig {
             max_millis_per_tick: 200,
             rescan_interval_seconds: 3600,
             lanes: BTreeMap::new(),
+            orphans: OrphanConfig::default(),
+            leftovers: ReclaimConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OrphanConfig {
+    pub parents: Vec<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReclaimConfig {
+    pub min_age_days: u32,
+}
+
+impl Default for ReclaimConfig {
+    fn default() -> Self {
+        Self { min_age_days: 7 }
     }
 }
 
@@ -364,6 +386,16 @@ impl LedgerConfig {
             .collect()
     }
 
+    pub fn read_paths(&self) -> Vec<&Path> {
+        let mut paths = self.roots();
+        for parent in &self.orphans.parents {
+            if !paths.contains(&parent.as_path()) {
+                paths.push(parent);
+            }
+        }
+        paths
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         let fail = |detail: String| Err(ConfigError::new("E_GUARD_CONFIG_LEDGER", detail));
         for (name, value) in [
@@ -391,11 +423,7 @@ impl LedgerConfig {
             ));
         }
         for (index, root) in roots.iter().enumerate() {
-            if !valid_path(root)
-                || root.parent().is_none()
-                || root.as_os_str().len() > 512
-                || root.starts_with("/proc")
-            {
+            if !valid_ledger_root(root) {
                 return fail(format!(
                     "lane root {root:?} must be an absolute directory path below the file system root, without '..' or control characters"
                 ));
@@ -408,8 +436,30 @@ impl LedgerConfig {
                 }
             }
         }
+        let mut parents = BTreeSet::new();
+        for parent in &self.orphans.parents {
+            if !valid_ledger_root(parent) || !parents.insert(parent.as_path()) {
+                return Err(ConfigError::new(
+                    "E_GUARD_CONFIG_ORPHANS",
+                    format!("orphan parent {parent:?} must be a distinct absolute directory path below the file system root, without '..' or control characters"),
+                ));
+            }
+        }
+        if self.read_paths().len() > MAX_LEDGER_ROOTS {
+            return Err(ConfigError::new(
+                "E_GUARD_CONFIG_ORPHANS",
+                format!("at most {MAX_LEDGER_ROOTS} lane roots and orphan parents fit in the read grant"),
+            ));
+        }
         Ok(())
     }
+}
+
+fn valid_ledger_root(path: &Path) -> bool {
+    valid_path(path)
+        && path.parent().is_some()
+        && path.as_os_str().len() <= 512
+        && !path.starts_with("/proc")
 }
 
 pub(crate) fn valid_tag(tag: &str) -> bool {

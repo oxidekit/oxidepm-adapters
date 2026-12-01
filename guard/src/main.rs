@@ -92,6 +92,8 @@ struct Guard {
     admission: JoinHandle<()>,
     ledger: watch::Receiver<LedgerReport>,
     ledger_roots: Vec<String>,
+    protection: Arc<Protection>,
+    reclaim_min_age_days: u32,
     ledger_stop: Mutex<Option<ledger::StopHandle>>,
 }
 
@@ -132,12 +134,16 @@ async fn main() {
             &config.protected_names,
         ));
         let ledger_roots: Vec<String> = ledger_config
-            .roots()
+            .read_paths()
             .iter()
             .map(|root| root.display().to_string())
             .collect();
-        let ledger =
-            Ledger::open_with_protection(state_dir, &ledger_config, protection, Instant::now());
+        let ledger = Ledger::open_with_protection(
+            state_dir,
+            &ledger_config,
+            protection.clone(),
+            Instant::now(),
+        );
         let (ledger_report, ledger_status) = watch::channel(ledger.report());
         let (ledger_stop, ledger_stopped) = mpsc::channel();
         let ledger_period = Duration::from_secs(u64::from(ledger_config.tick_seconds));
@@ -180,7 +186,7 @@ async fn main() {
             status: hold_status,
         };
         let ledger_writer = writer.clone();
-        let ledger_enabled = !ledger_config.lanes.is_empty();
+        let ledger_enabled = !ledger_roots.is_empty();
         tokio::spawn(async move {
             let mut writer = ledger_writer;
             if !ledger_enabled || writer.wait_for(Option::is_some).await.is_err() {
@@ -205,6 +211,8 @@ async fn main() {
             gate_timer,
             ledger: ledger_status,
             ledger_roots,
+            protection,
+            reclaim_min_age_days: ledger_config.leftovers.min_age_days,
             ledger_stop: Mutex::new(Some(ledger_stop)),
             store,
             writer,

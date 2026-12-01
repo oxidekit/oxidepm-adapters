@@ -16,8 +16,9 @@ launch holds by tag, and schedules builds that ask for a turn.
   tickets under `result.queue`. See [Build-gate](#build-gate).
 
 - `oxidepm guard ledger [--lane NAME] [--json]` prints the disk ledger. See
-  [Disk ledger](#disk-ledger). `ledger --grant` lists the lane roots a read grant
-  needs.
+  [Disk ledger](#disk-ledger). `ledger --grant` lists the lane roots and orphan
+  parents that need read grants. `ledger --leftovers` reports estimated
+  reclaimable space by lane.
 
 The `space` and `yield` subcommands return an unavailable message.
 
@@ -30,6 +31,7 @@ stderr log at `$OXIDEPM_HOME/adapter-logs/guard/stderr.log`.
 
 ```toml
 protected_paths = ["/srv/build/evidence"]
+protected_names = ["evidence", "corpus"]
 sample_interval_seconds = 10
 hold_sync_interval_ms = 500
 minimum_dwell_seconds = 30
@@ -71,11 +73,14 @@ freeze_slots = 0
 | `tags` | OxidePM app names mapped to lists of distinct Guard tags | Empty |
 | `slot_rules` | Named pools with bounds, optional state limits, and optional metric rules | Empty |
 | `protected_paths` | List of absolute literal paths | Empty |
+| `protected_names` | List of literal entry names | Empty |
 | `ledger.lanes` | Lane names mapped to `roots`, lists of absolute directories | Empty |
 | `ledger.tick_seconds` | Positive integer seconds between scan slices | 5 |
 | `ledger.max_entries_per_tick` | Positive integer operation budget per slice | 500 |
 | `ledger.max_millis_per_tick` | Positive integer time limit per slice | 200 |
 | `ledger.rescan_interval_seconds` | Positive integer seconds between passes over a lane | 3600 |
+| `ledger.orphans.parents` | Absolute parent directories to look for unassigned lane roots | Empty |
+| `ledger.leftovers.min_age_days` | Minimum age in whole days for finished and orphan lanes | 7 |
 
 Mount names, pool names, and tag segments use 1 to 64 ASCII letters, digits,
 underscores, or hyphens and cannot begin with a hyphen. Colons may separate
@@ -126,7 +131,7 @@ roots = ["/srv/lanes/lane-a/work", "/srv/lanes/lane-a/target"]
 
 Lane names follow the mount name rules. Roots are absolute paths without `..`.
 No root may equal or contain another root, which would count files twice. At
-most 26 roots fit in the read grant.
+most 26 distinct roots and orphan parents fit in the read grant.
 
 ### How it scans
 
@@ -160,6 +165,8 @@ running, and the last completed figure:
 | `accuracy` | `exact` or `upper_bound` |
 | `reach` | `ok`, `partial` when a root could not be opened, or `unreachable` |
 | `notes` | Plain reasons for a bound, skipped directories and unreadable entries |
+| `newest_modified` | Latest modification time among the roots and entries seen |
+| `protected_hits` | First 64 protected entries, relative to their own roots. A dot denotes a root itself |
 
 On btrfs the ledger reads each file's extent map, which needs only read access, and
 splits bytes by the shared flag. Shared extents are counted once per lane by
@@ -171,13 +178,13 @@ read are not counted and are noted.
 
 ### Granting access to lane roots
 
-The default grant contains no lane roots, and configuration cannot widen it. A
+The default grant contains no lane roots or orphan parents. Configuration cannot widen it. A
 configured root outside the grant is reported as `unreachable` with a note.
 Lane roots are specific to a machine, so granting them is a separate, explicit
 step.
 
 1. Write the lanes in `config.toml` and run `oxidepm guard ledger --grant`. It
-   prints the absolute path of each configured root.
+   prints the absolute path of each configured root and orphan parent.
 2. Make a local copy of the adapter package with those paths added to
    `permissions.fs.read` in its manifest, and import it with the archive's
    sha256: `oxidepm adapter import PACKAGE --sha256 HASH`. Use dedicated
@@ -191,6 +198,58 @@ step.
 Each added path lets Guard read file names, sizes, and extent maps below that
 directory. It cannot write there, change anything there, or reach other paths.
 The official package keeps the unchanged grant.
+
+### Protected paths
+
+Set `protected_paths` and `protected_names` at the top level of `config.toml`.
+A protected path covers itself and everything beneath it. Use absolute paths
+without `..`. Guard records the configured path and its resolved location at
+startup. It also matches existing protected directories by device and inode,
+so another path to the same directory is covered.
+
+A protected name is one literal path component such as `evidence` or `corpus`.
+It protects any entry with that name at any depth and everything beneath it.
+The scan still counts protected files in the disk figures. A single hit
+excludes the entire lane from reclaimable space. Put evidence in its own lane
+if you want the report to estimate space separately for build outputs.
+
+Run `oxidepm guard ledger protect-check /srv/build/evidence/result` to see
+whether a path matches and why. The check resolves parent directories and
+examines a final symlink as an entry in its own right.
+
+### Leftovers report
+
+Run `oxidepm guard ledger --leftovers` to see disk use, state, age, and
+estimated reclaimable space by lane. Add `--json` to print an object with a
+`rows` array. Rows are ordered by reclaimable bytes, then age, both highest
+first, with the lane name breaking ties. The report reads scan results and
+deletes nothing.
+
+Record lane state with `oxidepm guard ledger lane-state lane-a=finished lane-b=merged`.
+A person can set `active`, `finished`, `merged`, or `superseded` for one or
+more lanes in the same call. Use `lane-state --list` to see saved states and
+update times. Put `--dry-run` before `guard` to preview an update without
+saving it. A lane with no state record is `unknown`.
+
+```toml
+[ledger.orphans]
+parents = ["/srv/build/unassigned"]
+
+[ledger.leftovers]
+min_age_days = 7
+```
+
+Each immediate child directory outside the configured lane roots becomes an
+`orphan:CHILD` lane. If multiple children have the same name, the report adds
+a numbered suffix to distinguish them. Guard looks for these directories when
+it starts and again at the scan interval. Add the parent to the read grant.
+
+Merged and superseded lanes can contribute to the estimate immediately.
+Finished and orphan lanes must reach the minimum age, measured from the newest
+modification seen during the scan. The estimate uses own bytes when available
+and allocated bytes otherwise. Protected, active, unknown, unreachable, and
+still-scanning lanes contribute zero. An orphan that contains a configured
+lane also contributes zero.
 
 ## Floors and hysteresis
 

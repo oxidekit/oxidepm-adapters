@@ -1,12 +1,16 @@
 use std::fs::File;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use oxidepm_adapter_guard::config::valid_path;
 use oxidepm_adapter_guard::gate::{
     Env, Gate, Request, RetryRelease, Until, Yield, Yields, DONE_GRACE_SECONDS,
 };
 use oxidepm_adapter_guard::holds::HoldRule;
+use oxidepm_adapter_guard::ledger::lane_states::{parse_updates, LaneStates};
+use oxidepm_adapter_guard::ledger::leftovers::{self, ReclaimRow};
 use oxidepm_adapter_guard::ledger::{self, Report as LedgerReport};
 use oxidepm_adapter_guard::publish::{reason_token, PublicGate, PublicWaiter};
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
@@ -17,7 +21,7 @@ use tokio::time;
 
 use crate::Guard;
 
-const LEDGER_USAGE: &str = "Usage: oxidepm guard ledger [--lane NAME] [--json] | --grant";
+const LEDGER_USAGE: &str = "Usage: oxidepm guard ledger [--lane NAME] [--json] | --grant | --leftovers [--json]\n       oxidepm guard ledger lane-state NAME=STATE [NAME=STATE...] | --list\n       oxidepm guard ledger protect-check PATH";
 const HOLD_USAGE: &str =
     "Usage: oxidepm guard hold add TAG --reason REASON --until RFC3339 | list | lift TAG";
 const GATE_USAGE: &str = "Usage: oxidepm guard gate acquire --project P --class C [--weight N] [--tag T]... [--lane L] [--label TEXT] [--log PATH] [--lease SECONDS] [--retry NAME] [--mutex KEY]\n       oxidepm guard gate release ID [--exit CODE [--conflict [--next-log PATH]]]\n       oxidepm guard gate renew ID --lease SECONDS\n       oxidepm guard gate cancel ID\n       oxidepm guard gate queue [--json]";
@@ -119,7 +123,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                     Err(error) => error,
                 }
             }
-            ("guard", ["ledger", args @ ..]) => match guard.ledger_command(args) {
+            ("guard", ["ledger", args @ ..]) => match guard.ledger_command(args, &call.actor, call.dry_run).await {
                 Ok((text, result)) => {
                     out.stdout(text);
                     return InvokeResult {
@@ -146,7 +150,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 };
             }
             ("guard", ["space", ..]) => "guard space is not available yet".into(),
-            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant | yield start|off|list".to_string(),
+            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger --help | yield start|off|list".to_string(),
         };
     refuse(out, message)
 }
@@ -202,8 +206,14 @@ impl Guard {
         self.gate.invoke(command, permit).await
     }
 
-    fn ledger_command(&self, args: &[&str]) -> Result<(String, Value), String> {
+    async fn ledger_command(
+        &self,
+        args: &[&str],
+        actor: &ActorView,
+        dry_run: bool,
+    ) -> Result<(String, Value), String> {
         match args {
+            ["--help" | "help"] => Ok((format!("{LEDGER_USAGE}\n"), Value::Null)),
             ["--grant"] => {
                 let text = self
                     .ledger_roots
@@ -211,11 +221,44 @@ impl Guard {
                     .map(|root| format!("{root}\n"))
                     .collect::<String>();
                 let text = if text.is_empty() {
-                    "No lane roots are configured.\n".to_owned()
+                    "No lane roots or orphan parents are configured.\n".to_owned()
                 } else {
                     text
                 };
                 Ok((text, json!({"fs_read": self.ledger_roots})))
+            }
+            ["--leftovers"] | ["--leftovers", "--json"] | ["--json", "--leftovers"] => {
+                let states = LaneStates::load(&self.store.dir).map_err(lane_state_error)?;
+                let report = self.ledger.borrow();
+                let rows = leftovers::rows(&report, &states, self.reclaim_min_age_days, Utc::now());
+                let result = json!({"rows": rows});
+                let text = if args.contains(&"--json") {
+                    format!("{result}\n")
+                } else {
+                    reclaim_text(&rows)
+                };
+                Ok((text, result))
+            }
+            ["lane-state", args @ ..] if actor.class == "human" => {
+                self.lane_state_command(args, dry_run).await
+            }
+            ["lane-state", ..] => Err("only a person may use Guard lane state commands".into()),
+            ["protect-check", path] => {
+                let path = Path::new(path);
+                if !valid_path(path) {
+                    return Err("protect-check requires an absolute path without '..' or control characters".into());
+                }
+                let protection = self.protection.check(path);
+                let reason =
+                    protection.map_or("no configured protection matched", |hit| hit.reason());
+                let protected = protection.is_some();
+                let answer = if protected { "yes" } else { "no" };
+                Ok((
+                    format!("protected {answer}: {reason}\n"),
+                    json!({
+                        "path": path, "protected": protected, "reason": reason
+                    }),
+                ))
             }
             [] | ["--json"] | ["--lane", _] | ["--lane", _, "--json"] | ["--json", "--lane", _] => {
                 let mut report = self.ledger.borrow().clone();
@@ -235,6 +278,48 @@ impl Guard {
             }
             _ => Err(LEDGER_USAGE.into()),
         }
+    }
+
+    async fn lane_state_command(
+        &self,
+        args: &[&str],
+        dry_run: bool,
+    ) -> Result<(String, Value), String> {
+        if args == ["--list"] {
+            let states = LaneStates::load(&self.store.dir).map_err(lane_state_error)?;
+            let text = if states.lanes.is_empty() {
+                "No lane states are recorded.\n".into()
+            } else {
+                states
+                    .lanes
+                    .iter()
+                    .map(|(name, record)| {
+                        format!(
+                            "{name} {} {}\n",
+                            record.state.as_str(),
+                            record.updated_at.to_rfc3339()
+                        )
+                    })
+                    .collect()
+            };
+            return Ok((text, json!(states)));
+        }
+        if args.is_empty() {
+            return Err(LEDGER_USAGE.into());
+        }
+        let updates = parse_updates(args, Utc::now())?;
+        if !dry_run {
+            let _permit = self.wait_for_writer().await?;
+            let mut states = LaneStates::load(&self.store.dir).map_err(lane_state_error)?;
+            states.lanes.extend(updates.clone());
+            states.save(&self.store.dir).map_err(lane_state_error)?;
+        }
+        let action = if dry_run { "Would set" } else { "Set" };
+        let text = updates
+            .iter()
+            .map(|(name, record)| format!("{action} {name} to {}\n", record.state.as_str()))
+            .collect();
+        Ok((text, json!({"lanes": updates, "dry_run": dry_run})))
     }
 
     fn active_holds(&self) -> Vec<HoldRule> {
@@ -671,6 +756,34 @@ fn number<T: std::str::FromStr>(value: &str, option: &str) -> Result<T, String> 
 
 fn gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+fn lane_state_error(error: std::io::Error) -> String {
+    format!("lane-states.json: {error}")
+}
+
+fn reclaim_text(rows: &[ReclaimRow<'_>]) -> String {
+    if rows.is_empty() {
+        return "No ledger lanes are available.\n".into();
+    }
+    let mut text = String::new();
+    for row in rows {
+        let age = row
+            .age_days
+            .map_or("age unknown".to_owned(), |days| format!("{days} days old"));
+        text.push_str(&format!(
+            "{:?}: {}, {age}, allocated {}, reclaimable {} ({})\n",
+            row.lane,
+            row.state,
+            gib(row.allocated_bytes),
+            gib(row.reclaimable_bytes),
+            row.reason,
+        ));
+        for hit in row.protected_hits {
+            text.push_str(&format!("  protected: {hit:?}\n"));
+        }
+    }
+    text
 }
 
 fn ledger_text(report: &LedgerReport) -> String {

@@ -42,7 +42,7 @@ struct Root {
     path: PathBuf,
     canonical: Option<PathBuf>,
     fd: OwnedFd,
-    dev: u64,
+    stat: Stat,
     btrfs: bool,
 }
 
@@ -94,29 +94,9 @@ impl LaneScan {
     pub fn with_protection(roots: &[PathBuf], protection: Arc<Protection>) -> Self {
         let mut opened = Vec::new();
         let mut unreachable = Vec::new();
-        let mut protected_hits = Vec::new();
-        let mut newest_modified = None;
         for path in roots {
-            let opened_root = open_root(path);
-            let root_id = || {
-                opened_root
-                    .as_ref()
-                    .ok()
-                    .map(|(_, stat)| (stat.st_dev, stat.st_ino))
-            };
-            if protected_hits.len() < MAX_PROTECTED_HITS
-                && protection.check_with_id(path, root_id).is_some()
-            {
-                protected_hits.push(".".to_owned());
-            }
-            match opened_root {
-                Ok((mut root, stat)) => {
-                    newest_modified = newest_modified.max(modified(&stat));
-                    if !protection.is_empty() {
-                        root.canonical = std::fs::canonicalize(path).ok().filter(|p| p != path);
-                    }
-                    opened.push(root);
-                }
+            match open_root(path) {
+                Ok(root) => opened.push(root),
                 Err(reason) => unreachable.push((path.clone(), reason)),
             }
         }
@@ -135,8 +115,8 @@ impl LaneScan {
             linked: HashSet::new(),
             extents: HashSet::new(),
             protection,
-            protected_hits,
-            newest_modified,
+            protected_hits: Vec::new(),
+            newest_modified: None,
         }
     }
 
@@ -183,8 +163,22 @@ impl LaneScan {
     }
 
     fn open_dir(&mut self, root_index: usize, rel: PathBuf) {
-        let root = &self.roots[root_index];
+        let root = &mut self.roots[root_index];
         let fd = if rel.as_os_str().is_empty() {
+            self.newest_modified = self.newest_modified.max(modified(&root.stat));
+            if !self.protection.is_empty() && self.protected_hits.len() < MAX_PROTECTED_HITS {
+                let id = (root.stat.st_dev, root.stat.st_ino);
+                if self
+                    .protection
+                    .check_with_id(&root.path, || Some(id))
+                    .is_some()
+                {
+                    self.protected_hits.push(".".to_owned());
+                }
+                root.canonical = std::fs::canonicalize(&root.path)
+                    .ok()
+                    .filter(|p| p != &root.path);
+            }
             rustix::io::dup(&root.fd).map_err(io::Error::from)
         } else {
             openat2(
@@ -256,7 +250,7 @@ impl LaneScan {
         }
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
-                if stat.st_dev != root.dev {
+                if stat.st_dev != root.stat.st_dev {
                     self.counts.skipped_mounts += 1;
                 } else {
                     self.counts.directories += 1;
@@ -398,9 +392,10 @@ fn modified(stat: &Stat) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(stat.st_mtime, stat.st_mtime_nsec as u32)
 }
 
-fn open_root(path: &Path) -> Result<(Root, Stat), String> {
+fn open_root(path: &Path) -> Result<Root, String> {
+    let path: PathBuf = path.components().collect();
     let fd = open(
-        path,
+        &path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
@@ -418,14 +413,11 @@ fn open_root(path: &Path) -> Result<(Root, Stat), String> {
     })?;
     let stat = rustix::fs::fstat(&fd).map_err(|error| format!("could not be read: {error}"))?;
     let btrfs = btrfs_du::is_btrfs(fd.as_fd());
-    Ok((
-        Root {
-            path: path.to_owned(),
-            canonical: None,
-            fd,
-            dev: stat.st_dev,
-            btrfs,
-        },
+    Ok(Root {
+        path,
+        canonical: None,
+        fd,
         stat,
-    ))
+        btrfs,
+    })
 }
