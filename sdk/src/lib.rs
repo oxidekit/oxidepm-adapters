@@ -18,7 +18,7 @@ use oxidepm_adapter_proto::limits::{Limits, SUPPORTED_PROTOCOLS};
 use oxidepm_adapter_proto::messages::{
     method, CancelParams, EventParams, HostRequestParams, HostRequestResult, InitializeParams,
     InitializeResult, InvokeOutputParams, InvokeParams, InvokeResult, OutputStream, PlanParams,
-    PlanResult, PrepareParams, PrepareResult,
+    PlanResult, PrepareParams, PrepareResult, MAX_END_USER_CHARS,
 };
 use oxidepm_adapter_proto::{AsyncFrameReader, ErrorObject, Frame, Params, Read};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -279,6 +279,22 @@ pub struct Host {
     pending: Arc<Pending>,
 }
 
+/// Options for a request to the daemon.
+#[derive(Default)]
+pub struct RequestOptions {
+    /// Ask the daemon for a plan without applying changes. Read-only requests ignore this option.
+    pub dry_run: bool,
+    /// An optional, unverified end user label for the audit log.
+    pub end_user: Option<String>,
+}
+
+fn clean_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
 impl Host {
     /// Send `request` (the object the CLI would send, such as `{"type":"status"}`) and wait for the
     /// daemon's answer, which is the response object it would have sent to the CLI. A response of
@@ -287,6 +303,17 @@ impl Host {
     pub async fn request(
         &self,
         request: serde_json::Value,
+    ) -> Result<serde_json::Value, HostError> {
+        self.request_with(request, RequestOptions::default()).await
+    }
+
+    /// Send a request with the given options and wait for the daemon's response.
+    /// The end user label has control characters removed and is limited to 64 characters.
+    /// See [`Host::request`] for response and timeout behavior.
+    pub async fn request_with(
+        &self,
+        request: serde_json::Value,
+        options: RequestOptions,
     ) -> Result<serde_json::Value, HostError> {
         let (id, answer) = self.pending.register().ok_or(HostError::Gone)?;
         let _registered = Registered {
@@ -298,8 +325,11 @@ impl Host {
             method::HOST_REQUEST,
             &HostRequestParams {
                 request,
-                dry_run: false,
-                end_user: None,
+                dry_run: options.dry_run,
+                end_user: options
+                    .end_user
+                    .as_deref()
+                    .map(|label| clean_text(label, MAX_END_USER_CHARS)),
             },
         )
         .map_err(|_| HostError::Gone)?;
@@ -668,6 +698,74 @@ mod tests {
 
     async fn next_frame(rx: &mut mpsc::Receiver<Vec<u8>>) -> Frame {
         oxidepm_adapter_proto::parse_frame(&rx.recv().await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_is_unchanged_for_existing_callers() {
+        let (host, pending, _tx, mut rx) = host();
+        let call = tokio::spawn(async move { host.request(json!({"type": "status"})).await });
+        let expected = Frame::request(1, "host.request", &json!({"request": {"type": "status"}}))
+            .unwrap()
+            .encode();
+        assert_eq!(rx.recv().await.unwrap(), expected);
+        pending.complete(
+            1,
+            Ok(oxidepm_adapter_proto::to_params(&json!({"response": {}})).unwrap()),
+        );
+        assert_eq!(call.await.unwrap(), Ok(json!({})));
+    }
+
+    #[tokio::test]
+    async fn request_with_sends_dry_run_and_a_cleaned_end_user() {
+        let (host, pending, _tx, mut rx) = host();
+        let request = json!({"type": "stop", "selector": {"by": "name", "value": "web"}});
+        let call = {
+            let request = request.clone();
+            tokio::spawn(async move {
+                host.request_with(
+                    request,
+                    RequestOptions {
+                        dry_run: true,
+                        end_user: Some("Al\nva\u{0085}ro\t".into()),
+                    },
+                )
+                .await
+            })
+        };
+        let Frame::Request { id, method, params } = next_frame(&mut rx).await else {
+            panic!("a request")
+        };
+        assert_eq!(method, "host.request");
+        assert_eq!(
+            json!(params),
+            json!({"request": request, "dry_run": true, "end_user": "Alvaro"})
+        );
+        let response = json!({"type": "plan"});
+        let result = oxidepm_adapter_proto::to_params(&json!({"response": response})).unwrap();
+        pending.complete(id, Ok(result));
+        assert_eq!(call.await.unwrap(), Ok(response));
+    }
+
+    #[tokio::test]
+    async fn end_user_is_cut_at_64_characters() {
+        let (host, pending, _tx, mut rx) = host();
+        let call = tokio::spawn(async move {
+            host.request_with(
+                json!({"type": "status"}),
+                RequestOptions {
+                    end_user: Some(format!("\n{}!", "é".repeat(64))),
+                    ..RequestOptions::default()
+                },
+            )
+            .await
+        });
+        let Frame::Request { id, params, .. } = next_frame(&mut rx).await else {
+            panic!("a request")
+        };
+        assert_eq!(params["end_user"], "é".repeat(64));
+        let result = oxidepm_adapter_proto::to_params(&json!({"response": {}})).unwrap();
+        pending.complete(id, Ok(result));
+        assert_eq!(call.await.unwrap(), Ok(json!({})));
     }
 
     #[tokio::test]
