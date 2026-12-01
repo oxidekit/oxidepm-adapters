@@ -1,6 +1,7 @@
 //! A single worker orders lifecycle events, snapshots and operator feedback.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,7 @@ const MAX_LOG_ACTIONS: usize = 8;
 const LOG_ACTION_QUEUE: usize = 64;
 
 pub struct Sentinel {
+    path: PathBuf,
     input: mpsc::Sender<Input>,
     logs: mpsc::Sender<EventParams>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -38,7 +40,6 @@ enum Input {
     Lifecycle(Box<EventParams>, u64),
     Invoke {
         command: Command,
-        dry_run: bool,
         reply: oneshot::Sender<Reply>,
     },
 }
@@ -46,6 +47,7 @@ enum Input {
 impl Sentinel {
     pub fn new(init: &InitializeParams, host: Host) -> Self {
         let path = PathBuf::from(&init.paths.state);
+        let worker_path = path.clone();
         let capacity = usize::try_from(init.limits.event_queue)
             .unwrap_or(1024)
             .clamp(1, 1024);
@@ -55,13 +57,14 @@ impl Sentinel {
         let error = Arc::clone(&stopped);
         let lifecycle_granted = init.grant.level >= HostLevel::Lifecycle;
         let task = tokio::spawn(async move {
-            if let Err(problem) = run(&path, host, lifecycle_granted, rx, log_rx).await {
+            if let Err(problem) = run(&worker_path, host, lifecycle_granted, rx, log_rx).await {
                 let message = format!("Sentinel could not use its state: {problem}");
                 eprintln!("{message}");
                 *error.lock().expect("Sentinel error lock") = message;
             }
         });
         Self {
+            path,
             input,
             logs,
             task: Mutex::new(Some(task)),
@@ -89,15 +92,29 @@ impl Service for Sentinel {
             Ok(command) => command,
             Err(reply) => return reply.send(out),
         };
+        if call.dry_run {
+            let preview = (|| {
+                let config = Config::load(&self.path)?;
+                let mut store = Store::preview(&self.path)?;
+                command.run(
+                    &mut store,
+                    Source::Waiting,
+                    config.poll_interval_secs,
+                    now_ms(),
+                    config.policy(),
+                    true,
+                )
+            })();
+            return match preview {
+                Ok(reply) => reply,
+                Err(problem) => {
+                    Reply::error(1, &format!("Sentinel could not use its state: {problem}"))
+                }
+            }
+            .send(out);
+        }
         let (reply, receive) = oneshot::channel();
-        let submitted = self
-            .input
-            .send(Input::Invoke {
-                command,
-                dry_run: call.dry_run,
-                reply,
-            })
-            .await;
+        let submitted = self.input.send(Input::Invoke { command, reply }).await;
         if submitted.is_ok() {
             if let Ok(reply) = receive.await {
                 return reply.send(out);
@@ -115,6 +132,46 @@ impl Service for Sentinel {
     }
 }
 
+async fn lock_state(path: &Path, host: &Host, lifecycle_granted: bool) -> io::Result<Option<File>> {
+    let dir = File::open(path)?;
+    loop {
+        match dir.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        if lifecycle_granted {
+            return Ok(Some(dir));
+        }
+        // A rehearsal has a read host level and no admission. Clearing a hold on all apps
+        // is always invalid, so the reply can distinguish a read-level service from a
+        // rehearsal without affecting any app.
+        let reply = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            host.request(json!({"type": "clear_hold", "app": {"by": "all"}})),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let retry = match reply {
+            Some(ref reply) if reply["code"] == "E_INVALID_SELECTOR" => return Ok(Some(dir)),
+            Some(ref reply) if reply["code"] == "E_POLICY_DENIED" => return Ok(None),
+            Some(ref reply) if reply["code"] == "E_RATE_LIMITED" => Duration::from_secs(12),
+            None => Duration::from_millis(500),
+            Some(reply) => {
+                return Err(io::Error::other(format!(
+                    "unexpected admission check response: {reply}"
+                )));
+            }
+        };
+        dir.unlock()?;
+        tokio::time::sleep(retry).await;
+    }
+}
+
 async fn run(
     path: &Path,
     host: Host,
@@ -122,6 +179,9 @@ async fn run(
     mut input: mpsc::Receiver<Input>,
     mut logs: mpsc::Receiver<EventParams>,
 ) -> io::Result<()> {
+    let Some(_state_lock) = lock_state(path, &host, lifecycle_granted).await? else {
+        return Ok(());
+    };
     let config = Config::load(path)?;
     let mut log_rules = LogRules::new(&config)?;
     let mut log_actions = JoinSet::<(LogMatch, String)>::new();
@@ -171,9 +231,9 @@ async fn run(
                             }
                         })?;
                     }
-                    Some(Input::Invoke { command, dry_run, reply }) => {
+                    Some(Input::Invoke { command, reply }) => {
                         let view = command.run(
-                            &mut store, source, config.poll_interval_secs, now_ms(), policy, dry_run,
+                            &mut store, source, config.poll_interval_secs, now_ms(), policy, false,
                         )?;
                         let _ = reply.send(view);
                     }

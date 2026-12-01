@@ -120,16 +120,19 @@ pub struct Store {
     dir: PathBuf,
     checkpoint: Checkpoint,
     ledger: Ledger,
-    failed: bool,
+    write_state: WriteState,
+}
+
+enum WriteState {
+    Ready,
+    Failed,
+    Preview,
 }
 
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Self> {
-        let mut checkpoint: Checkpoint = match open_existing(&dir.join(CHECKPOINT), false)? {
-            Some(file) => decode(file)?,
-            None => Checkpoint::default(),
-        };
-        let mut ledger = Ledger::open(dir)?;
+        let mut checkpoint = load_checkpoint(dir)?;
+        let mut ledger = Ledger::open(dir, true)?;
         if ledger.last_sequence() > checkpoint.sequence {
             return Err(invalid("Sentinel state is older than its ledger"));
         }
@@ -139,7 +142,16 @@ impl Store {
             dir: dir.to_path_buf(),
             checkpoint,
             ledger,
-            failed: false,
+            write_state: WriteState::Ready,
+        })
+    }
+
+    pub fn preview(dir: &Path) -> io::Result<Self> {
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            checkpoint: load_checkpoint(dir)?,
+            ledger: Ledger::open(dir, false)?,
+            write_state: WriteState::Preview,
         })
     }
 
@@ -196,6 +208,7 @@ impl Store {
         &self,
         evidence: impl IntoIterator<Item = &'a LogEvidence>,
     ) -> io::Result<()> {
+        self.ensure_writable()?;
         let mut evidence = evidence.into_iter().peekable();
         if evidence.peek().is_none() {
             return Ok(());
@@ -244,10 +257,11 @@ impl Store {
     }
 
     fn ensure_writable(&self) -> io::Result<()> {
-        if self.failed {
-            return Err(io::Error::other("restart Sentinel to reopen its state"));
+        match self.write_state {
+            WriteState::Ready => Ok(()),
+            WriteState::Failed => Err(io::Error::other("restart Sentinel to reopen its state")),
+            WriteState::Preview => Err(io::Error::other("Sentinel preview is read-only")),
         }
-        Ok(())
     }
 
     fn commit(
@@ -258,7 +272,7 @@ impl Store {
         alerts: Vec<Alert>,
         feedback: Option<FeedbackRecord>,
     ) -> io::Result<()> {
-        self.failed = true;
+        self.write_state = WriteState::Failed;
         let mut sequence = self.checkpoint.sequence;
         let mut stats = self.checkpoint.stats.clone();
         let pending = alerts
@@ -305,7 +319,7 @@ impl Store {
         self.ledger.flush(&self.dir, &checkpoint.pending)?;
         checkpoint.finish_feedback(&self.dir)?;
         self.checkpoint = checkpoint;
-        self.failed = false;
+        self.write_state = WriteState::Ready;
         Ok(())
     }
 }
@@ -399,11 +413,11 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn open(dir: &Path) -> io::Result<Self> {
+    fn open(dir: &Path, repair: bool) -> io::Result<Self> {
         let mut records = Vec::new();
-        read_segment(&dir.join(PREVIOUS), false, &mut records)?;
+        read_segment(&dir.join(PREVIOUS), false, false, &mut records)?;
         let active_start = records.len();
-        let active_bytes = read_segment(&dir.join(ACTIVE), true, &mut records)?;
+        let active_bytes = read_segment(&dir.join(ACTIVE), true, repair, &mut records)?;
         Ok(Self {
             records,
             active_start,
@@ -451,8 +465,13 @@ impl Ledger {
     }
 }
 
-fn read_segment(path: &Path, active: bool, records: &mut Vec<Record>) -> io::Result<u64> {
-    let Some(mut file) = open_existing(path, active)? else {
+fn read_segment(
+    path: &Path,
+    active: bool,
+    repair: bool,
+    records: &mut Vec<Record>,
+) -> io::Result<u64> {
+    let Some(mut file) = open_existing(path, repair)? else {
         return Ok(0);
     };
     let mut bytes = Vec::new();
@@ -470,8 +489,10 @@ fn read_segment(path: &Path, active: bool, records: &mut Vec<Record>) -> io::Res
         if !active {
             return Err(invalid("Sentinel's rotated ledger has an incomplete line"));
         }
-        file.set_len(complete as u64)?;
-        file.sync_data()?;
+        if repair {
+            file.set_len(complete as u64)?;
+            file.sync_data()?;
+        }
     }
     for line in bytes[..complete].split_inclusive(|byte| *byte == b'\n') {
         let record: Record = serde_json::from_slice(line)?;
@@ -521,8 +542,11 @@ fn open_existing(path: &Path, write: bool) -> io::Result<Option<File>> {
     }
 }
 
-fn decode(file: File) -> io::Result<Checkpoint> {
-    Ok(serde_json::from_reader(io::BufReader::new(file))?)
+fn load_checkpoint(dir: &Path) -> io::Result<Checkpoint> {
+    match open_existing(&dir.join(CHECKPOINT), false)? {
+        Some(file) => Ok(serde_json::from_reader(io::BufReader::new(file))?),
+        None => Ok(Checkpoint::default()),
+    }
 }
 
 fn invalid(detail: impl Into<String>) -> io::Error {

@@ -221,7 +221,7 @@ Each accepted feedback command appends the time in Unix milliseconds, the item I
 subject label, verdict and optional note to the private `feedback.jsonl` file. The note is
 operator text. Sentinel removes control characters and keeps up to 200 characters. The file
 rotates at 256 KiB and retains one previous segment, `feedback.jsonl.1`. The global
-`--dry-run` flag previews either command without recording feedback. Feedback is a human action.
+`--dry-run` flag previews either command without writing Sentinel state. Feedback is a human action.
 AI actors cannot use these verbs.
 
 `oxidepm sentinel stats` counts NEW and WORSENING alerts and accepted `resolve` and `wrong`

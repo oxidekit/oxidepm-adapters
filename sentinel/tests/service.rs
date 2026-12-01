@@ -264,8 +264,8 @@ fn crash_loop_event_records_one_item_and_one_alert() {
 #[test]
 fn a_false_alarm_stays_quiet_when_the_same_app_crash_loops_again() {
     let (env, fingerprint) =
-        install("poll_interval_secs = 60\ndebounce_ms = 0\nrate_limit_secs = 0\n");
-    if !enable(&env, &fingerprint) {
+        install("poll_interval_secs = 3600\ndebounce_ms = 0\nrate_limit_secs = 0\n");
+    if !support::enable(&env, &fingerprint, &["--level", "read"]) {
         return;
     }
 
@@ -283,11 +283,18 @@ fn a_false_alarm_stays_quiet_when_the_same_app_crash_loops_again() {
         .is_some_and(|value| value[0]["transition"] == "NEW")));
     let sent = result(&env, &["sent"]).unwrap();
     let id = sent[0]["item"]["id"].as_str().unwrap();
-    let feedback = env.adapter_state_dir("sentinel").join("feedback.jsonl");
+    let state = env.adapter_state_dir("sentinel");
+    let feedback = state.join("feedback.jsonl");
+    let items = state.join("items.json");
+    let checkpoint = fs::read(&items).unwrap();
     let stats = result(&env, &["stats"]).unwrap();
     let dry = env.cli_raw(&["--dry-run", "sentinel", "wrong", id, "test", "run"]);
     assert_eq!(dry.code, 0, "{}", dry.all());
     assert!(!feedback.exists());
+    assert!(
+        fs::read(items).unwrap() == checkpoint,
+        "preview rewrote the checkpoint"
+    );
     assert_eq!(result(&env, &["stats"]).unwrap(), stats);
     assert_eq!(
         result(&env, &["items"]).unwrap()[0]["feedback"],

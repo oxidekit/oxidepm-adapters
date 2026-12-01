@@ -495,6 +495,11 @@ fn reopening_finishes_an_interrupted_feedback_record() {
     for written in [offset, offset + 5, lines.len()] {
         fs::write(&checkpoint, &interrupted).unwrap();
         fs::write(&path, &lines[..written]).unwrap();
+        let preview = Store::preview(dir.path()).unwrap();
+        assert_eq!(preview.stats()["crash_loop"].resolved, 1);
+        assert_eq!(fs::read(&path).unwrap(), lines[..written]);
+        assert_eq!(fs::read(&checkpoint).unwrap(), interrupted);
+
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(fs::read(&path).unwrap(), lines);
         assert!(contents(&checkpoint)["pending_feedback"].is_null());
