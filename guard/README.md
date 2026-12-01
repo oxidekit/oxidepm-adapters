@@ -1,7 +1,7 @@
 # Guard
 
-Guard is a Linux service adapter that monitors machine resources and applies
-launch holds by tag.
+Guard is a Linux service adapter that monitors machine resources, applies
+launch holds by tag, and schedules builds that ask for a turn.
 
 - `oxidepm guard status` prints a JSON object with `schema_version` set to 2.
   It includes the combined `state`, a `metrics` object keyed by metric name,
@@ -12,7 +12,8 @@ launch holds by tag.
 - `oxidepm guard explain` prints one reason per metric, including the last
   value and the applicable threshold when available.
 - `oxidepm guard gate` prints one pool name and slot count per line. With
-  `--json`, the CLI returns the counts under `result.slots`.
+  `--json`, the CLI returns the counts under `result.slots` and waiting
+  tickets under `result.queue`. See [Build-gate](#build-gate).
 
 - `oxidepm guard ledger [--lane NAME] [--json]` prints the disk ledger. See
   [Disk ledger](#disk-ledger). `ledger --grant` lists the lane roots a read grant
@@ -295,6 +296,60 @@ and a reason naming the metric, value, and rule. Guard keeps the latest 64
 changes in chronological order in both the state file and `status`.
 Guard publishes counts for callers to consume through `gate`.
 
+## Build-gate
+
+Builds that request a ticket share the available slots in their configured
+pool. Use the pool name as the class. A job uses one slot by default. Give
+heavier jobs a higher `--weight`, up to the pool's configured maximum.
+Guard grants eligible requests when their weight fits. It favours projects
+using fewer slots and gives longer waits more priority. A machine freeze or
+an active hold matching any request tag delays a grant. Running jobs keep
+their leases through changes to holds or slot counts.
+
+Use the Bash wrapper from this directory to keep acquisition, waiting, and
+release together.
+
+```sh
+./tools/guard-run --project my-project --class build --tag build \
+  --lease 3600 --max-wait 300 -- cargo build --locked
+```
+
+The gate applies to jobs that ask for a ticket. For apps launched through
+OxidePM, the daemon enforces the [launch holds](#holds) Guard sets on opted-in
+apps.
+
+People can use `oxidepm guard gate help` for the manual commands. Acquire
+returns `0` with a granted ticket or `10` with a queued ticket. A refusal
+or usage error returns `2`. `gate queue --json` lists waiting and running
+tickets. `gate release ID --exit CODE` finishes a lease or withdraws a
+request that is still waiting. `gate cancel ID` withdraws a waiting request.
+Put `--dry-run` before `guard` to preview an acquire or release.
+
+The wrapper sends one acquire and one release for a job with a ticket. While
+queued it reads `gate.status.txt` every two seconds, leaving daemon request
+capacity available for other commands. The daemon limits caution and
+dangerous requests by actor for automated callers. Human calls are exempt.
+If acquire returns `E_RATE_LIMITED` or reports that the caller asked too
+often, the wrapper waits 15 seconds between retries and tries up to 20 more
+times. Automated readers can read `gate.status.txt`. Gate commands require
+a human actor.
+
+The wrapper runs the command with a warning if Guard is unavailable. This
+includes a missing ticket or a ticket file older than three sample intervals.
+`--max-wait` sets a queue wait limit in seconds and uses the same fallback
+when it expires. The default is to wait while the file stays fresh and the
+ticket stays queued. Use `--no-fail-open` to exit with code `75` instead.
+An explicit refusal such as an unknown pool exits with code `2`. The wrapper
+forwards SIGINT and SIGTERM to the command and returns its exit code.
+
+Set `--lease` long enough to cover the expected runtime. The lease starts
+when Guard grants the ticket. It frees the slots on expiry if the wrapper
+cannot release them, including after SIGKILL. Expiry leaves the command
+running. A person can extend a live lease with `gate renew ID --lease SECONDS`,
+up to 24 hours from the original grant. Guard restores queued tickets and
+live leases on restart. It records completed jobs, queue wait, wall time,
+exit code, and any supplied log path in `jobs.jsonl`.
+
 ## Holds
 
 `oxidepm guard hold add` creates a rule for an exact tag. Use a short reason
@@ -354,12 +409,12 @@ set holds for its own tag requires a future daemon path.
 ## Reading slot counts without a command
 
 Programs that cannot call an adapter verb can read a snapshot file instead.
-Guard writes `status.v1.json` into its state directory,
-`$OXIDEPM_HOME/adapters/state/guard/`, after each sample and whenever the
-content changes, at most once per second. The daemon creates the directory
-with mode 0700 and Guard writes the file with mode 0600, so only the same
-Linux user can read it. Guard replaces the file atomically, so a reader sees
-either the old or the new complete file.
+Guard writes `status.v1.json` and `gate.status.txt` into its state directory,
+`${OXIDEPM_HOME:-$HOME/.oxidepm}/adapters/state/guard/`. Periodic publications
+are limited to one per second. Changes to tickets publish immediately.
+The daemon creates the directory with mode 0700 and Guard writes both files
+with mode 0600. Each file is replaced atomically, so readers see complete
+snapshots.
 
 ```json
 {
@@ -369,15 +424,32 @@ either the old or the new complete file.
   "state": "ok",
   "slots": {"build": {"limit": 4, "in_use": 0, "free": 4, "waiting": 0}},
   "holds": [{"tag": "build", "expires": "2030-01-01T01:00:00Z"}],
-  "metrics": {"load_1m": {"value": 1.25, "state": "ok"}}
+  "metrics": {"load_1m": {"value": 1.25, "state": "ok"}},
+  "gate": {"queue": [], "running": []}
 }
 ```
 
 `limit` is the number `oxidepm guard gate --json` reports under
-`result.slots`. Guard does not hand out turns yet, so `in_use` and `waiting`
-are 0 and `free` equals `limit`. The file has no hold reasons, app names,
-paths or actor labels. Readers must ignore fields they do not know. Removing
-or changing a field needs a new file name and a new `schema_version`.
+`result.slots`. `in_use` is the total weight of running tickets, `free`
+is the remaining capacity, and `waiting` counts queued tickets in the pool.
+`gate.queue` lists tickets in arrival order with their project, class, queue
+position, reason and time waited. `gate.running` lists each live ticket with
+its project, class, weight and lease expiry. The snapshots omit job labels,
+job log paths, app names and hold owners. Readers must ignore fields they
+do not know. Removing or changing a field needs a new file name and a new
+`schema_version`.
+
+`gate.status.txt` has one space-delimited line per active ticket. A queued
+ticket has `state=queued`, a one-based position, and `lease_expires=-`. A
+running ticket has `state=running`, `position=0`, `reason=-`, and an RFC
+3339 lease deadline. For example, a queued line reads as follows.
+
+```text
+ticket=t00000000000000000001-1234abcd state=queued position=1 pool=build reason=waiting_for_slots lease_expires=-
+```
+
+Use `--state-dir` to point the wrapper at a different directory containing
+these files.
 
 A file is fresh when `written_at` is at most three times `interval_seconds`
 old. Guard stops rewriting the file when its sampling stops. A file that is

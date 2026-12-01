@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+set -u
+
+usage() {
+    echo 'Usage: guard-run --project P --class C [--weight N] [--tag T]... [--label L] [--log PATH] [--lease S] [--max-wait S] [--no-fail-open] [--state-dir DIR] -- CMD ARGS...' >&2
+    exit 2
+}
+
+options=()
+literal=()
+project=
+class=
+state_dir=
+max_wait=0
+fail_open=true
+while (($#)); do
+    case $1 in
+        --project | --class | --weight | --tag | --label | --log | --lease)
+            (($# >= 2)) || usage
+            case $1 in
+                --project) project=$2 ;;
+                --class) class=$2 ;;
+                --label)
+                    # Keep CLI-wide flags literal when they occur in a label.
+                    case $2 in -- | --json | --dry-run | -v*) literal=(--) ;; esac
+                    ;;
+            esac
+            options+=("$1" "$2")
+            shift 2
+            ;;
+        --max-wait)
+            (($# >= 2)) && [[ $2 =~ ^[0-9]{1,9}$ ]] || usage
+            max_wait=$((10#$2))
+            shift 2
+            ;;
+        --state-dir)
+            (($# >= 2)) && [[ -n $2 ]] || usage
+            state_dir=$2
+            shift 2
+            ;;
+        --no-fail-open)
+            fail_open=false
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *) usage ;;
+    esac
+done
+[[ -n $project && -n $class ]] && (($#)) || usage
+state_dir=${state_dir:-${OXIDEPM_HOME:-$HOME/.oxidepm}/adapters/state/guard}
+
+ticket=
+state=
+child=
+sleeper=
+interrupted=false
+pending_signal=
+
+cleanup() {
+    local code=$?
+    trap - EXIT
+    if [[ -n $ticket ]]; then
+        oxidepm guard gate release "$ticket" --exit "$code" >/dev/null 2>&1 || :
+    fi
+    exit "$code"
+}
+
+forward() {
+    local signal=$1
+    if [[ -n $child ]]; then
+        interrupted=true
+        kill -s "$signal" "$child" 2>/dev/null || :
+    else
+        pending_signal=$signal
+        if [[ -n $sleeper ]]; then
+            kill -TERM "$sleeper" 2>/dev/null || :
+        fi
+    fi
+}
+
+check_signal() {
+    case $pending_signal in
+        INT) exit 130 ;;
+        TERM) exit 143 ;;
+    esac
+}
+
+pause() {
+    check_signal
+    sleep "$1" &
+    sleeper=$!
+    # A signal can arrive between starting sleep and assigning its PID.
+    if [[ -n $pending_signal ]]; then
+        kill -TERM "$sleeper" 2>/dev/null || :
+    fi
+    wait "$sleeper" 2>/dev/null || :
+    if [[ -n $pending_signal ]]; then
+        wait "$sleeper" 2>/dev/null || :
+    fi
+    sleeper=
+    check_signal
+}
+
+unavailable() {
+    if [[ $fail_open == false ]]; then
+        echo 'guard unavailable' >&2
+        exit 75
+    fi
+    echo 'guard unavailable, running without a gate' >&2
+}
+
+lease_is_live() {
+    local expires now
+    expires=$(date -u -d "$1" +%s%N 2>/dev/null) || return 1
+    now=$(date -u +%s%N) || return 1
+    ((expires > now))
+}
+
+acquire() {
+    local reply code retries=0
+    local pattern='(^|[[:cntrl:]])ticket=([a-zA-Z0-9_-]+) state=(granted|queued) ([^[:space:]]+)'
+    while :; do
+        reply=$(oxidepm guard gate acquire "${literal[@]}" "${options[@]}" 2>&1)
+        code=$?
+        if ((code == 0 || code == 10)) && [[ $reply =~ $pattern ]]; then
+            ticket=${BASH_REMATCH[2]}
+            state=${BASH_REMATCH[3]}
+            local detail=${BASH_REMATCH[4]}
+            if ((code == 10)) && [[ $state == queued ]]; then
+                return 0
+            fi
+            if ((code == 0)) && [[ $state == granted && $detail == lease_expires=* ]]; then
+                lease_is_live "${detail#lease_expires=}"
+                return $?
+            fi
+            return 75
+        fi
+        check_signal
+        case $reply in
+            *E_RATE_LIMITED* | *"asked too often"*)
+                ((retries < 20)) || return 75
+                retries=$((retries + 1))
+                pause 15
+                ;;
+            *E_GUARD_GATE_UNAVAILABLE* | *E_ADAPTER_UNAVAILABLE* | *E_ADAPTER_MISSING* | \
+            *E_ADAPTER_CRASHED* | *E_ADAPTER_TIMEOUT* | *E_ADAPTER_BUSY* | \
+            *"Daemon is not running"* | *"No enabled adapter provides"* | \
+            *"unrecognized subcommand 'guard'"*)
+                return 75
+                ;;
+            *E_POLICY_DENIED* | *E_ADAPTER_TAMPERED* | *E_GUARD_GATE_* )
+                printf '%s\n' "$reply" >&2
+                return 2
+                ;;
+            *)
+                if ((code == 2)); then
+                    printf '%s\n' "$reply" >&2
+                    return 2
+                fi
+                return 75
+                ;;
+        esac
+    done
+}
+
+ticket_file_is_fresh() {
+    local file=$1 interval=10 modified now json
+    local pattern='"interval_seconds"[[:space:]]*:[[:space:]]*([1-9][0-9]{0,9})'
+    if [[ -r $state_dir/status.v1.json ]]; then
+        json=$(< "$state_dir/status.v1.json")
+        if [[ $json =~ $pattern ]]; then
+            interval=${BASH_REMATCH[1]}
+        fi
+    fi
+    [[ -f $file ]] || return 1
+    modified=$(stat -c %Y -- "$file") || return 1
+    now=$(date -u +%s) || return 1
+    ((now - modified <= 3 * interval))
+}
+
+wait_for_ticket() {
+    local file=$state_dir/gate.status.txt line lease state_field
+    local deadline=$((SECONDS + max_wait)) delay
+    while :; do
+        check_signal
+        ticket_file_is_fresh "$file" || return 1
+        line=$(grep -m 1 "^ticket=$ticket " -- "$file" 2>/dev/null) || return 1
+        read -r _ state_field _ _ _ lease <<< "$line"
+        case $state_field in
+            state=running)
+                [[ $lease == lease_expires=* ]] && lease_is_live "${lease#lease_expires=}"
+                return $?
+                ;;
+            state=queued) ;;
+            *) return 1 ;;
+        esac
+        delay=2
+        if ((max_wait)); then
+            ((SECONDS < deadline)) || return 1
+            if ((deadline - SECONDS < delay)); then
+                delay=$((deadline - SECONDS))
+            fi
+        fi
+        pause "$delay"
+    done
+}
+
+trap cleanup EXIT
+trap 'forward INT' INT
+trap 'forward TERM' TERM
+
+acquire
+case $? in
+    0)
+        if [[ $state == queued ]] && ! wait_for_ticket; then
+            unavailable
+        fi
+        ;;
+    2) exit 2 ;;
+    *) unavailable ;;
+esac
+check_signal
+
+# Bash ignores INT in asynchronous commands without job control. Restore it for the
+# child and preserve its standard input.
+env --default-signal=INT,QUIT -- "$@" <&0 &
+child=$!
+if [[ -n $pending_signal ]]; then
+    forward "$pending_signal"
+fi
+while :; do
+    interrupted=false
+    wait "$child"
+    code=$?
+    [[ $interrupted == true ]] || break
+done
+child=
+exit "$code"
