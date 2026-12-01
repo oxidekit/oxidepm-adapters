@@ -531,3 +531,22 @@ fn the_forecast_samples_even_between_floor_checks() {
     assert!(points.len() >= 10);
     assert!(points.iter().all(|point| point[1] == 0));
 }
+
+#[test]
+fn predicts_with_an_hour_window_between_samples() {
+    let mut series = Series::new(ForecastConfig {
+        interval_seconds: 700,
+        window_hours: 1,
+        retain_days: 1,
+    });
+    for second in (0..=4200).step_by(700) {
+        series.record_mount("scratch", second, 10_000 - second as u64);
+    }
+    let floors = DiskFloors {
+        soft_bytes: 1000,
+        hard_bytes: 500,
+    };
+    let forecast = series.forecast("scratch", 4300, 5700, floors, []);
+    let predicted = forecast.hours_to_floor.expect("a full hour of history");
+    assert!((predicted - 4700.0 / 3600.0).abs() < 0.001, "{predicted}");
+}

@@ -156,11 +156,14 @@ impl Series {
         floors: DiskFloors,
         lanes: impl IntoIterator<Item = &'a str>,
     ) -> Forecast {
-        let start = now.saturating_sub(i64::from(self.config.window_hours) * HOUR);
-        let slope = self.history.mounts.get(mount).and_then(|ring| {
-            let (first, end) = window(ring, start, now);
-            hourly_slope(ring, first, end)
-        });
+        let horizon = i64::from(self.config.window_hours) * HOUR;
+        let start = now.saturating_sub(horizon);
+        let max_gap = 2 * i64::from(self.config.interval_seconds);
+        let slope = self
+            .history
+            .mounts
+            .get(mount)
+            .and_then(|ring| hourly_slope(ring, now, horizon, max_gap));
         let hours = |floor: u64| {
             slope
                 .filter(|slope| *slope < 0.0)
@@ -245,35 +248,46 @@ fn window(ring: &Ring, start: i64, now: i64) -> (usize, usize) {
     )
 }
 
-fn hourly_slope(ring: &Ring, first: usize, end: usize) -> Option<f64> {
+fn hourly_slope(ring: &Ring, now: i64, horizon: i64, max_gap: i64) -> Option<f64> {
+    let end = ring.partition_point(|(at, _)| *at <= now);
+    let &(latest, _) = ring.get(end.checked_sub(1)?)?;
+    if now.saturating_sub(latest) > max_gap {
+        return None;
+    }
+    // End each one-hour window at an observation. The latest window stays available
+    // between samples, even if the configured horizon is exactly an hour.
+    let start = latest.saturating_sub(horizon);
+    let first = ring.partition_point(|(at, _)| *at < start.saturating_add(HOUR));
+    let mut left = ring
+        .partition_point(|(at, _)| *at <= start)
+        .saturating_sub(1);
     let mut slopes = Vec::new();
-    let mut right = first;
-    for (index, &(at, bytes)) in (first..end).zip(ring.range(first..end)) {
-        let target = at.saturating_add(HOUR);
-        right = right.max(index + 1);
-        while right < end && ring[right].0 < target {
-            right += 1;
+    for &(at, bytes) in ring.range(first.min(end)..end) {
+        let target = at.saturating_sub(HOUR);
+        while left + 1 < end && ring[left + 1].0 <= target {
+            left += 1;
         }
-        if right == end {
-            break;
-        }
-        let (after_at, after_bytes) = ring[right];
-        let (before_at, before_bytes) = ring[right - 1];
-        let slope = if after_at == target {
-            delta_bytes(after_bytes, bytes)
-        } else if after_at - before_at <= HOUR {
-            // Interpolate the endpoint for a full hour without spanning a sampling outage.
-            let fraction = (target - before_at) as f64 / (after_at - before_at) as f64;
-            delta_bytes(before_bytes, bytes) + fraction * delta_bytes(after_bytes, before_bytes)
-        } else {
+        let (before_at, before_bytes) = ring[left];
+        if target < before_at {
             continue;
-        };
+        }
+        let mut slope = delta_bytes(bytes, before_bytes);
+        if target > before_at {
+            let (after_at, after_bytes) = ring[left + 1];
+            let gap = after_at.saturating_sub(before_at);
+            if gap > max_gap {
+                continue;
+            }
+            // Interpolate the start without spanning a prolonged gap in sampling.
+            let fraction = (target - before_at) as f64 / gap as f64;
+            slope -= fraction * delta_bytes(after_bytes, before_bytes);
+        }
         slopes.push(slope);
     }
     if slopes.is_empty() {
         return None;
     }
-    let even = slopes.len() % 2 == 0;
+    let even = slopes.len().is_multiple_of(2);
     let middle = slopes.len() / 2;
     let (lower, median, _) = slopes.select_nth_unstable_by(middle, f64::total_cmp);
     if even {
