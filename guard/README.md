@@ -400,6 +400,38 @@ hyphen. A blocked ticket reports `mutex_KEY_busy`. This is coordination for
 jobs that use the gate. Engine mutex isolation through a per-view overlay
 belongs to the separate engine-views package.
 
+## Yield mode
+
+Give a project priority with `oxidepm guard yield start PROJECT --slots N`.
+Each other project can have at most `N` total running ticket weight across
+all pools. Use `--slots 0` to hold every new grant for those projects. Guard
+keeps live leases and grants eligible priority tickets ahead of ordinary
+tickets. Machine limits, holds, and mutex rules still apply. A ticket held by
+a yield reports `yield_for_PROJECT`.
+
+```sh
+oxidepm guard yield start main-build --slots 1 --until done
+oxidepm guard yield list
+oxidepm guard yield off main-build
+```
+
+A yield lasts four hours by default. Set `--until` to a future RFC 3339
+timestamp or to `done`. With `done`, the project must have a ticket and
+then spend 60 seconds with no tickets queued or running. If the project
+has no ticket in the first 10 minutes, Guard ends the yield and logs the
+reason. Every yield ends within 24 hours.
+
+Overlapping yields each end independently. Guard applies the strictest cap
+that applies to a project and gives priority to every project with an active
+yield. Each yield exempts its own project. Use `yield off PROJECT` to end all
+yields for that project or `yield off` to end them all. Guard then applies the
+remaining caps and the current pool limits. Only people can use the yield
+commands. Put `--dry-run` before `guard` to preview any yield command.
+
+Guard restores active yields from its private `yield.json` after restart
+and removes yields that ended while it was stopped. It sets a damaged file
+aside as `yield.json.bad` and resumes ordinary admission.
+
 ## Holds
 
 `oxidepm guard hold add` creates a rule for an exact tag. Use a short reason
@@ -475,7 +507,8 @@ snapshots.
   "slots": {"build": {"limit": 4, "in_use": 0, "free": 4, "waiting": 0}},
   "holds": [{"tag": "build", "expires": "2030-01-01T01:00:00Z"}],
   "metrics": {"load_1m": {"value": 1.25, "state": "ok"}},
-  "gate": {"queue": [], "running": []}
+  "gate": {"queue": [], "running": []},
+  "yields": []
 }
 ```
 
@@ -484,10 +517,11 @@ snapshots.
 is the remaining capacity, and `waiting` counts queued tickets in the pool.
 `gate.queue` lists tickets in arrival order with their project, class, queue
 position, reason and time waited. `gate.running` lists each live ticket with
-its project, class, weight and lease expiry. The snapshots omit job labels,
-job log paths, app names and hold owners. Readers must ignore fields they
-do not know. Removing or changing a field needs a new file name and a new
-`schema_version`.
+its project, class, weight and lease expiry. `yields` lists active yields
+with their project, cap, start time and end condition. The snapshots omit job
+labels, job log paths, app names, and the owners of holds and yields. Readers
+must ignore fields they do not know. Removing or changing a field needs a
+new file name and a new `schema_version`.
 
 `gate.status.txt` has one space-delimited line per active ticket. A queued
 ticket has `state=queued`, a one-based position, and `lease_expires=-`. A

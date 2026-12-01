@@ -209,13 +209,10 @@ async fn main() {
             admission: tokio::spawn(async move {
                 match admission.acquire_state().await {
                     Ok(Some(lock)) => {
-                        // A previous Guard could have committed tickets while this one waited.
-                        match Gate::load(&admission.store.dir, &config) {
-                            Ok(loaded) => *gate.gate.lock().unwrap() = loaded,
-                            Err(error) => {
-                                eprintln!("guard: could not load gate.json: {error}");
-                                return;
-                            }
+                        // The previous service may have committed tickets or yields while we waited.
+                        if let Err(error) = gate.reload(&config) {
+                            eprintln!("guard: could not load gate.json: {error}");
+                            return;
                         }
                         write_permit.send_replace(Some(Arc::new(lock)));
                         admission.run(hold_period).await;

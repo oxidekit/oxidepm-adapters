@@ -10,7 +10,7 @@ mod yield_mode;
 pub use joblog::JobLog;
 pub use queue::{Gate, QueuedTicket, Snapshot};
 pub use retry::RetryRelease;
-pub use yield_mode::{ProjectCaps, Until, Yield, Yields};
+pub use yield_mode::{ProjectCaps, Until, Yield, Yields, DONE_GRACE_SECONDS};
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -18,7 +18,7 @@
         "mode": "relayed",
         "dry_run": true,
         "writes": true,
-        "args_summary": "status [--json] | explain | gate [--json|help] | hold add|list|lift | ledger | space | yield"
+        "args_summary": "status [--json] | explain | gate [--json|help] | hold add|list|lift | ledger | space | yield start|off|list"
       }
     ]
   },

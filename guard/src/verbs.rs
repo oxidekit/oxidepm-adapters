@@ -3,12 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use oxidepm_adapter_guard::gate::{Env, Gate, Request, RetryRelease};
+use oxidepm_adapter_guard::gate::{
+    Env, Gate, Request, RetryRelease, Until, Yield, Yields, DONE_GRACE_SECONDS,
+};
 use oxidepm_adapter_guard::holds::HoldRule;
 use oxidepm_adapter_guard::ledger::{self, Report as LedgerReport};
 use oxidepm_adapter_guard::publish::{reason_token, PublicGate, PublicWaiter};
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::Output;
+use oxidepm_core::validate::check_tag;
 use serde_json::{json, Value};
 use tokio::time;
 
@@ -18,6 +21,7 @@ const LEDGER_USAGE: &str = "Usage: oxidepm guard ledger [--lane NAME] [--json] |
 const HOLD_USAGE: &str =
     "Usage: oxidepm guard hold add TAG --reason REASON --until RFC3339 | list | lift TAG";
 const GATE_USAGE: &str = "Usage: oxidepm guard gate acquire --project P --class C [--weight N] [--tag T]... [--lane L] [--label TEXT] [--log PATH] [--lease SECONDS] [--retry NAME] [--mutex KEY]\n       oxidepm guard gate release ID [--exit CODE [--conflict [--next-log PATH]]]\n       oxidepm guard gate renew ID --lease SECONDS\n       oxidepm guard gate cancel ID\n       oxidepm guard gate queue [--json]";
+const YIELD_USAGE: &str = "Usage: oxidepm guard yield start PROJECT --slots N [--until done|RFC3339]\n       oxidepm guard yield off [PROJECT]\n       oxidepm guard yield list";
 
 /// Run one `guard` verb call and shape its reply.
 pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> InvokeResult {
@@ -125,10 +129,24 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 }
                 Err(error) => error,
             },
-            ("guard", [command @ ("space" | "yield"), ..]) => {
-                format!("guard {command} is not available yet")
+            ("guard", ["yield", ..]) if call.actor.class != "human" => {
+                "only a person may use Guard yield mode".into()
             }
-            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant".to_string(),
+            ("guard", ["yield", "help" | "--help"]) => {
+                out.stdout(format!("{YIELD_USAGE}\n"));
+                return InvokeResult { exit_code: 0, result: None };
+            }
+            ("guard", ["yield", args @ ..]) => {
+                return match guard.yield_command(args, call.actor, call.dry_run).await {
+                    Ok(reply) => {
+                        out.stdout(reply.text);
+                        InvokeResult { exit_code: reply.code, result: Some(reply.result) }
+                    }
+                    Err(error) => refuse(out, error),
+                };
+            }
+            ("guard", ["space", ..]) => "guard space is not available yet".into(),
+            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant | yield start|off|list".to_string(),
         };
     refuse(out, message)
 }
@@ -142,6 +160,21 @@ fn refuse(out: Output, message: String) -> InvokeResult {
 }
 
 impl Guard {
+    async fn yield_command(
+        &self,
+        args: &[&str],
+        actor: ActorView,
+        dry_run: bool,
+    ) -> Result<GateReply, String> {
+        let command = YieldCommand::parse(args, actor)?;
+        let permit = if dry_run {
+            None
+        } else {
+            Some(self.wait_for_writer().await?)
+        };
+        self.gate.invoke_yield(command, permit).await
+    }
+
     async fn gate_command(&self, args: &[&str], dry_run: bool) -> Result<GateReply, String> {
         let command = GateCommand::parse(args)?;
         let permit = if dry_run {
@@ -311,6 +344,115 @@ impl Guard {
         .map_err(|_| "Guard is still starting. Try again shortly.")?
         .map_err(|_| "Guard could not open its state for writing".into())
     }
+}
+
+pub(crate) enum YieldCommand {
+    Start {
+        project: String,
+        slots: u32,
+        until: Option<Until>,
+        owner: ActorView,
+    },
+    Off(Option<String>),
+    List,
+}
+
+impl YieldCommand {
+    fn parse(args: &[&str], owner: ActorView) -> Result<Self, String> {
+        let (project, slots, until) = match args {
+            ["start", project, "--slots", slots] => (*project, *slots, None),
+            ["start", project, "--slots", slots, "--until", until]
+            | ["start", project, "--until", until, "--slots", slots] => {
+                let until = match *until {
+                    "done" => Until::Done {
+                        grace_seconds: DONE_GRACE_SECONDS,
+                    },
+                    value => Until::At(
+                        DateTime::parse_from_rfc3339(value)
+                            .map_err(|_| "--until requires done or an RFC3339 timestamp")?
+                            .to_utc(),
+                    ),
+                };
+                (*project, *slots, Some(until))
+            }
+            ["off", project] => {
+                check_tag(project).map_err(|error| format!("invalid yield project: {error}"))?;
+                return Ok(Self::Off(Some((*project).into())));
+            }
+            ["off"] => return Ok(Self::Off(None)),
+            ["list"] | ["list", "--json"] => return Ok(Self::List),
+            _ => return Err(YIELD_USAGE.into()),
+        };
+        Ok(Self::Start {
+            project: project.into(),
+            slots: slots
+                .parse()
+                .map_err(|_| "--slots requires a nonnegative integer")?,
+            until,
+            owner,
+        })
+    }
+
+    pub fn apply(
+        self,
+        yields: &mut Yields,
+        now: DateTime<Utc>,
+        dry_run: bool,
+    ) -> Result<GateReply, String> {
+        let (text, mut result) = match self {
+            Self::Start {
+                project,
+                slots,
+                until,
+                owner,
+            } => {
+                let rule = Yield::new(project, slots, until, now, owner)?;
+                let text = format!("Started {}", yield_line(&rule));
+                let result = json!({"yield": rule});
+                yields.start(rule);
+                (text, result)
+            }
+            Self::Off(project) => {
+                let removed = yields.off(project.as_deref());
+                let text = match &project {
+                    Some(project) => format!("Ended {removed} yield rule(s) for {project}.\n"),
+                    None => format!("Ended {removed} yield rule(s).\n"),
+                };
+                (text, json!({"removed": removed, "project": project}))
+            }
+            Self::List => {
+                let current = yields.active();
+                let text = if current.is_empty() {
+                    "No active yields.\n".to_owned()
+                } else {
+                    current.iter().map(yield_line).collect()
+                };
+                (text, json!({"yields": current}))
+            }
+        };
+        let text = if dry_run {
+            result["dry_run"] = json!(true);
+            format!("Would apply: {text}")
+        } else {
+            text
+        };
+        Ok(GateReply {
+            code: 0,
+            text,
+            result,
+        })
+    }
+}
+
+fn yield_line(rule: &Yield) -> String {
+    let until = match rule.until {
+        Until::Done { grace_seconds } => format!("done ({grace_seconds} seconds idle)"),
+        Until::At(until) => until.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+    };
+    format!(
+        "yield for {} with {} slot(s) per other project until {}\n",
+        rule.project, rule.slots, until
+    )
 }
 
 pub(crate) enum GateCommand {

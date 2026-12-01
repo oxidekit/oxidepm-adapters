@@ -2,7 +2,7 @@
 //!
 //! Guard writes `status.v1.json` into its state directory. The same structure is
 //! returned under `public` by `oxidepm guard status --json`, so every consumer
-//! reads one schema. It omits app names, hold owners, job labels and job log paths.
+//! reads one schema. It omits app names, hold and yield owners, job labels and job log paths.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -15,7 +15,7 @@ use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
 
 use crate::floors::{GuardLevel, Level, Status};
-use crate::gate::Snapshot;
+use crate::gate::{Snapshot, Until, Yield};
 use crate::holds::HoldRule;
 use crate::sample::MetricValue;
 
@@ -42,6 +42,8 @@ pub struct PublicStatus {
     pub metrics: BTreeMap<String, PublicMetric>,
     #[serde(default)]
     pub gate: PublicGate,
+    #[serde(default)]
+    pub yields: Vec<PublicYield>,
 }
 
 /// Slot numbers of one pool. `limit` is the number `guard gate` prints.
@@ -59,6 +61,16 @@ pub struct PublicHold {
     pub tag: String,
     #[serde(with = "rfc3339")]
     pub expires: DateTime<Utc>,
+}
+
+/// An active yield, without the actor who started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicYield {
+    pub project: String,
+    pub slots: u32,
+    pub until: Until,
+    #[serde(with = "rfc3339")]
+    pub started_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -183,6 +195,7 @@ impl PublicStatus {
             interval_seconds,
             state: status.state,
             gate: PublicGate::default(),
+            yields: Vec::new(),
             slots: status
                 .slots
                 .iter()
@@ -224,6 +237,19 @@ impl PublicStatus {
             }
         }
         self.gate = gate;
+        self
+    }
+
+    pub fn with_yields(mut self, yields: &[Yield]) -> Self {
+        self.yields = yields
+            .iter()
+            .map(|rule| PublicYield {
+                project: rule.project.clone(),
+                slots: rule.slots,
+                until: rule.until,
+                started_at: rule.started_at,
+            })
+            .collect();
         self
     }
 
@@ -370,6 +396,7 @@ mod tests {
             interval_seconds: 10,
             state: GuardLevel::Ok,
             gate: PublicGate::default(),
+            yields: Vec::new(),
             slots: BTreeMap::from([(
                 "build".to_owned(),
                 PoolSlots {

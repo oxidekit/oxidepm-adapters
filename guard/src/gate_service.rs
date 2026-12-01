@@ -1,18 +1,21 @@
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::{GuardLevel, Status};
-use oxidepm_adapter_guard::gate::{Env, Gate, JobLog, ProjectCaps, Ticket};
+use oxidepm_adapter_guard::gate::{Env, Gate, JobLog, Ticket, Yields};
 use oxidepm_adapter_guard::publish::{PublicGate, PublicStatus, Publisher};
 use tokio::sync::{watch, Notify};
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
 
 use crate::admission::Store;
-use crate::verbs::{GateCommand, GateReply};
+use crate::verbs::{GateCommand, GateReply, YieldCommand};
 
 /// The shortest interval between periodic status writes. Gate changes publish immediately.
 const PUBLISH_PERIOD: Duration = Duration::from_secs(1);
@@ -23,13 +26,52 @@ pub(crate) struct Machine {
 }
 
 pub(crate) struct GateService {
-    pub gate: Arc<Mutex<Gate>>,
+    scheduler: Mutex<Scheduler>,
     store: Store,
     machine: watch::Receiver<Arc<Machine>>,
     publisher: Mutex<Publisher>,
     job_log: JobLog,
     interval_seconds: u32,
     pub wake: Notify,
+}
+
+struct Scheduler {
+    gate: Gate,
+    yields: Yields,
+}
+
+impl Scheduler {
+    fn active_yields(&self, now: DateTime<Utc>) -> Yields {
+        let mut yields = self.yields.clone();
+        yields.expire(&self.gate, now);
+        yields
+    }
+
+    fn expire(&mut self, dir: &Path, now: DateTime<Utc>) -> Result<bool, String> {
+        let mut next = self.yields.clone();
+        let ended = next.expire(&self.gate, now);
+        self.commit_yields(dir, next, ended)
+    }
+
+    fn commit_yields(
+        &mut self,
+        dir: &Path,
+        next: Yields,
+        ended: Vec<(String, &'static str)>,
+    ) -> Result<bool, String> {
+        if next == self.yields {
+            return Ok(false);
+        }
+        // Save an ended yield before a new ticket can make its project busy again.
+        next.save(dir).map_err(|error| {
+            format!("E_GUARD_GATE_UNAVAILABLE: could not save yield state: {error}")
+        })?;
+        self.yields = next;
+        for (project, reason) in ended {
+            eprintln!("guard: yield for {project} ended: {reason}");
+        }
+        Ok(true)
+    }
 }
 
 impl GateService {
@@ -41,7 +83,10 @@ impl GateService {
         job_log_bytes: i64,
     ) -> Self {
         Self {
-            gate: Arc::new(Mutex::new(gate)),
+            scheduler: Mutex::new(Scheduler {
+                gate,
+                yields: Yields::read(&store.dir),
+            }),
             publisher: Mutex::new(Publisher::new(&store.dir, interval_seconds, PUBLISH_PERIOD)),
             job_log: JobLog::new(&store.dir, job_log_bytes),
             store,
@@ -49,6 +94,19 @@ impl GateService {
             interval_seconds,
             wake: Notify::new(),
         }
+    }
+
+    /// Reload after acquiring the writer lock, then end any yields that elapsed offline.
+    pub fn reload(&self, config: &Config) -> io::Result<()> {
+        let mut live = self.scheduler.lock().unwrap();
+        *live = Scheduler {
+            gate: Gate::load(&self.store.dir, config)?,
+            yields: Yields::load(&self.store.dir),
+        };
+        if let Err(error) = live.expire(&self.store.dir, Utc::now()) {
+            eprintln!("guard: {error}");
+        }
+        Ok(())
     }
 
     pub async fn run(
@@ -113,6 +171,30 @@ impl GateService {
         .map(|reply| reply.expect("gate command reply"))
     }
 
+    pub async fn invoke_yield(
+        self: &Arc<Self>,
+        command: YieldCommand,
+        permit: Option<Arc<File>>,
+    ) -> Result<GateReply, String> {
+        let service = self.clone();
+        task::spawn_blocking(move || {
+            let dry_run = permit.is_none();
+            let _permit = permit;
+            let mut live = service.scheduler.lock().unwrap();
+            let now = Utc::now();
+            let mut next = live.yields.clone();
+            let ended = next.expire(&live.gate, now);
+            let writing = !dry_run && !matches!(command, YieldCommand::List);
+            let reply = command.apply(&mut next, now, dry_run)?;
+            if writing && live.commit_yields(&service.store.dir, next, ended)? {
+                service.wake.notify_one();
+            }
+            Ok(reply)
+        })
+        .await
+        .map_err(|error| format!("E_GUARD_GATE_UNAVAILABLE: yield command stopped: {error}"))?
+    }
+
     pub async fn public(self: &Arc<Self>) -> Result<PublicStatus, String> {
         let service = self.clone();
         task::spawn_blocking(move || service.snapshot())
@@ -123,13 +205,14 @@ impl GateService {
     }
 
     fn snapshot(&self) -> PublicStatus {
-        let gate = self.gate.lock().unwrap();
+        let live = self.scheduler.lock().unwrap();
         let now = Utc::now();
         let machine = self.machine.borrow();
         let state = self.store.state.lock().unwrap();
         let holds = state.active_holds(now).cloned().collect::<Vec<_>>();
         PublicStatus::new(&machine.status, &holds, self.interval_seconds, now)
-            .with_gate(PublicGate::new(gate.snapshot(), now))
+            .with_gate(PublicGate::new(live.gate.snapshot(), now))
+            .with_yields(live.active_yields(now).active())
     }
 
     fn update(
@@ -138,7 +221,7 @@ impl GateService {
         dry_run: bool,
     ) -> Result<Option<GateReply>, String> {
         // Serialize state commits and publication so an older snapshot cannot replace a newer one.
-        let mut live = self.gate.lock().unwrap();
+        let mut live = self.scheduler.lock().unwrap();
         let machine = self.machine.borrow().clone();
         let fresh = machine.sampled_at.is_some_and(|sampled| {
             sampled.elapsed() <= Duration::from_secs(3 * u64::from(self.interval_seconds))
@@ -148,6 +231,13 @@ impl GateService {
         }
 
         let now = Utc::now();
+        let (yields, expired) = if dry_run {
+            (live.active_yields(now), false)
+        } else {
+            let expired = live.expire(&self.store.dir, now)?;
+            (live.yields.clone(), expired)
+        };
+        let project_caps = yields.project_caps();
         let holds: Vec<_> = self
             .store
             .state
@@ -164,7 +254,7 @@ impl GateService {
         };
         let no_slots = BTreeMap::new();
         let env = Env {
-            project_caps: &ProjectCaps::default(),
+            project_caps: &project_caps,
             slots: if fresh || dry_run {
                 &machine.status.slots
             } else {
@@ -173,7 +263,7 @@ impl GateService {
             frozen: machine.status.state == GuardLevel::Freeze,
             hold_reason: &hold_reason,
         };
-        let mut next = live.clone();
+        let mut next = live.gate.clone();
         let advance_first = command
             .as_ref()
             .is_none_or(|command| matches!(command, GateCommand::Acquire(_) | GateCommand::Queue));
@@ -194,19 +284,21 @@ impl GateService {
             return reply.transpose();
         }
 
-        let changed = *live != next;
+        next.record_yield_finishes(&yields);
+        let changed = live.gate != next;
         if changed {
             next.save(&self.store.dir).map_err(|error| {
                 format!("E_GUARD_GATE_UNAVAILABLE: could not save gate state: {error}")
             })?;
-            *live = next;
+            live.gate = next;
         }
         let published = if fresh {
             let public = PublicStatus::new(&machine.status, &holds, self.interval_seconds, now)
-                .with_gate(PublicGate::new(live.snapshot(), now));
+                .with_gate(PublicGate::new(live.gate.snapshot(), now))
+                .with_yields(yields.active());
             let mut publisher = self.publisher.lock().unwrap();
             let publish_time = Instant::now();
-            if changed {
+            if changed || expired {
                 publisher.publish_now(public, publish_time)
             } else {
                 publisher.publish(public, publish_time).map(drop)
@@ -215,7 +307,7 @@ impl GateService {
             // The wrapper uses the age of the last publication to detect stale samples.
             Ok(())
         };
-        let logged = live.flush_history(&self.store.dir, &self.job_log);
+        let logged = live.gate.flush_history(&self.store.dir, &self.job_log);
         let maintenance = published.and(logged);
         if let Err(error) = maintenance {
             let message = format!("could not publish gate status or save job history: {error}");
