@@ -1,13 +1,14 @@
 //! Shared encoding, verification and append recovery for ledger journals.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 
+use rustix::fs::OFlags;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::files::{invalid, open_private, remove_if_present, sync_dir, write_atomic};
+use crate::files::{invalid, open_private, remove_if_present, sync_dir, write_atomic, PrivateDir};
 use crate::row::MAX_ROW_BYTES;
 
 const MAX_LINE_BYTES: usize = 2 * MAX_ROW_BYTES + 1024;
@@ -43,34 +44,70 @@ impl<T: DeserializeOwned + Serialize> Record<T> {
 }
 
 pub struct Journal<'a> {
-    pub dir: &'a Path,
-    pub file: &'static str,
-    pub pending: &'static str,
-    pub label: &'static str,
+    dir: Directory<'a>,
+    file: &'static str,
+    pending: &'static str,
+    label: &'static str,
+    max_line_bytes: usize,
 }
 
-impl Journal<'_> {
+enum Directory<'a> {
+    Path(&'a Path),
+    Open(&'a PrivateDir),
+}
+
+impl<'a> Journal<'a> {
+    pub fn path(
+        dir: &'a Path,
+        file: &'static str,
+        pending: &'static str,
+        label: &'static str,
+    ) -> Self {
+        Self {
+            dir: Directory::Path(dir),
+            file,
+            pending,
+            label,
+            max_line_bytes: MAX_LINE_BYTES,
+        }
+    }
+
+    pub fn at(
+        dir: &'a PrivateDir,
+        file: &'static str,
+        pending: &'static str,
+        label: &'static str,
+        max_line_bytes: usize,
+    ) -> Self {
+        Self {
+            dir: Directory::Open(dir),
+            file,
+            pending,
+            label,
+            max_line_bytes,
+        }
+    }
+
     pub fn replay<T: DeserializeOwned + Serialize>(
         &self,
         recover: bool,
         mut apply: impl FnMut(Record<T>, &[u8]) -> io::Result<()>,
     ) -> io::Result<Vec<u8>> {
         let mut suffix = Vec::new();
-        if let Some(file) = open_private(&self.dir.join(self.file), OpenOptions::new().read(true))?
-        {
+        if let Some(file) = self.open_read(self.file)? {
             let mut reader = BufReader::new(file);
             let mut line = Vec::new();
             for number in 1.. {
                 line.clear();
                 if reader
                     .by_ref()
-                    .take((MAX_LINE_BYTES + 1) as u64)
+                    .take((self.max_line_bytes + 1) as u64)
                     .read_until(b'\n', &mut line)?
                     == 0
                 {
                     break;
                 }
-                if line.len() > MAX_LINE_BYTES {
+                if line.len() > self.max_line_bytes {
                     return Err(self.bad_line(number, "record too large"));
                 }
                 if !line.ends_with(b"\n") {
@@ -88,26 +125,43 @@ impl Journal<'_> {
     }
 
     pub fn stage_and_append(&self, line: &[u8]) -> io::Result<()> {
-        write_atomic(self.dir, self.pending, line)?;
+        match self.dir {
+            Directory::Path(dir) => write_atomic(dir, self.pending, line)?,
+            Directory::Open(dir) => dir.write_atomic(self.pending, line)?,
+        }
         self.append(line)
     }
 
     pub fn clear_stage(&self) -> io::Result<()> {
-        remove_if_present(&self.dir.join(self.pending))
+        match self.dir {
+            Directory::Path(dir) => remove_if_present(&dir.join(self.pending)),
+            Directory::Open(dir) => {
+                dir.remove_if_present(self.pending)?;
+                dir.sync()
+            }
+        }
     }
 
     pub fn append(&self, bytes: &[u8]) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let mut file = open_private(
-            &self.dir.join(self.file),
-            OpenOptions::new().append(true).create(true),
-        )?
-        .ok_or_else(|| invalid("ledger directory was removed"))?;
+        let file = match self.dir {
+            Directory::Path(dir) => open_private(
+                &dir.join(self.file),
+                OpenOptions::new().append(true).create(true),
+            )?,
+            Directory::Open(dir) => {
+                dir.file(self.file, OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE)?
+            }
+        };
+        let mut file = file.ok_or_else(|| invalid("journal directory was removed"))?;
         file.write_all(bytes)?;
         file.sync_data()?;
-        sync_dir(self.dir)
+        match self.dir {
+            Directory::Path(dir) => sync_dir(dir),
+            Directory::Open(dir) => dir.sync(),
+        }
     }
 
     pub fn bad_line(
@@ -118,21 +172,32 @@ impl Journal<'_> {
         invalid(format!("{} line {number}: {detail}", self.label))
     }
 
+    fn open_read(&self, name: &str) -> io::Result<Option<File>> {
+        match self.dir {
+            Directory::Path(dir) => open_private(&dir.join(name), OpenOptions::new().read(true)),
+            Directory::Open(dir) => dir.file(name, OFlags::RDONLY),
+        }
+    }
+
+    pub fn pending_line(&self) -> io::Result<Option<Vec<u8>>> {
+        let Some(file) = self.open_read(self.pending)? else {
+            return Ok(None);
+        };
+        let mut pending = Vec::new();
+        file.take((self.max_line_bytes + 1) as u64)
+            .read_to_end(&mut pending)?;
+        Ok(Some(pending))
+    }
+
     fn read_pending(&self, prefix: &[u8], recover: bool) -> io::Result<Option<Vec<u8>>> {
         if !recover {
             return Ok(None);
         }
-        let Some(file) = open_private(&self.dir.join(self.pending), OpenOptions::new().read(true))?
-        else {
-            return Ok(None);
-        };
-        let mut pending = Vec::new();
-        file.take((MAX_LINE_BYTES + 1) as u64)
-            .read_to_end(&mut pending)?;
-        Ok((pending.len() <= MAX_LINE_BYTES
-            && pending.ends_with(b"\n")
-            && pending.starts_with(prefix))
-        .then_some(pending))
+        Ok(self.pending_line()?.filter(|pending| {
+            pending.len() <= self.max_line_bytes
+                && pending.ends_with(b"\n")
+                && pending.starts_with(prefix)
+        }))
     }
 }
 

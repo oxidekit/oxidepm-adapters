@@ -56,7 +56,7 @@ pub struct EvidenceLink {
     pub kind: EvidenceKind,
     #[serde(rename = "ref")]
     pub reference: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "sha256", skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Verification>,

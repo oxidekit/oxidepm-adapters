@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use oxidepm_adapter_ledger::check_id;
 use oxidepm_adapter_ledger::files::{invalid, PrivateDir};
@@ -32,12 +32,12 @@ pub(super) fn add(state: &Path, cwd: &Path, name: &str, dry_run: bool) -> io::Re
         .to_str()
         .ok_or_else(|| usage("the working directory must be UTF-8"))?;
     let dir = manifests_dir(state, !dry_run)?;
-    let _lock = dir
+    let lock = dir
         .as_ref()
         .map(|dir| lock_roots(dir, !dry_run))
         .transpose()?
         .flatten();
-    let mut roots = read(dir.as_ref())?;
+    let mut roots = read(dir.as_ref().filter(|_| lock.is_some()))?;
     if roots.contains_key(name) {
         return Err(usage(format!("artifact root {name} is already bound")));
     }
@@ -52,7 +52,7 @@ pub(super) fn add(state: &Path, cwd: &Path, name: &str, dry_run: bool) -> io::Re
         let root = dir
             .child(name, true)?
             .ok_or_else(|| invalid("root state directory is missing"))?;
-        lock(&root, MANIFEST_LOCK, true, true)?;
+        self::lock(&root, MANIFEST_LOCK, true, true)?;
         root.sync()?;
         roots.insert(name.into(), path.into());
         dir.write_atomic(ROOTS, &serde_json::to_vec(&roots)?)?;
@@ -66,12 +66,12 @@ pub(super) fn add(state: &Path, cwd: &Path, name: &str, dry_run: bool) -> io::Re
 
 pub(super) fn list(state: &Path) -> io::Result<Reply> {
     let dir = manifests_dir(state, false)?;
-    let _lock = dir
+    let lock = dir
         .as_ref()
         .map(|dir| lock_roots(dir, false))
         .transpose()?
         .flatten();
-    let roots = read(dir.as_ref())?;
+    let roots = read(dir.as_ref().filter(|_| lock.is_some()))?;
     let mut text = String::new();
     let roots: Vec<_> = roots
         .iter()
@@ -90,17 +90,40 @@ fn manifests_dir(state: &Path, create: bool) -> io::Result<Option<PrivateDir>> {
     PrivateDir::open(state)?.child("manifests", create)
 }
 
+pub(super) fn select(
+    state: &Path,
+    cwd: &Path,
+    name: &str,
+) -> io::Result<(PathBuf, PathBuf, PrivateDir)> {
+    check_id(name)?;
+    let unknown = || usage(format!("unknown artifact root {name}"));
+    let dir = manifests_dir(state, false)?.ok_or_else(unknown)?;
+    let _lock = lock_roots(&dir, false)?.ok_or_else(unknown)?;
+    let roots = read(Some(&dir))?;
+    let root = PathBuf::from(roots.get(name).ok_or_else(unknown)?);
+    if !cwd.is_absolute() {
+        return Err(usage("run this from inside the root"));
+    }
+    let cwd = cwd.canonicalize()?;
+    let relative = cwd
+        .strip_prefix(&root)
+        .map_err(|_| usage("run this from inside the root"))?
+        .to_path_buf();
+    let dir = dir
+        .child(name, false)?
+        .ok_or_else(|| invalid("root state directory is missing"))?;
+    Ok((root, relative, dir))
+}
+
 fn lock_roots(dir: &PrivateDir, write: bool) -> io::Result<Option<File>> {
     let lock = lock(dir, ROOTS_LOCK, write, write)?;
     if lock.is_none() && dir.file(ROOTS, OFlags::RDONLY)?.is_some() {
         // The first writer may have installed both files since the first open.
-        return lock_roots_existing(dir).map(Some);
+        return self::lock(dir, ROOTS_LOCK, false, false)?
+            .map(Some)
+            .ok_or_else(|| invalid("root list lock is missing"));
     }
     Ok(lock)
-}
-
-fn lock_roots_existing(dir: &PrivateDir) -> io::Result<File> {
-    lock(dir, ROOTS_LOCK, false, false)?.ok_or_else(|| invalid("root list lock is missing"))
 }
 
 pub(super) fn lock(

@@ -289,12 +289,12 @@ impl Store {
     }
 
     fn decision_journal(&self) -> Journal<'_> {
-        Journal {
-            dir: &self.dir,
-            file: "decisions.jsonl",
-            pending: "decisions.pending",
-            label: "decision history",
-        }
+        Journal::path(
+            &self.dir,
+            "decisions.jsonl",
+            "decisions.pending",
+            "decision history",
+        )
     }
 
     pub(crate) fn replay_decisions(&self, recover: bool) -> io::Result<Decisions> {

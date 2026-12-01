@@ -471,12 +471,7 @@ impl Store {
     }
 
     fn journal(&self) -> Journal<'_> {
-        Journal {
-            dir: &self.dir,
-            file: "history.jsonl",
-            pending: "history.pending",
-            label: "history",
-        }
+        Journal::path(&self.dir, "history.jsonl", "history.pending", "history")
     }
 
     pub(crate) fn replay(&self, recover: bool) -> io::Result<Ledger> {

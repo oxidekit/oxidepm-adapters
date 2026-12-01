@@ -124,3 +124,42 @@ fn root_storage_refuses_symbolic_links() {
     symlink(fx.root.join("saved-roots"), roots).unwrap();
     assert!(fx.run(&["root", "list"]).is_err());
 }
+
+#[test]
+fn head_exposes_a_ledger_evidence_link() {
+    let fx = Fixture::new();
+    fx.bind();
+    let reply = fx.run(&["head", "--root", "project"]).unwrap();
+    let empty_hash = oxidepm_adapter_ledger::journal::hash(b"");
+    assert_eq!(reply.data["records"], 0);
+    assert_eq!(reply.data["sha256"], empty_hash);
+    assert_eq!(reply.data["evidence"]["ref"], "project/e3b0c44298fc");
+    let link: oxidepm_adapter_ledger::evidence::EvidenceLink =
+        serde_json::from_value(reply.data["evidence"].clone()).unwrap();
+    assert_eq!(link.checksum, Some(empty_hash));
+}
+
+#[test]
+fn commands_require_a_working_directory_inside_the_root() {
+    let fx = Fixture::new();
+    fx.bind();
+    let another = fx.dir.path().join("project-other");
+    fs::create_dir(&another).unwrap();
+    let error = fx
+        .invoke(&another, "human", false, &["head", "--root", "project"])
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "run this from inside the root");
+}
+
+#[test]
+fn chain_refuses_an_oversized_record() {
+    let fx = Fixture::new();
+    fx.bind();
+    let file = fx.state.join("manifests/project/manifest.jsonl");
+    fs::write(&file, vec![b' '; 64 * 1024 + 1]).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let error = fx.run(&["head", "--root", "project"]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "manifest line 1: record too large");
+}

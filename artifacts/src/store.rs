@@ -342,12 +342,7 @@ impl Store {
     }
 
     fn journal(&self) -> Journal<'_> {
-        Journal {
-            dir: &self.dir,
-            file: HISTORY,
-            pending: PENDING,
-            label: "history",
-        }
+        Journal::path(&self.dir, HISTORY, PENDING, "history")
     }
 }
 

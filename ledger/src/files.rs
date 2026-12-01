@@ -1,6 +1,6 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use rustix::fs::{self as fd, AtFlags, Mode, OFlags, ResolveFlags};
@@ -55,7 +55,7 @@ impl PrivateDir {
             Err(error) => return Err(error.into()),
         };
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        if !meta.is_file() || meta.nlink() != 1 || meta.permissions().mode() & 0o077 != 0 {
             return Err(invalid(format!("{name} must be a private regular file")));
         }
         Ok(Some(file))
