@@ -1,6 +1,7 @@
-//! A list of protected paths, and checks of files against it.
+//! Artifact manifests and protected path rules.
 
 pub mod approvals;
+pub mod manifest;
 pub mod protect;
 pub mod resolve;
 pub mod rules;

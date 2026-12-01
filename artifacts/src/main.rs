@@ -1,11 +1,11 @@
 //! Artifacts runs under the daemon's adapter protocol.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use oxidepm_adapter_artifacts::protect;
+use oxidepm_adapter_artifacts::{manifest, protect};
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
 use serde_json::json;
@@ -21,9 +21,22 @@ impl Service for ArtifactsService {
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
         let reply = if call.verb == "artifacts" {
-            tokio::task::spawn_blocking(move || protect::execute(&self.state, &self.host, &call))
-                .await
-                .unwrap_or_else(|error| Err(io::Error::other(error)))
+            tokio::task::spawn_blocking(move || {
+                let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
+                if args.first() == Some(&"protect") {
+                    protect::execute(&self.state, &self.host, &call)
+                } else {
+                    manifest::execute(
+                        &self.state,
+                        Path::new(&call.cwd),
+                        &call.actor,
+                        call.dry_run,
+                        &args,
+                    )
+                }
+            })
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)))
         } else {
             Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown verb"))
         };

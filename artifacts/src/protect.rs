@@ -33,7 +33,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn ok(text: String, data: Value) -> Self {
+    pub(crate) fn ok(text: String, data: Value) -> Self {
         Self {
             text,
             data,
@@ -313,7 +313,7 @@ impl<'a> Judge<'a> {
     }
 }
 
-fn require_human(actor: &ActorView, what: &str) -> io::Result<()> {
+pub(crate) fn require_human(actor: &ActorView, what: &str) -> io::Result<()> {
     if actor.class != "human" {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -364,6 +364,6 @@ fn default_owner(actor: &ActorView) -> String {
     }
 }
 
-fn usage(message: impl Into<String>) -> io::Error {
+pub(crate) fn usage(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }

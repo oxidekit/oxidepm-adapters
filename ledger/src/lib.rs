@@ -16,5 +16,5 @@ pub mod stage;
 pub mod stale;
 mod store;
 
-pub use row::{percent, Row, RowState};
+pub use row::{check_id, percent, Row, RowState};
 pub use store::{Change, Entry, Ledger, Operation, Record, Snapshot, Store};

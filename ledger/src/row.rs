@@ -61,7 +61,7 @@ impl Row {
     }
 }
 
-pub(crate) fn check_id(id: &str) -> io::Result<()> {
+pub fn check_id(id: &str) -> io::Result<()> {
     let mut bytes = id.bytes();
     if id.len() <= 64
         && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
