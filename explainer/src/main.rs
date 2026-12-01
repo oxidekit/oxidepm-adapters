@@ -78,7 +78,7 @@ impl Service for ExplainerService {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let exit = run_with_host("explainer", "0.5.0-rc.3", |init, _| {
+    let exit = run_with_host("explainer", env!("CARGO_PKG_VERSION"), |init, _| {
         let state = PathBuf::from(&init.paths.state);
         let config = Mutex::new(Config::load(&state).unwrap_or_default());
         ExplainerService { state, config }

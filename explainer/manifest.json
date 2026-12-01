@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "explainer",
   "kind": "service",
-  "version": "0.5.0-rc.3",
+  "version": "0.5.0-rc.4",
   "summary": "Optional suggestions about alerts from a local model.",
   "description": "Reads evidence bundles only and never reads logs. The model is off until you turn it on. It only talks to a model server on this machine. Its text is a suggestion and the adapter never acts on it.",
   "tags": ["explainer"],
