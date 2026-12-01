@@ -7,6 +7,8 @@ rust-version.workspace = true
 description = "OxidePM adapter: evidence bundles and a model layer for optional explanations"
 
 [dependencies]
+oxidepm-adapter-proto = { workspace = true }
+oxidepm-adapter-sdk = { path = "../sdk" }
 oxidepm-adapter-sentinel = { path = "../sentinel" }
 oxidepm-fetch = { path = "../../oxidepm/crates/oxidepm-fetch" }
 async-trait = { workspace = true }
@@ -20,4 +22,9 @@ toml = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+oxidepm-runtime-testkit = { path = "../runtime-testkit" }
 tempfile = "3.10"
+
+[[bin]]
+name = "oxidepm-explainer"
+path = "src/main.rs"

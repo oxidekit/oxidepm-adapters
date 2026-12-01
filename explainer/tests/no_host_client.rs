@@ -50,6 +50,16 @@ fn the_crate_has_no_host_client() {
                 continue;
             }
             assert!(!bare_host_name(line), "{name}:{}: {line}", n + 1);
+            // The binary may receive relayed invocations and send replies through the SDK.
+            if name.ends_with("/src/main.rs")
+                && matches!(
+                    line,
+                    "use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};"
+                        | "use oxidepm_adapter_sdk::{run_with_host, Exit, Output, Service};"
+                )
+            {
+                continue;
+            }
             for banned in [
                 "host.request",
                 "HostClient",
@@ -60,13 +70,31 @@ fn the_crate_has_no_host_client() {
             }
         }
     }
+    let main = fs::read_to_string(root.join("src/main.rs")).unwrap();
+    let factory = main
+        .lines()
+        .find(|line| line.contains("run_with_host("))
+        .unwrap();
+    assert!(
+        factory.contains("|_, _|") || factory.contains("|init, _|"),
+        "the service must discard the host client"
+    );
+
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    for banned in [
-        "oxidepm-adapter-sdk",
-        "oxidepm-adapter-proto",
-        "oxidepm-core",
-    ] {
-        assert!(!manifest.contains(banned), "{banned} in Cargo.toml");
+    for line in manifest.lines().filter(|line| {
+        !matches!(
+            *line,
+            "oxidepm-adapter-proto = { workspace = true }"
+                | "oxidepm-adapter-sdk = { path = \"../sdk\" }"
+        )
+    }) {
+        for banned in [
+            "oxidepm-adapter-sdk",
+            "oxidepm-adapter-proto",
+            "oxidepm-core",
+        ] {
+            assert!(!line.contains(banned), "{banned} in Cargo.toml");
+        }
     }
 }
 
