@@ -1,0 +1,33 @@
+[package]
+name = "oxidepm-adapter-artifacts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "OxidePM adapter: keep a list of protected paths and check files against it"
+
+[dependencies]
+async-trait = { workspace = true }
+globset = "0.4"
+oxidepm-adapter-ledger = { path = "../ledger" }
+oxidepm-adapter-proto = { workspace = true }
+oxidepm-adapter-sdk = { path = "../sdk" }
+rustix = { version = "1", features = ["fs"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+libc = "0.2"
+oxidepm-runtime-testkit = { path = "../runtime-testkit" }
+tempfile = "3.10"
+
+[lib]
+name = "oxidepm_adapter_artifacts"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oxidepm-artifacts"
+path = "src/main.rs"
