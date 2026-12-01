@@ -160,3 +160,89 @@ fn projects_only_public_fields() {
     );
     assert!(!view.to_string().contains(CANARY));
 }
+
+#[test]
+fn row_fields_have_an_explicit_public_mapping() {
+    let ledger = example();
+    let stored = serde_json::to_value(&ledger.snapshot.rows["alpha"]).unwrap();
+    let view = serde_json::to_value(public_export(&ledger, NOW)).unwrap();
+    let public = &view["rows"][2];
+
+    let unchanged = [
+        "id",
+        "title",
+        "group",
+        "stage",
+        "state",
+        "steps",
+        "weight",
+        "depends_on",
+        "detail_public",
+    ];
+    let private = ["detail_private", "locked", "updated_by", "feeder"];
+    let projected = [
+        ("evidence", "evidence"),
+        ("stale_after_days", "stale"),
+        ("last_moved", "stale"),
+        ("updated_at", "stale"),
+    ];
+    let mut source_fields: Vec<_> = unchanged
+        .into_iter()
+        .chain(private)
+        .chain(projected.map(|(source, _)| source))
+        .collect();
+    source_fields.sort_unstable();
+    assert_eq!(
+        source_fields,
+        stored.as_object().unwrap().keys().collect::<Vec<_>>()
+    );
+    let mut public_fields: Vec<_> = unchanged
+        .into_iter()
+        .chain(projected.map(|(_, target)| target))
+        .chain(["live"])
+        .collect();
+    public_fields.sort_unstable();
+    public_fields.dedup();
+    assert_eq!(
+        public_fields,
+        public.as_object().unwrap().keys().collect::<Vec<_>>()
+    );
+    for field in unchanged {
+        assert_eq!(stored[field], public[field], "{field}");
+    }
+}
+
+#[test]
+fn export_matches_the_closed_schema() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../schemas/ledger-export.schema.json")).unwrap();
+    let data = serde_json::to_value(public_export(&example(), NOW)).unwrap();
+    check_schema_fields(&schema, &schema, &data);
+    let dir = tempfile::tempdir().unwrap();
+    let empty = Store::open(dir.path(), "empty").unwrap().read().unwrap();
+    let data = serde_json::to_value(public_export(&empty, NOW)).unwrap();
+    check_schema_fields(&schema, &schema, &data);
+}
+
+// Check the required fields and reject extra properties at every object level.
+fn check_schema_fields(root: &Value, schema: &Value, data: &Value) {
+    if let Some(reference) = schema["$ref"].as_str() {
+        let pointer = reference.strip_prefix('#').unwrap();
+        check_schema_fields(root, root.pointer(pointer).unwrap(), data);
+        return;
+    }
+    if let Some(object) = data.as_object() {
+        assert_eq!(schema["additionalProperties"], false);
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(object.len(), required.len());
+        for key in required {
+            let key = key.as_str().unwrap();
+            check_schema_fields(root, &schema["properties"][key], &object[key]);
+        }
+    }
+    if let Some(items) = data.as_array() {
+        for item in items {
+            check_schema_fields(root, &schema["items"], item);
+        }
+    }
+}

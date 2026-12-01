@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ledger-export.schema.json",
+  "title": "Public ledger export page",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "name", "generated_at", "road_version", "percent",
+    "finished_rows", "road_jump", "rows", "next_after"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": { "$ref": "#/$defs/id" },
+    "generated_at": { "$ref": "#/$defs/unsigned" },
+    "road_version": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "percent": { "$ref": "#/$defs/percent" },
+    "finished_rows": { "$ref": "#/$defs/unsigned" },
+    "road_jump": { "$ref": "#/$defs/road_jump" },
+    "rows": { "type": "array", "items": { "$ref": "#/$defs/row" }, "maxItems": 100 },
+    "next_after": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+    "unsigned": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "road_jump": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["before_percent", "after_percent", "reason", "at"],
+      "properties": {
+        "before_percent": { "$ref": "#/$defs/percent" },
+        "after_percent": { "$ref": "#/$defs/percent" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "at": { "$ref": "#/$defs/unsigned" }
+      }
+    },
+    "row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "title", "group", "stage", "state", "steps", "weight",
+        "depends_on", "detail_public", "stale", "evidence", "live"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "title": { "type": "string", "minLength": 1 },
+        "group": { "type": "string" },
+        "stage": { "type": "string" },
+        "state": { "enum": ["open", "running", "done"] },
+        "steps": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "weight": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "depends_on": { "type": "array", "items": { "$ref": "#/$defs/id" } },
+        "detail_public": { "type": "string" },
+        "stale": { "$ref": "#/$defs/stale" },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } },
+        "live": { "type": "null" }
+      }
+    },
+    "stale": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["since_days", "after_days"],
+      "properties": {
+        "since_days": { "$ref": "#/$defs/unsigned" },
+        "after_days": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "ref"],
+      "properties": {
+        "kind": { "enum": ["commit", "decision", "gate", "manifest"] },
+        "ref": {
+          "type": ["string", "null"],
+          "pattern": "^[A-Za-z0-9._:-]{1,64}$"
+        }
+      },
+      "if": { "properties": { "kind": { "enum": ["gate", "manifest"] } } },
+      "then": { "properties": { "ref": { "type": "null" } } }
+    }
+  }
+}
