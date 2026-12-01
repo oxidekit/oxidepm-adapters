@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "OxidePM adapter: keep a list of protected paths and check files against it"
+description = "OxidePM adapter for artifact manifests and protected paths"
 
 [dependencies]
 async-trait = { workspace = true }

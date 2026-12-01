@@ -1,8 +1,8 @@
 # Artifacts
 
-Artifacts keeps a list of paths that must not be deleted, and checks files
-against it. It runs as an OxidePM tool adapter on Linux only. This release has
-one command group, `protect`. Later releases add more to the same adapter.
+Artifacts records file hashes and metadata in named manifests. It also keeps
+a list of paths that must not be deleted. It runs as an OxidePM tool adapter
+on Linux.
 
 ## What its grant allows
 
@@ -10,8 +10,8 @@ one command group, `protect`. Later releases add more to the same adapter.
 
 | Grant | Value | Used for |
 | --- | --- | --- |
-| fs read | the directory a command is run from, and the adapter state directory | resolving the paths given to `protect check` |
-| fs write | the adapter state directory only | the list and its history |
+| fs read | the directory a command is run from, and the adapter state directory | hashing artifact files and resolving paths for `protect check` |
+| fs write | the adapter state directory only | the manifests, the protected paths list and their histories |
 | network | none | the sandbox must enforce this |
 | spawn | none | the sandbox must enforce this |
 | host | read, opted-in apps only | only to ask for and use an approval when a rule is removed |
@@ -21,7 +21,7 @@ in and its own state. It writes only its own state. It cannot delete or change
 any file it checks. The sandbox must enforce the network, read, write and spawn
 limits, or the adapter does not start.
 
-## Commands
+## Protected paths commands
 
 | Command | Result |
 | --- | --- |
@@ -108,3 +108,80 @@ the files or the state directory itself.
 A rule does not protect the parents of its path: deleting a directory that holds
 a protected path is for the caller to refuse, for example by checking that
 directory too. Add a rule for the parent if it must stay.
+
+## Roots
+
+From the directory you want to bind, run `oxidepm artifacts root add NAME`.
+This requires a human actor. A name starts with an ASCII letter or digit and
+has up to 64 ASCII letters, digits, hyphens or underscores. The adapter stores
+the canonical directory in `manifests/roots.json`. Each name and directory can
+be bound once, and there can be up to 32 roots. Run `oxidepm artifacts root list`
+from any permitted working directory to see them.
+
+Run manifest commands from the named root or a directory below it. File
+arguments are relative to the current working directory. The manifest stores
+paths relative to the root. Paths must be UTF-8 and at most 1024 bytes, with
+no absolute paths, empty components or `..`. A `.` component is ignored.
+Use `--` before a filename that starts with a hyphen.
+
+The filesystem grant covers files under the working directory. Run `verify`
+from the root to read files throughout it. A call from a subdirectory can
+inspect the manifest and hash files within that subdirectory.
+
+## The manifest
+
+| Command | Result |
+| --- | --- |
+| `oxidepm artifacts add --root NAME PATH...` | Hash regular files and record their metadata. Use `--update` to record changed bytes. |
+| `oxidepm artifacts list --root NAME [--lane L] [--class C] [--kind K] [--after PATH]` | List up to 100 matching rows in path order. Pass the returned root-relative cursor as `--after` to continue. |
+| `oxidepm artifacts show --root NAME PATH` | Show one manifest row. |
+| `oxidepm artifacts remove --root NAME PATH` | Remove one row and record the removal in history. The file stays in place. |
+| `oxidepm artifacts head --root NAME` | Show the chain head, its record count, and the JSON for a ledger evidence link. |
+| `oxidepm artifacts verify --root NAME [--lane L] [--after PATH] [--budget-secs N]` | Check history, then verify files in path order. |
+
+Use the global `--json` flag for structured results. Use `--dry-run` to preview
+a root binding, an add, an update or a removal.
+
+An add accepts up to 64 files and hashes up to 16 GiB per call. If the call
+reaches the byte limit, it records the completed files and gives the first
+unprocessed argument in `next_path`. Start the next call with that argument.
+Individual files larger than 16 GiB exceed the limit. Directories, symbolic
+links and special files are refused. A file that changes while being hashed
+is refused.
+
+Each row holds the path, SHA-256, size, creation time in milliseconds since
+the Unix epoch, kind, lane, retention class, proof class, an explicit
+protection mark and an optional note. Set these with the following add options.
+
+| Option | Values |
+| --- | --- |
+| `--kind` | `log`, `build`, `package`, `evidence`, `report` or `other` (default). |
+| `--lane` | Up to 64 letters, digits, dots, hyphens or underscores (default `default`). |
+| `--class` | Up to 32 letters, digits, dots, hyphens or underscores (default `default`). |
+| `--proof` | `bot-proven`, `compiled` (default), `unit`, `integration`, `container`, `player-seen` or `owner-seen`. A human actor is required for the last two. |
+| `--protected` | Mark the row as protected. |
+| `--note` | A single line of up to 120 bytes without control characters. |
+
+Adding the same path with the same SHA-256 leaves its row as it is. An update
+keeps the row's original creation time and any explicit protection mark.
+
+A root holds up to 20,000 rows. Its history is a hash-chained journal in
+`manifests/NAME/manifest.jsonl` with a saved head that detects a missing tail.
+`head` prints the hash of the last record, or the SHA-256 of empty input for a
+new manifest. For a ledger entry, use the displayed JSON as its manifest
+evidence link.
+
+## What verify proves
+
+A match means the bytes read at the time of verification matched the recorded
+SHA-256. Authorship and correctness require separate evidence. Verification checks the history first and reports the
+first damaged or missing record. It reports file problems as `missing`,
+`not_regular`, `size_changed`, `hash_changed` or `unreadable`.
+
+The file-checking budget defaults to 120 seconds and can be set to 0 through
+240 seconds. If the budget or result size limit stops the check, `next_after`
+is the root-relative cursor for the next call. Keep the same filters and pass
+that cursor as `--after`. If no cursor is available, repeat the same range.
+Counts are for the current call. The exit code is 0 when the selected range
+has been fully checked and matches, 4 on a mismatch or damaged chain, 2 on a
+usage error, and 1 on a read error or an incomplete check without a mismatch.

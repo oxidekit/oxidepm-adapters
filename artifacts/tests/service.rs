@@ -20,7 +20,7 @@ fn the_manifest_stays_inside_its_limits() {
     assert_eq!(verb["name"], "artifacts");
     assert_eq!(verb["tier"], "caution");
     assert_eq!(verb["mode"], "relayed");
-    assert_eq!(verb["max_runtime_secs"], 60);
+    assert_eq!(verb["max_runtime_secs"], 300);
     assert!(verb["args_summary"].as_str().unwrap().len() <= 120);
     let permissions = &manifest["permissions"];
     assert_eq!(permissions["fs"]["read"], json!(["$CWD", "$STATE"]));

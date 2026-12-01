@@ -3,8 +3,8 @@
   "name": "artifacts",
   "version": "0.5.0-rc.4",
   "kind": "tool",
-  "summary": "Keeps a list of protected paths and checks files against it.",
-  "description": "Maintains a list of paths that must not be deleted. It reads the directory a command is run from and its own state directory, and writes only its own state directory. Removing a rule needs a human approval.",
+  "summary": "Records artifact hashes and checks protected paths.",
+  "description": "Records file hashes in named manifests and maintains a list of paths that must not be deleted. It reads the directory a command is run from and its own state directory, and writes only its own state directory. Removing a rule needs a human approval.",
   "tags": ["artifacts"],
   "protocol": [1],
   "min_daemon": "0.5.0-rc.4",
@@ -13,13 +13,13 @@
     "verbs": [
       {
         "name": "artifacts",
-        "summary": "Manage and check the list of protected paths.",
+        "summary": "Manage artifact manifests and protected paths.",
         "tier": "caution",
         "mode": "relayed",
         "writes": true,
         "dry_run": true,
-        "max_runtime_secs": 60,
-        "args_summary": "protect add/list/check/export/verify/remove-request/remove"
+        "max_runtime_secs": 300,
+        "args_summary": "root add/list, add/list/show/verify/remove/head, protect add/list/check/export/verify/remove-request/remove"
       }
     ]
   },
