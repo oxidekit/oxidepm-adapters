@@ -225,7 +225,7 @@ impl AlertRecord {
 fn private_directory(parent: &File, name: &str) -> io::Result<File> {
     const MODE: Mode = Mode::RWXU;
     match mkdirat(parent, name, MODE) {
-        Ok(()) => fsync_directory(parent)?,
+        Ok(()) => rustix::fs::fsync(parent)?,
         Err(rustix::io::Errno::EXIST) => {}
         Err(error) => return Err(error.into()),
     }
@@ -238,10 +238,6 @@ fn private_directory(parent: &File, name: &str) -> io::Result<File> {
         ));
     }
     Ok(dir)
-}
-
-fn fsync_directory(dir: &File) -> io::Result<()> {
-    Ok(rustix::fs::fsync(dir)?)
 }
 
 fn open_private(dir: impl std::os::fd::AsFd, name: &str, flags: OFlags) -> io::Result<File> {

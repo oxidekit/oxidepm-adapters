@@ -192,6 +192,7 @@ All commands support the global `--json` flag.
 | `oxidepm sentinel items` | Show current observations, evidence IDs and any operator feedback. |
 | `oxidepm sentinel sent` | Show retained would-publish entries and their evidence IDs. |
 | `oxidepm sentinel stats` | Show alert and feedback counts and the wrong rate per rule. |
+| `oxidepm sentinel bar` | Print the current bar feed as JSON. |
 | `oxidepm sentinel resolve ID [NOTE...]` | Close an item and, if previously recorded, queue a resolution under the rate limit. |
 | `oxidepm sentinel wrong ID [NOTE...]` | Mark an item as a false alarm and suppress its alerts for the configured window. |
 
@@ -230,3 +231,60 @@ records an alert or accepts feedback, and survive both log rotation and adapter 
 The wrong rate divides wrong marks by alerts sent. It is shown as a percentage with one decimal
 or as `n/a` when the rule has sent no alerts. With `--json`, `wrong_rate` is a numeric percentage
 or `null`.
+
+## Outputs
+
+Sentinel publishes files under
+`$OXIDEPM_HOME/adapters/state/sentinel/`, using `$HOME/.oxidepm` when
+`OXIDEPM_HOME` is unset. Publication follows the checkpoint and ledger writes.
+The `sentinel status` command reports output errors since startup and the
+number of ledger records omitted from the spool by its rate limit. A failed
+output write leaves the committed state available. Sentinel logs each distinct
+output error once per run.
+
+| File | Contents |
+| --- | --- |
+| `feed.json` | An atomic snapshot written at startup and on every checkpoint update. It includes counts by severity, the total number of open items and the top open items ordered by severity then age. Open means present with no operator feedback. |
+| `alerts/<sequence>.json` | One atomic alert record per spooled transition. The filename uses a 20-digit, zero-padded ledger sequence. The decimal string `delivery_id` identifies that transition across restarts. Records are at most 2 KiB. |
+| `alerts/snapshot.json` | A reserved resync snapshot with the same data as `feed.json` except for `text`, `tooltip` and `class`. |
+| `inbox/<app>.jsonl` | One alert record per line for each new ledger transition, including records omitted from the spool by the rate limit. Sentinel rotates each inbox at 64 KiB and retains one previous segment with the suffix `.1`. |
+
+The `alerts/` directory keeps the same inode across writes and restarts. Sentinel
+replays unprocessed records from the retained ledger when it reopens state.
+Readers can ignore dot-prefixed staging files and use `snapshot.json` after a
+gap. Sentinel tracks spool progress and the recent rate window in the private
+`.spool-progress.json` file alongside the feed. Rate-limited transitions still
+have ledger sequence numbers, so both rate limiting and retention can leave
+gaps between spool filenames.
+
+Inbox filenames use app names of 1 to 64 ASCII letters, digits, dots, underscores
+or hyphens. `_host.jsonl` is reserved for host items. The `id-<number>.jsonl`
+namespace is reserved for apps whose names cannot be used as inbox filenames.
+App runners can tail the current file at startup and on heartbeat, using the
+rotated segment to catch up.
+
+The [feed schema](schemas/sentinel-feed.schema.json) and
+[alert schema](schemas/sentinel-alert.schema.json) describe version 1.
+Timestamps use Unix milliseconds. Unknown numeric readings are `null`.
+The feed lists up to `bar_top_items` items, and the full counts include items
+beyond that limit. A quiet feed has `text: "ok"`, `class: "ok"` and an empty item
+list. Published text strips control sequences and invisible formatting. The
+app label is capped at 64 characters. These outputs omit item details, daemon
+reasons, feedback notes and log snippets. Log matches appear with evidence IDs.
+
+These are the defaults for the optional `config.toml` settings.
+
+```toml
+[outputs]
+spool_keep = 512
+spool_rate_per_kind_per_min = 6
+bar_top_items = 5
+```
+
+`spool_keep` accepts 16 through 4,096 records. The reserved snapshot is separate
+from this count. `spool_rate_per_kind_per_min` accepts 1 through 60 records per
+rule kind over a rolling minute. `bar_top_items` accepts 1 through 20 items.
+
+`oxidepm sentinel bar` prints the feed as one line of JSON. With `--json`, the
+document is the command result. Widgets can read the feed directly with
+`cat` or `jq` to avoid the daemon round trip. [Omarchy and Waybar setup](docs/omarchy-command-widget.md)

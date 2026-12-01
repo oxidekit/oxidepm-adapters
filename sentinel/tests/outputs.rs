@@ -341,6 +341,10 @@ fn rate_cap_counts_dropped_records() {
             sample("worker", Severity::Warning, value),
         );
     }
+    drop(store);
+    let mut store = open(dir.path(), options, 3_500);
+    assert!(!spool_path(dir.path(), 3).exists());
+    assert_eq!(store.dropped_by_rate(), 1);
     for id in 2..=17 {
         let key = Key {
             kind: format!("rule_{id}"),
@@ -552,4 +556,153 @@ fn no_terminal_writes_in_source() {
         }
     }
     check(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+}
+
+#[test]
+fn outputs_never_contain_detail_or_snippets() {
+    use oxidepm_adapter_sentinel::rules::logpat::LogRules;
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_893_456_000_000;
+    let mut store = open(dir.path(), "", now);
+    let reason = "operator provided a private reason";
+    let held = Key {
+        kind: "held".into(),
+        ..app(1)
+    };
+    let mut hold = sample("worker", Severity::Warning, 2);
+    hold.detail = Some(reason.into());
+    observe(&mut store, now, held, hold);
+    assert_eq!(
+        store.records()[0].alert.item.sample.detail.as_deref(),
+        Some(reason)
+    );
+
+    let config = Config::parse(
+        "[[log_rules]]\nname = 'login'\nliteral = 'Please log in'\napps = ['worker']\n\
+         count = 1\nwindow_secs = 60\naction = 'notify'\n",
+    )
+    .unwrap();
+    let snippet = "Please log in";
+    let line = format!("{snippet} using this private example");
+    let event = serde_json::from_value(json!({
+        "seq": 1, "at": "2030-01-01T00:00:00Z", "family": "log", "kind": "lines",
+        "app": {"id": 1, "name": "worker"},
+        "data": {"lines": [{
+            "seq": 1, "ts": "2030-01-01T00:00:00Z", "line": line,
+            "stream": "stdout", "level": "unknown", "untrusted": true,
+        }]},
+    }))
+    .unwrap();
+    let mut rules = LogRules::new(&config).unwrap();
+    let hits = rules.batch(event, now);
+    assert_eq!(hits.len(), 1);
+    store.write_log_evidence(&hits[0].evidence).unwrap();
+    store
+        .update(now, policy(), |engine| {
+            hits[0].observe(engine, now, policy(), None)
+        })
+        .unwrap();
+    assert!(fs::read_to_string(dir.path().join("log-evidence.jsonl"))
+        .unwrap()
+        .contains(snippet));
+    assert!(spool_path(dir.path(), 2).is_file());
+
+    let mut paths = vec![
+        dir.path().join("feed.json"),
+        dir.path().join(".spool-progress.json"),
+    ];
+    for directory in ["alerts", "inbox"] {
+        paths.extend(
+            fs::read_dir(dir.path().join(directory))
+                .unwrap()
+                .map(|entry| entry.unwrap().path()),
+        );
+    }
+    for path in paths {
+        let contents = fs::read_to_string(&path).unwrap();
+        for forbidden in [
+            reason,
+            snippet,
+            "private example",
+            "\"snippet\"",
+            "\"detail\"",
+            "\"reason\"",
+        ] {
+            assert!(
+                !contents.contains(forbidden),
+                "found private text in {path:?}"
+            );
+        }
+    }
+}
+
+mod support;
+
+#[test]
+fn crash_loop_and_resolution_are_visible_in_the_published_files() {
+    use oxidepm_core::{AppSpec, Runtime};
+    use oxidepm_runtime_testkit::wait_for;
+
+    let (env, fingerprint) =
+        support::install("poll_interval_secs = 60\ndebounce_ms = 100\nrate_limit_secs = 0\n");
+    if !support::enable(&env, &fingerprint, &[]) {
+        return;
+    }
+    let path = env.adapter_state_dir("sentinel");
+    let feed = path.join("feed.json");
+    let quiet = read(&feed);
+    assert_eq!(quiet["text"], "ok");
+    assert_eq!(support::result(&env, &["bar"]), Some(quiet.clone()));
+    let run = env.cli_raw(&["sentinel", "bar"]);
+    assert_eq!(run.code, 0, "{}", run.all());
+    assert_eq!(run.stdout.lines().count(), 1);
+    assert_eq!(serde_json::from_str::<Value>(&run.stdout).unwrap(), quiet);
+
+    let mut spec = AppSpec::new(
+        "crashing-worker".into(),
+        Runtime::CMD,
+        "/bin/sh".into(),
+        env.project(),
+    );
+    spec.args = vec!["-c".into(), "exit 1".into()];
+    spec.restart_policy.max_restarts = 1;
+    spec.restart_policy.restart_delay_ms = 20;
+    spec.restart_policy.max_restart_delay_ms = 50;
+    spec.adapters.insert("sentinel".into(), json!({}));
+    let start = env.rpc(json!({"type": "start", "spec": spec}));
+    assert_eq!(start["type"], "started", "{start}");
+    assert!(env.wait_state("crashing-worker", "errored"));
+    assert!(
+        wait_for(15, || spool_path(&path, 1).is_file()
+            && read(&feed)["unresolved"] == 1),
+        "{}",
+        env.daemon_stderr()
+    );
+    let report = read(&feed);
+    assert_eq!(report["items"].as_array().unwrap().len(), 1);
+    assert_eq!(report["items"][0]["kind"], "crash_loop");
+    let id = report["items"][0]["id"].as_str().unwrap();
+    let alert = read(&spool_path(&path, 1));
+    assert_eq!(alert["transition"], "NEW");
+    assert_eq!(alert["item"], id);
+    let sent = support::result(&env, &["sent"]).unwrap();
+    assert_eq!(sent.as_array().unwrap().len(), 1);
+    assert_eq!(spool_names(&path), ["00000000000000000001.json"]);
+    let status = support::result(&env, &["status"]).unwrap();
+    assert_eq!(status["output_errors"], 0);
+    assert_eq!(status["dropped_by_rate"], 0);
+
+    assert_eq!(
+        support::result(&env, &["resolve", id]).unwrap()["feedback"],
+        "resolved"
+    );
+    assert_eq!(read(&feed)["unresolved"], 0);
+    assert_eq!(
+        spool_names(&path),
+        ["00000000000000000001.json", "00000000000000000002.json"]
+    );
+    let resolution = read(&spool_path(&path, 2));
+    assert_eq!(resolution["transition"], "RESOLVED");
+    assert_eq!(resolution["item"], id);
 }
