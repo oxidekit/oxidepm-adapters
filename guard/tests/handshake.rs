@@ -184,7 +184,11 @@ fn serves_status_and_explain_in_the_sandbox() {
         hold.all()
     );
 
-    for command in ["ledger", "space", "yield"] {
+    let ledger = env.cli(&["guard", "ledger"]);
+    assert_eq!(ledger.code, 0, "{}", ledger.all());
+    assert_eq!(ledger.stdout, "No ledger lanes are configured.\n");
+
+    for command in ["space", "yield"] {
         let reply = env.cli(&["guard", command]);
         assert_eq!(reply.code, 2, "{}", reply.all());
         assert!(
