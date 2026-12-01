@@ -150,7 +150,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 };
             }
             ("guard", ["space", ..]) => "guard space is not available yet".into(),
-            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger --help | yield start|off|list".to_string(),
+            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant | yield start|off|list".to_string(),
         };
     refuse(out, message)
 }
@@ -221,7 +221,7 @@ impl Guard {
                     .map(|root| format!("{root}\n"))
                     .collect::<String>();
                 let text = if text.is_empty() {
-                    "No lane roots or orphan parents are configured.\n".to_owned()
+                    "No lane roots are configured.\n".to_owned()
                 } else {
                     text
                 };
