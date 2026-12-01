@@ -16,7 +16,7 @@ oxidepm-adapter-proto.workspace = true
 oxidepm-core.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "rand"] }
 libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true

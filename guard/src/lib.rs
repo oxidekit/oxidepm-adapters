@@ -1,5 +1,6 @@
 pub mod config;
 pub mod floors;
+pub mod gate;
 pub mod holds;
 pub mod ledger;
 pub mod publish;
