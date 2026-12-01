@@ -1,17 +1,25 @@
+use std::fmt::Write as _;
+
 use oxidepm_adapter_proto::messages::InvokeResult;
 use oxidepm_adapter_sdk::Output;
 use oxidepm_adapter_sentinel::delta::{Feedback, Item, Policy};
-use oxidepm_adapter_sentinel::store::Store;
+use oxidepm_adapter_sentinel::store::{RuleStats, Store};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: oxidepm sentinel status | items | sent | resolve ID | wrong ID";
+const USAGE: &str =
+    "usage: oxidepm sentinel status | items | sent | stats | resolve ID [NOTE...] | wrong ID [NOTE...]";
 
 pub enum Command {
     Status,
     Items,
     Sent,
-    Feedback { id: String, state: Feedback },
+    Stats,
+    Feedback {
+        id: String,
+        state: Feedback,
+        note: String,
+    },
     Help,
 }
 
@@ -39,13 +47,15 @@ impl Command {
             [op] if op == "status" => Ok(Self::Status),
             [op] if op == "items" => Ok(Self::Items),
             [op] if op == "sent" => Ok(Self::Sent),
-            [op, id] if op == "resolve" || op == "wrong" => Ok(Self::Feedback {
+            [op] if op == "stats" => Ok(Self::Stats),
+            [op, id, note @ ..] if op == "resolve" || op == "wrong" => Ok(Self::Feedback {
                 id: id.clone(),
                 state: if op == "resolve" {
                     Feedback::Resolved
                 } else {
                     Feedback::Wrong
                 },
+                note: note.join(" "),
             }),
             [op] if matches!(op.as_str(), "help" | "--help" | "-h") => Ok(Self::Help),
             _ => Err(Reply::error(2, USAGE)),
@@ -99,7 +109,6 @@ impl Command {
                         Some(Feedback::Wrong) => "wrong",
                         None => "open",
                     };
-                    use std::fmt::Write as _;
                     writeln!(
                         text,
                         "{}  {}  {state}  {:?}  {}{}  evidence {}",
@@ -124,7 +133,6 @@ impl Command {
                 let records = store.records();
                 let mut text = String::new();
                 for record in records {
-                    use std::fmt::Write as _;
                     writeln!(
                         text,
                         "#{} at {} ms  {}  {}  would publish  evidence {}",
@@ -141,14 +149,36 @@ impl Command {
                 }
                 Reply::ok(text, json!(records))
             }
-            Self::Feedback { id, state } => {
-                let found = if dry_run {
-                    store.engine().items().any(|(item, _)| item.id == id)
-                } else {
-                    store.update(now, policy, |engine| {
-                        engine.feedback(&id, state, now, policy)
-                    })?
-                };
+            Self::Stats => {
+                let mut text = String::new();
+                let mut rows = Vec::new();
+                for (
+                    kind,
+                    &RuleStats {
+                        sent,
+                        resolved,
+                        wrong,
+                    },
+                ) in store.stats()
+                {
+                    let wrong_rate =
+                        (sent != 0).then(|| (1_000.0 * wrong as f64 / sent as f64).round() / 10.0);
+                    let rate =
+                        wrong_rate.map_or_else(|| "n/a".into(), |rate| format!("{rate:.1}%"));
+                    writeln!(
+                        text,
+                        "{kind}  sent {sent}  resolved {resolved}  wrong {wrong}  wrong rate {rate}"
+                    )
+                    .expect("write to string");
+                    rows.push(json!({
+                        "kind": kind, "sent": sent, "resolved": resolved, "wrong": wrong,
+                        "wrong_rate": wrong_rate
+                    }));
+                }
+                Reply::ok(text, json!(rows))
+            }
+            Self::Feedback { id, state, note } => {
+                let found = store.feedback(&id, state, &note, now, policy, dry_run)?;
                 if !found {
                     return Ok(Reply::error(
                         1,
@@ -243,5 +273,71 @@ impl Reply {
             exit_code: self.code,
             result: Some(self.data),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    use oxidepm_adapter_sentinel::config::Config;
+
+    use super::*;
+
+    #[test]
+    fn usage_lists_stats_and_optional_feedback_notes() {
+        let usage = "usage: oxidepm sentinel status | items | sent | stats | resolve ID [NOTE...] | wrong ID [NOTE...]";
+        for invalid in [vec!["wrong".into()], vec!["stats".into(), "extra".into()]] {
+            let reply = Command::parse(invalid).err().unwrap();
+            assert_eq!(reply.code, 2);
+            assert_eq!(reply.data["error"], usage);
+        }
+        assert!(matches!(
+            Command::parse(vec!["stats".into()]),
+            Ok(Command::Stats)
+        ));
+    }
+
+    #[test]
+    fn stats_formats_a_fractional_percentage_and_a_rule_without_alerts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("items.json");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(
+                br#"{"engine":{"tracks":{}},"sequence":0,"pending":[],"stats":{
+                    "crash_loop":{"sent":3,"resolved":2,"wrong":1},
+                    "log_pattern:queue":{"sent":0,"resolved":0,"wrong":1}
+                }}"#,
+            )
+            .unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let reply = Command::Stats
+            .run(
+                &mut store,
+                Source::Ready,
+                60,
+                0,
+                Config::default().policy(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            reply.text,
+            "crash_loop  sent 3  resolved 2  wrong 1  wrong rate 33.3%\n\
+             log_pattern:queue  sent 0  resolved 0  wrong 1  wrong rate n/a\n"
+        );
+        assert_eq!(
+            reply.data,
+            json!([
+                {"kind": "crash_loop", "sent": 3, "resolved": 2, "wrong": 1, "wrong_rate": 33.3},
+                {"kind": "log_pattern:queue", "sent": 0, "resolved": 0, "wrong": 1, "wrong_rate": null}
+            ])
+        );
     }
 }

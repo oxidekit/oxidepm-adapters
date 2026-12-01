@@ -33,6 +33,8 @@ poll_interval_secs = 60
 debounce_ms = 5000
 rate_limit_secs = 300
 value_step = 1
+wrong_suppress_secs = 86400
+wrong_lowers_severity = true
 ```
 
 The poll interval and value step must be positive. Zero disables debounce or rate limiting
@@ -189,11 +191,9 @@ All commands support the global `--json` flag.
 | `oxidepm sentinel status` | Show the status source, open-item count and retained ledger count. |
 | `oxidepm sentinel items` | Show current observations, evidence IDs and any operator feedback. |
 | `oxidepm sentinel sent` | Show retained would-publish entries and their evidence IDs. |
-| `oxidepm sentinel resolve ID` | Close an item and, if previously recorded, queue a resolution under the rate limit. |
-| `oxidepm sentinel wrong ID` | Mark an item as a false alarm and suppress it for the current episode. |
-
-Both feedback commands suppress the current episode until the condition clears.
-The global `--dry-run` flag previews either command. Feedback applies to individual items.
+| `oxidepm sentinel stats` | Show alert and feedback counts and the wrong rate per rule. |
+| `oxidepm sentinel resolve ID [NOTE...]` | Close an item and, if previously recorded, queue a resolution under the rate limit. |
+| `oxidepm sentinel wrong ID [NOTE...]` | Mark an item as a false alarm and suppress its alerts for the configured window. |
 
 `sent.jsonl` is append-only and rotates at 64 KiB. Sentinel retains one previous segment,
 `sent.jsonl.1`. Records carry a sequence, a timestamp in Unix milliseconds, the transition,
@@ -202,3 +202,31 @@ baselines in `items.json` so restarting the adapter or rotating the ledger prese
 Evidence IDs include `event:<sequence>:<observed-ms>` for lifecycle events and
 `status:<observed-ms>:<app-id>` for status samples. Host samples use
 `probe:<rule>:<observed-ms>:<subject>`, where the subject is `host` or the configured disk path.
+
+## Feedback and false alarms
+
+Use the ID from `oxidepm sentinel items` to give feedback on an individual item. The
+`resolve` command closes the current episode until the condition clears. The `wrong`
+command starts a suppression window for that ID. The window survives an adapter restart
+and a condition that clears and returns. Set `wrong_suppress_secs` between 60 and 604,800
+seconds. The default is 86,400 seconds (24 hours). Marking an item wrong again restarts its window.
+
+After the window, a still-present or returning item can record a new alert under the normal
+debounce and rate limit. With `wrong_lowers_severity = true`, Critical alerts for a remembered
+false alarm are capped at Warning. Warning alerts stay at Warning. Live items show their
+measured severity. Sentinel remembers up to 256 false alarms, dropping the earliest expiration
+when a new mark would exceed the limit. It forgets absent items once their window expires.
+
+Each accepted feedback command appends the time in Unix milliseconds, the item ID, rule kind,
+subject label, verdict and optional note to the private `feedback.jsonl` file. The note is
+operator text. Sentinel removes control characters and keeps up to 200 characters. The file
+rotates at 256 KiB and retains one previous segment, `feedback.jsonl.1`. The global
+`--dry-run` flag previews either command without recording feedback. Feedback is a human action.
+AI actors cannot use these verbs.
+
+`oxidepm sentinel stats` counts NEW and WORSENING alerts and accepted `resolve` and `wrong`
+commands by rule. Each named log rule has its own row. Counts start when this version first
+records an alert or accepts feedback, and survive both log rotation and adapter restarts.
+The wrong rate divides wrong marks by alerts sent. It is shown as a percentage with one decimal
+or as `n/a` when the rule has sent no alerts. With `--json`, `wrong_rate` is a numeric percentage
+or `null`.

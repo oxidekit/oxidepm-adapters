@@ -262,6 +262,71 @@ fn crash_loop_event_records_one_item_and_one_alert() {
 }
 
 #[test]
+fn a_false_alarm_stays_quiet_when_the_same_app_crash_loops_again() {
+    let (env, fingerprint) =
+        install("poll_interval_secs = 60\ndebounce_ms = 0\nrate_limit_secs = 0\n");
+    if !enable(&env, &fingerprint) {
+        return;
+    }
+
+    let crash = env.project().join("crash");
+    fs::write(&crash, "").unwrap();
+    let name = "repeating-worker";
+    start_app(
+        &env,
+        name,
+        "while [ ! -f crash ]; do sleep 0.05; done; exit 1",
+        true,
+    );
+    wait_for_crash_loop(&env, name);
+    assert!(wait_for(15, || result(&env, &["sent"])
+        .is_some_and(|value| value[0]["transition"] == "NEW")));
+    let sent = result(&env, &["sent"]).unwrap();
+    let id = sent[0]["item"]["id"].as_str().unwrap();
+    let feedback = env.adapter_state_dir("sentinel").join("feedback.jsonl");
+    let stats = result(&env, &["stats"]).unwrap();
+    let dry = env.cli_raw(&["--dry-run", "sentinel", "wrong", id, "test", "run"]);
+    assert_eq!(dry.code, 0, "{}", dry.all());
+    assert!(!feedback.exists());
+    assert_eq!(result(&env, &["stats"]).unwrap(), stats);
+    assert_eq!(
+        result(&env, &["items"]).unwrap()[0]["feedback"],
+        Value::Null
+    );
+    assert_eq!(
+        result(&env, &["wrong", id, "test", "run"]).unwrap()["feedback"],
+        "wrong"
+    );
+    let record: Value = serde_json::from_slice(&fs::read(feedback).unwrap()).unwrap();
+    assert_eq!(record["item"], id);
+    assert_eq!(record["subject"], name);
+    assert_eq!(record["note"], "test run");
+
+    fs::remove_file(&crash).unwrap();
+    let restarted = env.cli_raw(&["restart", name]);
+    assert_eq!(restarted.code, 0, "{}", restarted.all());
+    assert!(env.wait_state(name, "running"));
+    assert!(wait_for(15, || result(&env, &["items"])
+        .is_some_and(|value| value.as_array().unwrap().is_empty())));
+
+    fs::write(&crash, "").unwrap();
+    wait_for_crash_loop(&env, name);
+    assert!(wait_for(15, || result(&env, &["items"]).is_some_and(
+        |value| value[0]["id"] == id && value[0]["feedback"] == "wrong"
+    )));
+    assert_eq!(result(&env, &["sent"]).unwrap(), sent);
+    assert_eq!(
+        result(&env, &["stats"]),
+        Some(json!([{
+            "kind": "crash_loop", "sent": 1, "resolved": 0, "wrong": 1, "wrong_rate": 100.0
+        }]))
+    );
+    let stats = env.cli_raw(&["sentinel", "stats"]);
+    assert_eq!(stats.code, 0, "{}", stats.all());
+    assert!(stats.stdout.contains("100.0%"));
+}
+
+#[test]
 fn status_discovers_an_existing_crash_loop_and_supports_manual_resolution() {
     let (env, fingerprint) = setup();
     if !enable(&env, &fingerprint) {
