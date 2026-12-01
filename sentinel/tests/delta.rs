@@ -8,6 +8,8 @@ const POLICY: Policy = Policy {
     debounce_ms: 10,
     rate_limit_ms: 30,
     value_step: 3,
+    wrong_suppress_ms: 86_400_000,
+    wrong_lowers_severity: true,
 };
 
 fn key(subject: u32) -> Key {

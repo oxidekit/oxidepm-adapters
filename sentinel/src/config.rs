@@ -15,6 +15,8 @@ pub struct Config {
     pub debounce_ms: u32,
     pub rate_limit_secs: u32,
     pub value_step: u64,
+    pub wrong_suppress_secs: u32,
+    pub wrong_lowers_severity: bool,
     pub rules: Rules,
     pub log_rules: Vec<RuleConfig>,
     pub log_pack: BTreeMap<PackRule, PackConfig>,
@@ -28,6 +30,8 @@ impl Default for Config {
             debounce_ms: 5_000,
             rate_limit_secs: 300,
             value_step: 1,
+            wrong_suppress_secs: 86_400,
+            wrong_lowers_severity: true,
             rules: Rules::default(),
             log_rules: Vec::new(),
             log_pack: BTreeMap::new(),
@@ -60,6 +64,11 @@ impl Config {
         if config.poll_interval_secs == 0 || config.value_step == 0 {
             return Err(io::Error::other(
                 "poll_interval_secs and value_step must be positive",
+            ));
+        }
+        if !(60..=604_800).contains(&config.wrong_suppress_secs) {
+            return Err(io::Error::other(
+                "wrong_suppress_secs must be between 60 and 604800",
             ));
         }
         for (name, rule) in [
@@ -106,6 +115,8 @@ impl Config {
             debounce_ms: u64::from(self.debounce_ms),
             rate_limit_ms: u64::from(self.rate_limit_secs) * 1_000,
             value_step: self.value_step,
+            wrong_suppress_ms: u64::from(self.wrong_suppress_secs) * 1_000,
+            wrong_lowers_severity: self.wrong_lowers_severity,
         }
     }
 }

@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+const MAX_WRONG_ITEMS: usize = 256;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
@@ -101,6 +103,8 @@ pub struct Policy {
     pub debounce_ms: u64,
     pub rate_limit_ms: u64,
     pub value_step: u64,
+    pub wrong_suppress_ms: u64,
+    pub wrong_lowers_severity: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -121,6 +125,12 @@ struct Pending {
     since: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+struct Wrong {
+    until: u64,
+    count: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Track {
     item: Item,
@@ -134,7 +144,27 @@ struct Track {
 }
 
 impl Track {
-    fn candidate(&self, policy: Policy) -> Option<Transition> {
+    fn alert_severity(&self, policy: Policy, wrong: Option<&Wrong>) -> Severity {
+        if policy.wrong_lowers_severity && wrong.is_some_and(|wrong| wrong.count > 0) {
+            Severity::Warning
+        } else {
+            self.item.sample.severity
+        }
+    }
+
+    fn refresh_feedback(&mut self, now: u64, wrong: Option<&Wrong>) -> bool {
+        let previous = self.feedback;
+        if wrong.is_some_and(|wrong| now < wrong.until) {
+            if !self.present || self.feedback.is_none() {
+                self.feedback = Some(Feedback::Wrong);
+            }
+        } else if !self.present || (wrong.is_some() && self.feedback == Some(Feedback::Wrong)) {
+            self.feedback = None;
+        }
+        previous != self.feedback
+    }
+
+    fn candidate(&self, policy: Policy, wrong: Option<&Wrong>) -> Option<Transition> {
         let notify = self.timed.is_none_or(|timed| timed.notify);
         match (
             &self.published,
@@ -143,7 +173,7 @@ impl Track {
             (Some(_), false) => Some(Transition::Resolved),
             (None, true) => Some(Transition::New),
             (Some(previous), true)
-                if self.item.sample.severity > previous.severity
+                if self.alert_severity(policy, wrong) > previous.severity
                     || self.item.sample.value.numeric().is_some_and(|value| {
                         previous.value.numeric().is_none_or(|baseline| {
                             value.saturating_sub(baseline) >= policy.value_step.max(1)
@@ -156,8 +186,8 @@ impl Track {
         }
     }
 
-    fn reconsider(&mut self, now: u64, policy: Policy) {
-        self.pending = self.candidate(policy).map(|transition| {
+    fn reconsider(&mut self, now: u64, policy: Policy, wrong: Option<&Wrong>) {
+        self.pending = self.candidate(policy, wrong).map(|transition| {
             self.pending
                 .filter(|prior| prior.transition == transition)
                 .unwrap_or(Pending {
@@ -191,47 +221,51 @@ impl Track {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Engine {
     tracks: BTreeMap<String, Track>,
+    #[serde(default)]
+    memory: BTreeMap<String, Wrong>,
 }
 
 impl Engine {
     pub fn observe(&mut self, key: Key, sample: Option<Sample>, now: u64, policy: Policy) {
         let id = key.id();
+        let wrong = self.memory.get(&id);
         if let Some(sample) = sample {
-            if let Some(track) = self.tracks.get_mut(&id) {
+            let track = if let Some(track) = self.tracks.get_mut(&id) {
                 track.item.sample = sample;
                 track.item.last_seen = now.max(track.item.last_seen);
                 if !track.present && track.published.is_none() {
                     track.item.first_seen = track.item.last_seen;
                 }
                 track.present = true;
-                track.reconsider(now, policy);
+                track
             } else {
-                self.tracks.insert(
-                    id.clone(),
-                    Track {
-                        item: Item {
-                            id,
-                            key,
-                            sample,
-                            first_seen: now,
-                            last_seen: now,
-                        },
-                        present: true,
-                        feedback: None,
-                        published: None,
-                        last_sent: None,
-                        pending: Some(Pending {
-                            transition: Transition::New,
-                            since: now,
-                        }),
-                        timed: None,
+                self.tracks.entry(id.clone()).or_insert(Track {
+                    item: Item {
+                        id,
+                        key,
+                        sample,
+                        first_seen: now,
+                        last_seen: now,
                     },
-                );
+                    present: true,
+                    feedback: None,
+                    published: None,
+                    last_sent: None,
+                    pending: None,
+                    timed: None,
+                })
+            };
+            track.refresh_feedback(now, wrong);
+            track.reconsider(now, policy, wrong);
+        } else {
+            if let Some(track) = self.tracks.get_mut(&id) {
+                track.present = false;
+                track.refresh_feedback(now, wrong);
+                track.reconsider(now, policy, wrong);
             }
-        } else if let Some(track) = self.tracks.get_mut(&id) {
-            track.present = false;
-            track.feedback = None;
-            track.reconsider(now, policy);
+            if wrong.is_some_and(|wrong| wrong.until <= now) {
+                self.memory.remove(&id);
+            }
         }
     }
 
@@ -247,16 +281,19 @@ impl Engine {
         self.observe(key, Some(sample), now, policy);
         let track = self.tracks.get_mut(&id).expect("observed item");
         track.timed = Some(timed);
-        track.reconsider(now, policy);
+        track.reconsider(now, policy, self.memory.get(&id));
     }
 
     pub fn due(&mut self, now: u64, policy: Policy) -> Vec<Alert> {
         let mut alerts = Vec::new();
-        self.tracks.retain(|_, track| {
-            if track.present && track.timed.is_some_and(|timed| timed.expires_at <= now) {
+        self.tracks.retain(|id, track| {
+            let wrong = self.memory.get(id);
+            let expired = track.present && track.timed.is_some_and(|timed| timed.expires_at <= now);
+            if expired {
                 track.present = false;
-                track.feedback = None;
-                track.reconsider(now, policy);
+            }
+            if track.refresh_feedback(now, wrong) || expired {
+                track.reconsider(now, policy, wrong);
             }
             if let Some(pending) = track.pending.filter(|_| {
                 track
@@ -264,16 +301,21 @@ impl Engine {
                     .is_some_and(|deadline| now >= deadline)
             }) {
                 track.last_sent = Some(now);
+                let mut item = track.item.clone();
+                if pending.transition != Transition::Resolved {
+                    item.sample.severity = track.alert_severity(policy, wrong);
+                }
                 track.published =
-                    (pending.transition != Transition::Resolved).then(|| track.item.sample.clone());
+                    (pending.transition != Transition::Resolved).then(|| item.sample.clone());
                 track.pending = None;
                 alerts.push(Alert {
                     transition: pending.transition,
-                    item: track.item.clone(),
+                    item,
                 });
             }
             track.present || track.published.is_some() || now < track.rate_deadline(policy)
         });
+        self.prune_memory(now);
         alerts
     }
 
@@ -287,6 +329,12 @@ impl Engine {
                     .map(|timed| timed.expires_at);
                 [track.deadline(policy), expires].into_iter().flatten()
             })
+            .chain(self.memory.iter().filter_map(|(id, wrong)| {
+                self.tracks
+                    .get(id)
+                    .is_none_or(|track| !track.present || track.feedback == Some(Feedback::Wrong))
+                    .then_some(wrong.until)
+            }))
             .min()
     }
 
@@ -304,8 +352,38 @@ impl Engine {
         track.feedback = Some(feedback);
         if feedback == Feedback::Wrong {
             track.published = None;
+            let wrong = self.memory.entry(id.to_owned()).or_default();
+            wrong.until = now.saturating_add(policy.wrong_suppress_ms);
+            wrong.count = wrong.count.saturating_add(1);
         }
-        track.reconsider(now, policy);
+        track.reconsider(now, policy, self.memory.get(id));
+        if feedback == Feedback::Wrong {
+            self.prune_memory(now);
+            if self.memory.len() > MAX_WRONG_ITEMS {
+                let oldest = self
+                    .memory
+                    .iter()
+                    .min_by_key(|(_, wrong)| wrong.until)
+                    .expect("wrong memory exceeds its cap")
+                    .0
+                    .clone();
+                self.memory.remove(&oldest);
+                if let Some(track) = self
+                    .tracks
+                    .get_mut(&oldest)
+                    .filter(|track| track.feedback == Some(Feedback::Wrong))
+                {
+                    track.feedback = None;
+                    track.reconsider(now, policy, None);
+                }
+            }
+        }
         true
+    }
+
+    fn prune_memory(&mut self, now: u64) {
+        self.memory.retain(|id, wrong| {
+            now < wrong.until || self.tracks.get(id).is_some_and(|track| track.present)
+        });
     }
 }
