@@ -14,7 +14,7 @@ use crate::config::{valid_tag, Config, GateConfig, RetryConfig, MAX_GATE_LEASE_S
 
 use super::{
     fairness, lease, random_u32, retry, Change, Env, GateError, JobLog, Outcome, Request,
-    RetryRelease, Submitted, Ticket, TicketState,
+    RetryRelease, Submitted, Ticket, TicketState, Yields,
 };
 
 const STATE_FILE: &str = "gate.json";
@@ -31,6 +31,7 @@ pub struct Gate {
     queued: Vec<QueuedTicket>,
     running: Vec<Ticket>,
     pending_history: VecDeque<Ticket>,
+    yield_idle_since: BTreeMap<String, DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -66,6 +67,8 @@ struct Persisted<T> {
     tickets: Vec<T>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_history: Vec<T>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    yield_idle_since: BTreeMap<String, DateTime<Utc>>,
 }
 
 impl Gate {
@@ -100,6 +103,7 @@ impl Gate {
 
         gate.next_seq = persisted.next_seq;
         gate.pending_history = persisted.pending_history.into();
+        gate.yield_idle_since = persisted.yield_idle_since;
         for ticket in persisted.tickets {
             match ticket.state {
                 TicketState::Queued => gate.queued.push(QueuedTicket {
@@ -126,6 +130,7 @@ impl Gate {
                 .chain(&self.running)
                 .collect(),
             pending_history: self.pending_history.iter().collect(),
+            yield_idle_since: self.yield_idle_since.clone(),
         };
         let mut bytes = serde_json::to_vec(&persisted)?;
         bytes.push(b'\n');
@@ -146,6 +151,7 @@ impl Gate {
             queued: Vec::new(),
             running: Vec::new(),
             pending_history: VecDeque::new(),
+            yield_idle_since: BTreeMap::new(),
         }
     }
 
@@ -443,6 +449,35 @@ impl Gate {
             queued: &self.queued,
             running: &self.running,
         }
+    }
+
+    /// Keep completion times with the ticket snapshot so a restart can finish a done yield.
+    pub fn record_yield_finishes(&mut self, yields: &Yields) {
+        let projects = yields.done_projects();
+        self.yield_idle_since
+            .retain(|project, _| projects.contains(project.as_str()));
+        for ticket in self
+            .pending_history
+            .iter()
+            .filter(|ticket| projects.contains(ticket.project.as_str()))
+        {
+            let finished = if ticket.outcome == Some(Outcome::LeaseExpired) {
+                ticket.lease_expires_at
+            } else {
+                ticket.finished_at
+            };
+            if let Some(finished) = finished {
+                let last = self
+                    .yield_idle_since
+                    .entry(ticket.project.clone())
+                    .or_insert(finished);
+                *last = (*last).max(finished);
+            }
+        }
+    }
+
+    pub(super) fn yield_idle_since(&self, project: &str) -> Option<DateTime<Utc>> {
+        self.yield_idle_since.get(project).copied()
     }
 
     fn keep_finish(&mut self, change: &Change) {
