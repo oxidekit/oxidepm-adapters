@@ -6,6 +6,8 @@ launch holds by tag.
 - `oxidepm guard status` prints a JSON object with `schema_version` set to 2.
   It includes the combined `state`, a `metrics` object keyed by metric name,
   the `slots` map keyed by pool name, and the latest changes in `slot_reasons`.
+  It also carries a `public` object, the same snapshot Guard writes to
+  `status.v1.json`. See [Reading slot counts without a command](#reading-slot-counts-without-a-command).
   With `--json`, the CLI places the status object under `result`.
 - `oxidepm guard explain` prints one reason per metric, including the last
   value and the applicable threshold when available.
@@ -332,6 +334,49 @@ or delete apps.
 Only people can add or lift Guard hold rules. The daemon refuses AI calls
 to adapter verbs when the adapter has admission access. Allowing an AI to
 set holds for its own tag requires a future daemon path.
+
+## Reading slot counts without a command
+
+Programs that cannot call an adapter verb can read a snapshot file instead.
+Guard writes `status.v1.json` into its state directory,
+`$OXIDEPM_HOME/adapters/state/guard/`, after each sample and whenever the
+content changes, at most once per second. The daemon creates the directory
+with mode 0700 and Guard writes the file with mode 0600, so only the same
+Linux user can read it. Guard replaces the file atomically, so a reader sees
+either the old or the new complete file.
+
+```json
+{
+  "schema_version": 1,
+  "written_at": "2030-01-01T00:00:10Z",
+  "interval_seconds": 10,
+  "state": "ok",
+  "slots": {"build": {"limit": 4, "in_use": 0, "free": 4, "waiting": 0}},
+  "holds": [{"tag": "build", "expires": "2030-01-01T01:00:00Z"}],
+  "metrics": {"load_1m": {"value": 1.25, "state": "ok"}}
+}
+```
+
+`limit` is the number `oxidepm guard gate --json` reports under
+`result.slots`. Guard does not hand out turns yet, so `in_use` and `waiting`
+are 0 and `free` equals `limit`. The file has no hold reasons, app names,
+paths or actor labels. Readers must ignore fields they do not know. Removing
+or changing a field needs a new file name and a new `schema_version`.
+
+A file is fresh when `written_at` is at most three times `interval_seconds`
+old. Guard stops rewriting the file when its sampling stops. A file that is
+stale, missing or unreadable means the counts are unknown. Decide in the
+reader whether unknown means wait or proceed. The Rust helper
+`oxidepm_adapter_guard::publish::read` returns `Fresh`, `Stale`, `Missing`
+or `Invalid` and applies the same rule.
+
+```sh
+f="$OXIDEPM_HOME/adapters/state/guard/status.v1.json"
+age=$(( $(date +%s) - $(date -d "$(jq -r .written_at "$f")" +%s) ))
+interval=$(jq -r .interval_seconds "$f")
+[ "$age" -le $((3 * interval)) ] || { echo "guard status is stale" >&2; exit 1; }
+jq -r '.slots.build.free' "$f"
+```
 
 ## State
 
