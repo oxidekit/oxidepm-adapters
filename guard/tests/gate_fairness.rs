@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::slice::from_ref;
 
 use chrono::{DateTime, Utc};
 use oxidepm_adapter_guard::config::Config;
@@ -114,7 +115,7 @@ fn crashed_holder_slot_is_reclaimed_at_the_lease() {
     let env = env(&slots);
     let first = gate.submit(request("a", 1), now(0), &env).unwrap().id;
     let second = gate.submit(request("b", 1), now(0), &env).unwrap().id;
-    assert_eq!(grants(gate.tick(now(0), &env)), [first.clone()]);
+    assert_eq!(grants(gate.tick(now(0), &env)), from_ref(&first));
     assert!(gate.tick(now(9), &env).is_empty());
     assert_eq!(
         gate.renew(&first, 1, now(10)).unwrap_err().code(),
@@ -229,7 +230,7 @@ fn held_ticket_does_not_block_others() {
     held.tags.push("agent:build".to_owned());
     let held = gate.submit(held, now(0), &held_env).unwrap().id;
     let ready = gate.submit(request("b", 1), now(5), &held_env).unwrap().id;
-    assert_eq!(grants(gate.tick(now(5), &held_env)), [ready.clone()]);
+    assert_eq!(grants(gate.tick(now(5), &held_env)), from_ref(&ready));
     assert_eq!(
         gate.snapshot().queued[0].reason.as_deref(),
         Some("held: maintenance")
@@ -252,7 +253,7 @@ fn starved_ticket_reserves_the_pool() {
     let other = gate.submit(other, now(5), &env).unwrap().id;
     assert_eq!(grants(gate.tick(now(6), &env)), [other]);
     gate.release(&active, None, now(7)).unwrap();
-    assert_eq!(grants(gate.tick(now(7), &env)), [reserved.clone()]);
+    assert_eq!(grants(gate.tick(now(7), &env)), from_ref(&reserved));
     gate.release(&reserved, None, now(8)).unwrap();
     assert_eq!(grants(gate.tick(now(8), &env)), [younger]);
 }
