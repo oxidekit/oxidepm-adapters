@@ -152,7 +152,7 @@ async fn a_body_over_64_kib_is_refused() {
 async fn a_body_without_a_length_is_cut_at_the_cap() {
     let server = serve(|_| {
         let mut out = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
-        out.extend(std::iter::repeat(b'a').take(200 * 1024));
+        out.extend(std::iter::repeat_n(b'a', 200 * 1024));
         out
     });
     let err = client(&server.endpoint(), Duration::from_secs(5))
