@@ -11,7 +11,8 @@ use crate::sample::{
     SWAP_METRIC,
 };
 use crate::slots::{SlotChange, SlotSnapshot, Slots};
-use crate::{Clock, Sampler};
+use crate::space::alerts;
+use crate::{Clock, Sample, Sampler};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,25 +95,33 @@ pub(crate) enum MetricKind {
     Pressure,
     BytesAbove,
     BytesBelow,
+    BtrfsUnallocatedBytes,
+    BtrfsMetadataUsedPercent,
 }
 
 impl MetricKind {
     fn below_floor(self) -> bool {
-        matches!(self, Self::BytesBelow)
+        matches!(self, Self::BytesBelow | Self::BtrfsUnallocatedBytes)
     }
 
     pub(crate) fn normalize(self, value: MetricValue) -> Option<MetricValue> {
         match (self, value) {
-            (Self::BytesAbove | Self::BytesBelow, MetricValue::Bytes(_)) => Some(value),
-            (Self::BytesAbove | Self::BytesBelow, MetricValue::Scalar(_)) => None,
-            (Self::Load | Self::Pressure, value) => {
+            (
+                Self::BytesAbove | Self::BytesBelow | Self::BtrfsUnallocatedBytes,
+                MetricValue::Bytes(_),
+            ) => Some(value),
+            (
+                Self::BytesAbove | Self::BytesBelow | Self::BtrfsUnallocatedBytes,
+                MetricValue::Scalar(_),
+            ) => None,
+            (Self::Load | Self::Pressure | Self::BtrfsMetadataUsedPercent, value) => {
                 let scalar = match value {
                     MetricValue::Scalar(scalar) => scalar,
                     MetricValue::Bytes(integer) => integer as f64,
                 };
                 (scalar.is_finite()
                     && scalar >= 0.0
-                    && (!matches!(self, Self::Pressure) || scalar <= 100.0))
+                    && (matches!(self, Self::Load) || scalar <= 100.0))
                     .then_some(MetricValue::Scalar(scalar))
             }
         }
@@ -255,6 +264,11 @@ pub(crate) fn metric_kinds(config: &Config) -> BTreeMap<String, MetricKind> {
             .keys()
             .map(|name| (disk_metric(name), MetricKind::BytesBelow)),
     );
+    for name in config.space.keys() {
+        let [unallocated, metadata] = alerts::names(name);
+        kinds.insert(unallocated, MetricKind::BtrfsUnallocatedBytes);
+        kinds.insert(metadata, MetricKind::BtrfsMetadataUsedPercent);
+    }
     kinds
 }
 
@@ -283,6 +297,18 @@ pub(crate) fn metric_rules(config: &Config) -> Result<BTreeMap<String, Option<Ru
             .iter()
             .map(|(name, bytes)| (disk_metric(name), MetricValue::Bytes(*bytes))),
     );
+
+    for (name, settings) in &config.space {
+        let [unallocated, metadata] = alerts::names(name);
+        limits.insert(
+            unallocated,
+            MetricValue::Bytes(settings.unallocated_min_bytes),
+        );
+        limits.insert(
+            metadata,
+            MetricValue::Scalar(settings.metadata_used_max_percent),
+        );
+    }
 
     let invalid = |name: &str, detail: &str| {
         ConfigError::new(
@@ -447,16 +473,16 @@ impl Evaluator {
 
     /// Update the evaluator and report the mounts that entered their hard floor.
     pub fn refresh(&mut self, clock: &impl Clock, sampler: &impl Sampler) -> Vec<String> {
-        let sample = sampler.sample().ok();
+        self.refresh_readings(clock, sampler.sample().ok().as_ref())
+    }
+
+    /// Update the evaluator using readings already collected for publication.
+    pub fn refresh_readings(&mut self, clock: &impl Clock, sample: Option<&Sample>) -> Vec<String> {
         let now = clock.now();
         let mut hard_crossings = Vec::new();
         for (name, metric) in &mut self.metrics {
             let previous_level = metric.snapshot.level;
-            metric.update(
-                sample.as_ref().and_then(|data| data.get(name)),
-                now,
-                self.dwell,
-            );
+            metric.update(sample.and_then(|data| data.get(name)), now, self.dwell);
             if previous_level != Level::Freeze && metric.snapshot.level == Level::Freeze {
                 if let Some(mount) = disk_mount(name) {
                     hard_crossings.push(mount.to_owned());
@@ -497,8 +523,7 @@ impl Evaluator {
             self.state = next;
             self.changed_at = Some(now);
         }
-        self.slots
-            .refresh(self.state, sample.as_ref(), floors_sampled, now);
+        self.slots.refresh(self.state, sample, floors_sampled, now);
         hard_crossings
     }
 

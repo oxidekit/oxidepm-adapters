@@ -198,3 +198,99 @@ fn flags_uuid_when_mount_total_fails_the_cross_check() {
             .uuid_unverified
     );
 }
+
+#[test]
+fn low_unallocated_space_raises_the_alert_and_observes_dwell() {
+    let root = copy_fixture();
+    let block = root.path().join("class/block/disk0/size");
+    fs::write(&block, "1268828160\n").unwrap();
+    let usage = usage::read(root.path(), UUID, BTRFS).unwrap();
+    assert_eq!(usage.unallocated_bytes, 1 << 20);
+    assert_alert(&usage, "btrfs_unallocated_bytes.build");
+    assert_eq!(
+        oxidepm_adapter_guard::space::suggest::balance(Path::new("/mnt/build"), &usage, 5 << 30)
+            .as_deref(),
+        Some("btrfs balance start -dusage=10 /mnt/build")
+    );
+}
+
+#[test]
+fn high_metadata_usage_raises_the_alert() {
+    let root = copy_fixture();
+    let metadata = allocation(root.path()).join("metadata");
+    fs::write(metadata.join("total_bytes"), "6442451000\n").unwrap();
+    fs::write(metadata.join("bytes_used"), "5476083350\n").unwrap();
+    fs::write(metadata.join("disk_total"), "12884902000\n").unwrap();
+    fs::write(metadata.join("disk_used"), "10952166700\n").unwrap();
+    let usage = usage::read(root.path(), UUID, BTRFS).unwrap();
+    assert_eq!(usage.metadata_used_percent, 85.0);
+    assert_alert(&usage, "btrfs_metadata_used_percent.build");
+}
+
+#[test]
+fn suggests_balance_only_below_the_floor_and_above_ten_percent_chunk_slack() {
+    use oxidepm_adapter_guard::space::suggest::balance;
+
+    let mut usage = usage::read(&sysfs_fixture(), UUID, BTRFS).unwrap();
+    let mount = Path::new("/mnt/owner's build");
+    let floor = 5 << 30;
+    usage.unallocated_bytes = floor;
+    assert_eq!(balance(mount, &usage, floor), None);
+    usage.unallocated_bytes -= 1;
+    usage.data_total_bytes = 100;
+    usage.data_free_in_allocated_chunks_bytes = 10;
+    assert_eq!(balance(mount, &usage, floor), None);
+    usage.data_free_in_allocated_chunks_bytes = 11;
+    assert_eq!(
+        balance(mount, &usage, floor).as_deref(),
+        Some("btrfs balance start -dusage=10 '/mnt/owner'\\''s build'")
+    );
+}
+
+fn assert_alert(usage: &usage::Usage, metric: &str) {
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    use oxidepm_adapter_guard::floors::{Evaluator, GuardLevel, Level, Snapshot};
+    use oxidepm_adapter_guard::space::alerts;
+    use oxidepm_adapter_guard::{Clock, Sample, Sampler};
+
+    struct At(Instant);
+    impl Clock for At {
+        fn now(&self) -> Instant {
+            self.0
+        }
+    }
+    struct Readings(Sample);
+    impl Sampler for Readings {
+        fn sample(&self) -> io::Result<Sample> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let config = Config::parse(&format!("{CONFIG}\nuuid = '{UUID}'")).unwrap();
+    assert_eq!(config.space["build"].unallocated_min_bytes, 5 << 30);
+    assert_eq!(config.space["build"].metadata_used_max_percent, 80.0);
+    let started = Instant::now();
+    let mut evaluator = Evaluator::new(&config, Snapshot::default(), &At(started)).unwrap();
+
+    let mut readings = Sample::new();
+    alerts::record(&mut readings, "build", usage);
+    let readings = Readings(readings);
+    assert!(evaluator.refresh(&At(started), &readings).is_empty());
+    assert_eq!(evaluator.status().metrics[metric].level, Level::Warn);
+    assert_eq!(evaluator.status().state, GuardLevel::Throttle);
+
+    let at = |seconds| At(started + Duration::from_secs(seconds));
+    assert!(evaluator.refresh(&at(29), &readings).is_empty());
+    assert_eq!(evaluator.status().metrics[metric].level, Level::Warn);
+    assert!(evaluator.refresh(&at(30), &readings).is_empty());
+    assert_eq!(evaluator.status().metrics[metric].level, Level::Freeze);
+    assert_eq!(evaluator.status().state, GuardLevel::Freeze);
+
+    let mut normal = Sample::new();
+    let normal_usage = usage::read(&sysfs_fixture(), UUID, BTRFS).unwrap();
+    alerts::record(&mut normal, "build", &normal_usage);
+    assert!(evaluator.refresh(&at(60), &Readings(normal)).is_empty());
+    assert_eq!(evaluator.status().metrics[metric].level, Level::Warn);
+}
