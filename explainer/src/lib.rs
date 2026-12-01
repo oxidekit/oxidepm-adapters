@@ -4,13 +4,16 @@
 //! token from a small character set, and numbers are plain integers. Log text, environment
 //! values and paths have no field to land in.
 
+mod answer;
 mod build;
 mod config;
 mod endpoint;
 mod model;
+mod prompt;
 mod provider;
 mod store;
 
+pub use answer::{Answer, Recipient, Reject, MAX_ANSWER_EVIDENCE, MAX_NEXT_CHECK, MAX_SUMMARY};
 pub use build::{Builder, RawItem};
 pub use config::{Budget as BudgetConfig, Config, ConfigError, Kind, Provider as ProviderConfig};
 pub use endpoint::{Endpoint, EndpointError};
@@ -18,6 +21,7 @@ pub use model::{
     Bundle, Error, Facts, Item, Machine, Severity, Transition, Verdict, Verdicts, MAX_BUNDLE_BYTES,
     MAX_EVIDENCE_IDS, MAX_FACTS, MAX_HISTORY, MAX_ITEMS, MAX_TOKEN, SCHEMA_VERSION,
 };
+pub use prompt::{request as build_request, user_message, SYSTEM_PROMPT};
 pub use provider::{
     ModelReply, ModelRequest, OpenAiCompat, Provider, ProviderError, ScriptedProvider,
     MAX_REPLY_CONTENT, MAX_RESPONSE_BYTES,
