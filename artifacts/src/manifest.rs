@@ -2,6 +2,7 @@
 
 mod add;
 mod hash_file;
+mod inspect;
 mod roots;
 mod rows;
 mod store;
@@ -11,13 +12,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use oxidepm_adapter_ledger::files::PrivateDir;
-use oxidepm_adapter_ledger::journal::hash;
 use oxidepm_adapter_proto::messages::ActorView;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::protect::{self, require_human, usage, Reply};
-use store::Manifest;
 
 // Leave room for the result envelope and cursor in a protocol frame.
 const RESULT_ITEMS_BYTES: usize = 192 * 1024;
@@ -26,6 +25,9 @@ const HELP: &str = "Usage: oxidepm artifacts COMMAND\n\
     root add NAME\n\
     root list\n\
     add --root NAME PATH... [--kind K] [--lane L] [--class C] [--proof P] [--protected] [--note TEXT] [--update]\n\
+    list --root NAME [--lane L] [--class C] [--kind K] [--after PATH]\n\
+    show --root NAME PATH\n\
+    remove --root NAME PATH\n\
     head --root NAME\n";
 
 pub fn execute(
@@ -56,25 +58,18 @@ pub fn execute(
             )?;
             add::execute(CommandContext::new(state, cwd, args, dry_run)?, actor)
         }
-        ["head", rest @ ..] => {
+        ["list", rest @ ..] => {
+            let args = Arguments::parse(rest, &["--lane", "--class", "--kind", "--after"], &[])?;
+            inspect::list(CommandContext::new(state, cwd, args, dry_run)?)
+        }
+        [command @ ("show" | "remove" | "head"), rest @ ..] => {
             let args = Arguments::parse(rest, &[], &[])?;
-            if !args.paths.is_empty() {
-                return Err(usage("head takes no paths"));
+            let ctx = CommandContext::new(state, cwd, args, dry_run)?;
+            if *command == "head" {
+                inspect::head(ctx)
+            } else {
+                inspect::show_or_remove(ctx, *command == "remove")
             }
-            let name = args.root()?;
-            let (_, _, dir) = roots::select(state, cwd, name)?;
-            let manifest = Manifest::open(dir, false)?;
-            let head = &manifest.snapshot.head;
-            let sha256 = head.sha256.clone().unwrap_or_else(|| hash(b""));
-            let evidence = json!({
-                "kind": "manifest",
-                "ref": format!("{name}/{}", &sha256[..12]),
-                "sha256": sha256,
-            });
-            Ok(Reply::ok(
-                format!("{sha256}  {} records\n{evidence}\n", head.records),
-                json!({"root": name, "sha256": sha256, "records": head.records, "evidence": evidence}),
-            ))
         }
         _ => Err(usage(HELP)),
     }
@@ -156,8 +151,37 @@ impl<'a> Arguments<'a> {
             .transpose()
     }
 
+    fn no_paths(&self, command: &str) -> io::Result<()> {
+        if !self.paths.is_empty() {
+            return Err(usage(format!("{command} takes no paths")));
+        }
+        Ok(())
+    }
+
+    fn after(&self) -> io::Result<Option<String>> {
+        self.value("--after").map(rows::normalize_path).transpose()
+    }
+
     fn root(&self) -> io::Result<&'a str> {
         self.value("--root")
             .ok_or_else(|| usage("--root NAME is required"))
+    }
+}
+
+#[derive(Default)]
+struct ResultPage {
+    items: Vec<Value>,
+    bytes: usize,
+}
+
+impl ResultPage {
+    fn push(&mut self, item: Value) -> bool {
+        let bytes = item.to_string().len() + 1;
+        if self.bytes + bytes > RESULT_ITEMS_BYTES {
+            return false;
+        }
+        self.items.push(item);
+        self.bytes += bytes;
+        true
     }
 }

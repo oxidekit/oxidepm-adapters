@@ -373,3 +373,125 @@ fn random_paths_never_record_a_file_outside_the_root() {
         1
     );
 }
+
+#[test]
+fn list_pages_by_root_relative_path_and_applies_filters() {
+    let fx = Fixture::new();
+    fx.bind();
+    let names: Vec<_> = (0..101).map(|n| format!("log-{n:03}")).collect();
+    for name in &names {
+        fs::write(fx.root.join(name), b"abc").unwrap();
+    }
+    for group in names.chunks(64) {
+        let args = [
+            "add", "--root", "project", "--kind", "log", "--lane", "build", "--class", "short",
+            "--",
+        ]
+        .into_iter()
+        .chain(group.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+        fx.run(&args).unwrap();
+    }
+    fs::write(fx.root.join("elsewhere"), b"abc").unwrap();
+    fx.run(&["add", "--root", "project", "elsewhere"]).unwrap();
+    let first = fx
+        .run(&[
+            "list", "--root", "project", "--lane", "build", "--class", "short", "--kind", "log",
+        ])
+        .unwrap();
+    let rows = first.data["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows[0]["path"], "log-000");
+    assert_eq!(first.data["next_after"], "log-099");
+    assert!(first.text.contains("log-099"));
+    let next = fx
+        .run(&[
+            "list", "--root", "project", "--kind", "log", "--after", "log-099",
+        ])
+        .unwrap();
+    assert_eq!(next.data["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(next.data["rows"][0]["path"], "log-100");
+    assert_eq!(next.data["next_after"], json!(null));
+}
+
+#[test]
+fn show_and_remove_use_the_working_directory_without_touching_the_file() {
+    let fx = Fixture::new();
+    fx.bind();
+    let cwd = fx.root.join("sub");
+    fs::create_dir(&cwd).unwrap();
+    let path = cwd.join("report");
+    fs::write(&path, b"abc").unwrap();
+    fx.run(&[
+        "add",
+        "--root",
+        "project",
+        "--kind",
+        "report",
+        "--protected",
+        "--note",
+        "release output",
+        "sub/report",
+    ])
+    .unwrap();
+    let view = fx
+        .invoke(
+            &cwd,
+            "human",
+            false,
+            &["show", "--root", "project", "report"],
+        )
+        .unwrap();
+    assert_eq!(view.data["row"]["path"], "sub/report");
+    assert_eq!(view.data["row"]["protected"], true);
+    assert_eq!(view.data["row"]["note"], "release output");
+
+    let remove = ["remove", "--root", "project", "report"];
+    let preview = fx.invoke(&cwd, "human", true, &remove).unwrap();
+    assert_eq!(preview.data["dry_run"], true);
+    assert!(fx.run(&["show", "--root", "project", "sub/report"]).is_ok());
+    let removed = fx.invoke(&cwd, "human", false, &remove).unwrap();
+    assert_eq!(removed.data["row"], view.data["row"]);
+    assert_eq!(fs::read(&path).unwrap(), b"abc");
+    assert!(fx
+        .run(&["show", "--root", "project", "sub/report"])
+        .is_err());
+    assert_eq!(
+        fx.run(&["list", "--root", "project"]).unwrap().data["rows"],
+        json!([])
+    );
+    assert_eq!(
+        fx.run(&["head", "--root", "project"]).unwrap().data["records"],
+        2
+    );
+    let journal = fs::read_to_string(fx.state.join("manifests/project/manifest.jsonl")).unwrap();
+    let last: serde_json::Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    assert_eq!(last["entry"]["op"], "remove");
+    assert_eq!(last["entry"]["row"], view.data["row"]);
+}
+
+#[test]
+fn update_keeps_the_original_creation_time_and_protection() {
+    let fx = Fixture::new();
+    fx.bind();
+    fs::write(fx.root.join("report"), b"abc").unwrap();
+    fx.run(&["add", "--root", "project", "--protected", "report"])
+        .unwrap();
+    let show = ["show", "--root", "project", "report"];
+    let old = fx.run(&show).unwrap();
+    fs::write(fx.root.join("report"), b"xyz").unwrap();
+    fx.run(&[
+        "add",
+        "--root",
+        "project",
+        "--update",
+        "--proof",
+        "integration",
+        "report",
+    ])
+    .unwrap();
+    let updated = fx.run(&show).unwrap();
+    assert_eq!(updated.data["row"]["created"], old.data["row"]["created"]);
+    assert_eq!(updated.data["row"]["protected"], true);
+    assert_eq!(updated.data["row"]["proof_class"], "integration");
+}
