@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{valid_tag, Config, GateConfig, MAX_GATE_LEASE_SECONDS};
 
 use super::{
-    fairness, lease, Change, Env, GateError, Outcome, Request, Submitted, Ticket, TicketState,
+    fairness, lease, Change, Env, GateError, JobLog, Outcome, Request, Submitted, Ticket,
+    TicketState,
 };
 
 const STATE_FILE: &str = "gate.json";
@@ -23,13 +24,14 @@ const SCHEMA_VERSION: u32 = 1;
 const SEQUENCE_DIGITS: usize = 20;
 
 /// An in-memory queue. The caller supplies the clock and admission rules.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gate {
     config: GateConfig,
     ceilings: BTreeMap<String, u32>,
     next_seq: u64,
     queued: Vec<QueuedTicket>,
     running: Vec<Ticket>,
+    pending_history: VecDeque<Ticket>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -46,16 +48,28 @@ pub struct Snapshot<'a> {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 struct Persisted<T> {
     schema_version: u32,
     next_seq: u64,
     tickets: Vec<T>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_history: Vec<T>,
 }
 
 impl Gate {
     /// Restore active tickets with their original sequence and absolute lease deadlines.
     /// Invalid state is set aside before starting with an empty queue.
     pub fn load(state_dir: &Path, config: &Config) -> io::Result<Self> {
+        Self::read_state(state_dir, config, true)
+    }
+
+    /// Read a snapshot for a preview without doing any recovery writes.
+    pub fn read(state_dir: &Path, config: &Config) -> io::Result<Self> {
+        Self::read_state(state_dir, config, false)
+    }
+
+    fn read_state(state_dir: &Path, config: &Config, repair: bool) -> io::Result<Self> {
         let mut gate = Self::new(config);
         let path = state_dir.join(STATE_FILE);
         let persisted = match Persisted::read(&path) {
@@ -63,8 +77,10 @@ impl Gate {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(gate),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 eprintln!("guard: ignoring {STATE_FILE}: {error}");
-                if let Err(error) = fs::rename(&path, state_dir.join("gate.json.bad")) {
-                    eprintln!("guard: could not move {STATE_FILE} to gate.json.bad: {error}");
+                if repair {
+                    if let Err(error) = fs::rename(&path, state_dir.join("gate.json.bad")) {
+                        eprintln!("guard: could not move {STATE_FILE} to gate.json.bad: {error}");
+                    }
                 }
                 return Ok(gate);
             }
@@ -72,6 +88,7 @@ impl Gate {
         };
 
         gate.next_seq = persisted.next_seq;
+        gate.pending_history = persisted.pending_history.into();
         for ticket in persisted.tickets {
             match ticket.state {
                 TicketState::Queued => gate.queued.push(QueuedTicket {
@@ -86,7 +103,7 @@ impl Gate {
         Ok(gate)
     }
 
-    /// Commit active tickets atomically. Save a grant before making it visible to its caller.
+    /// Commit active tickets and unlogged finishes atomically.
     pub fn save(&self, state_dir: &Path) -> io::Result<()> {
         let persisted = Persisted {
             schema_version: SCHEMA_VERSION,
@@ -97,6 +114,7 @@ impl Gate {
                 .map(|entry| &entry.ticket)
                 .chain(&self.running)
                 .collect(),
+            pending_history: self.pending_history.iter().collect(),
         };
         let mut bytes = serde_json::to_vec(&persisted)?;
         bytes.push(b'\n');
@@ -115,7 +133,26 @@ impl Gate {
             next_seq: 1,
             queued: Vec::new(),
             running: Vec::new(),
+            pending_history: VecDeque::new(),
         }
+    }
+
+    /// Backpressure new requests if the job log cannot keep up.
+    pub fn history_full(&self) -> bool {
+        self.pending_history.len() >= self.config.max_queue as usize
+    }
+
+    /// Log a committed finish before removing it from the persisted snapshot.
+    pub fn flush_history(&mut self, state_dir: &Path, log: &JobLog) -> io::Result<()> {
+        while let Some(ticket) = self.pending_history.front() {
+            log.append(ticket)?;
+            let ticket = self.pending_history.pop_front().expect("pending finish");
+            if let Err(error) = self.save(state_dir) {
+                self.pending_history.push_front(ticket);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Enqueue a request. Grants are made by `tick`.
@@ -184,6 +221,11 @@ impl Gate {
             .extract_if(.., |ticket| lease::expired(ticket, now))
             .map(|ticket| ticket.finish(now, None, Outcome::LeaseExpired))
             .collect();
+        self.pending_history
+            .extend(changes.iter().filter_map(|change| match change {
+                Change::Finished(ticket) => Some(ticket.clone()),
+                _ => None,
+            }));
         for queued in &mut self.queued {
             let reason = queue_reason(&queued.ticket, &self.ceilings, env);
             if reason != queued.reason {
@@ -244,7 +286,9 @@ impl Gate {
             None | Some(0) => Outcome::Done,
             Some(_) => Outcome::Failed,
         };
-        Ok(self.running.remove(index).finish(now, exit_code, outcome))
+        let change = self.running.remove(index).finish(now, exit_code, outcome);
+        self.keep_finish(&change);
+        Ok(change)
     }
 
     /// Extend a live lease from the supplied time, subject to the grant's deadline cap.
@@ -263,7 +307,9 @@ impl Gate {
     pub fn cancel(&mut self, id: &str, now: DateTime<Utc>) -> Result<Change, GateError> {
         if let Some(index) = self.queued.iter().position(|entry| entry.ticket.id == id) {
             let ticket = self.queued.remove(index).ticket;
-            Ok(ticket.finish(now, None, Outcome::Cancelled))
+            let change = ticket.finish(now, None, Outcome::Cancelled);
+            self.keep_finish(&change);
+            Ok(change)
         } else if self.running.iter().any(|ticket| ticket.id == id) {
             Err(GateError::state("only queued tickets can be cancelled"))
         } else {
@@ -275,6 +321,12 @@ impl Gate {
         Snapshot {
             queued: &self.queued,
             running: &self.running,
+        }
+    }
+
+    fn keep_finish(&mut self, change: &Change) {
+        if let Change::Finished(ticket) = change {
+            self.pending_history.push_back(ticket.clone());
         }
     }
 
@@ -338,11 +390,22 @@ impl Persisted<Ticket> {
         for ticket in &persisted.tickets {
             if ticket.seq >= persisted.next_seq
                 || !sequences.insert(ticket.seq)
-                || !ticket.valid_active_state()
+                || !ticket.valid_state(false)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid active ticket at sequence {}", ticket.seq),
+                ));
+            }
+        }
+        for ticket in &persisted.pending_history {
+            if ticket.seq >= persisted.next_seq
+                || !sequences.insert(ticket.seq)
+                || !ticket.valid_state(true)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid finished ticket at sequence {}", ticket.seq),
                 ));
             }
         }
@@ -351,14 +414,11 @@ impl Persisted<Ticket> {
 }
 
 impl Ticket {
-    fn valid_active_state(&self) -> bool {
+    fn valid_state(&self, finished: bool) -> bool {
         if self.seq == 0
             || self.weight == 0
             || check_tag(&self.class).is_err()
             || self.validate_details().is_err()
-            || self.finished_at.is_some()
-            || self.exit_code.is_some()
-            || self.outcome.is_some()
         {
             return false;
         }
@@ -371,13 +431,34 @@ impl Ticket {
         {
             return false;
         }
-        match (self.state, self.granted_at, self.lease_expires_at) {
-            (TicketState::Queued, None, None) => true,
-            (TicketState::Running, Some(granted), Some(expires)) => {
+        let valid_lease = match (self.granted_at, self.lease_expires_at) {
+            (Some(granted), Some(expires)) => {
                 granted <= expires && expires <= lease::deadline(granted, MAX_GATE_LEASE_SECONDS)
             }
             _ => false,
+        };
+        let no_lease = self.granted_at.is_none() && self.lease_expires_at.is_none();
+        if !finished {
+            return self.finished_at.is_none()
+                && self.exit_code.is_none()
+                && self.outcome.is_none()
+                && match self.state {
+                    TicketState::Queued => no_lease,
+                    TicketState::Running => valid_lease,
+                    TicketState::Done => false,
+                };
         }
+        self.state == TicketState::Done
+            && self.finished_at.is_some()
+            && match self.outcome {
+                Some(Outcome::Cancelled) => no_lease && self.exit_code.is_none(),
+                Some(Outcome::LeaseExpired) => valid_lease && self.exit_code.is_none(),
+                Some(Outcome::Done) => valid_lease && matches!(self.exit_code, None | Some(0)),
+                Some(Outcome::Failed) => {
+                    valid_lease && self.exit_code.is_some_and(|code| code != 0)
+                }
+                None => false,
+            }
     }
 
     fn validate_details(&self) -> Result<(), GateError> {

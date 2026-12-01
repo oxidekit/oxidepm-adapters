@@ -346,3 +346,43 @@ fn job_log_lines_and_rotation() {
     assert_eq!(read_log(&path), lines[3..]);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
+
+#[test]
+fn replays_a_finish_across_partial_and_complete_log_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config();
+    let log = JobLog::new(dir.path(), config.gate.job_log_bytes);
+    let log_path = dir.path().join("jobs.jsonl");
+    let state_path = dir.path().join("gate.json");
+    let mut gate = Gate::new(&config);
+    let slots = BTreeMap::from([("build".to_owned(), 1)]);
+    let env = Env {
+        slots: &slots,
+        frozen: false,
+        hold_reason: &|_| None,
+    };
+    let id = gate.submit(request("a"), now(0), &env).unwrap().id;
+    gate.tick(now(1), &env);
+    let ticket = finished(gate.release(&id, Some(9), now(2)).unwrap());
+    gate.save(dir.path()).unwrap();
+    let unacknowledged = fs::read(&state_path).unwrap();
+
+    // The process can stop during the append or after the append but before saving.
+    log.append(&ticket).unwrap();
+    let complete = fs::read(&log_path).unwrap();
+    fs::write(&log_path, &complete[..complete.len() / 2]).unwrap();
+    let mut reopened = Gate::load(dir.path(), &config).unwrap();
+    reopened.flush_history(dir.path(), &log).unwrap();
+    assert_eq!(fs::read(&log_path).unwrap(), complete);
+    assert!(reopened.snapshot().running.is_empty());
+
+    fs::write(&state_path, unacknowledged).unwrap();
+    let mut reopened = Gate::load(dir.path(), &config).unwrap();
+    reopened.flush_history(dir.path(), &log).unwrap();
+    assert_eq!(fs::read(&log_path).unwrap(), complete);
+    assert!(
+        serde_json::from_slice::<Value>(&fs::read(&state_path).unwrap()).unwrap()
+            ["pending_history"]
+            .is_null()
+    );
+}

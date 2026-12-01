@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -79,21 +79,53 @@ impl JobLog {
 
         let path = self.state_dir.join("jobs.jsonl");
         let (mut file, mut length) = open_log(&path)?;
-        if length != 0 && length.saturating_add(line.len() as u64) > self.max_bytes as u64 {
-            fs::rename(&path, self.state_dir.join("jobs.jsonl.1"))?;
-            (file, length) = open_log(&path)?;
+        if !recover_tail(&file, &mut length, &line)? {
+            if length != 0 && length.saturating_add(line.len() as u64) > self.max_bytes as u64 {
+                fs::rename(&path, self.state_dir.join("jobs.jsonl.1"))?;
+                (file, length) = open_log(&path)?;
+            }
+            if let Err(error) = file.write_all(&line) {
+                // Keep a short write from joining the next record to a partial line.
+                file.set_len(length)?;
+                return Err(error);
+            }
         }
-        if let Err(error) = file.write_all(&line) {
-            // Keep a short write from joining the next record to a partial line.
-            file.set_len(length)?;
-            return Err(error);
-        }
+        file.sync_data()?;
+        File::open(&self.state_dir)?.sync_all()?;
         Ok(())
     }
 }
 
+/// A restart can find a short write or a complete record awaiting acknowledgement.
+/// Only the first pending record could already be present, at the end of this file.
+fn recover_tail(file: &File, length: &mut u64, line: &[u8]) -> io::Result<bool> {
+    let count = (*length).min(line.len() as u64 + 1) as usize;
+    let offset = *length - count as u64;
+    let mut tail = vec![0; count];
+    file.read_exact_at(&mut tail, offset)?;
+    if tail.last().is_some_and(|byte| *byte != b'\n') {
+        let end = match tail.iter().rposition(|byte| *byte == b'\n') {
+            Some(index) => offset + index as u64 + 1,
+            None if offset == 0 => 0,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "job log ends with an unexpected partial record",
+                ));
+            }
+        };
+        file.set_len(end)?;
+        *length = end;
+        return Ok(false);
+    }
+    Ok(tail
+        .strip_suffix(line)
+        .is_some_and(|prefix| prefix.last() == Some(&b'\n') || (prefix.is_empty() && offset == 0)))
+}
+
 fn open_log(path: &Path) -> io::Result<(File, u64)> {
     let file = OpenOptions::new()
+        .read(true)
         .append(true)
         .create(true)
         .mode(0o600)
