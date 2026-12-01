@@ -34,3 +34,86 @@ Set these thresholds in the web adapter's `config.toml`. Both settings accept 30
 stuck_after_secs = 600
 stale_after_secs = 300
 ```
+
+## Machine
+
+`GET /api/machine` returns `status`, `stale_since`, and `data`. Supply the
+access key and an allowed Host. When the source is available, `data` contains
+the sanitized `result` object from `oxidepm --json guard status`. It includes
+the combined Guard state, per-metric readings, and any slot counts and change
+reasons. Machine data follows the [machine source schema](schemas/machine.schema.json).
+The reader accepts schema version 2 and later with a string `state` and an
+object `metrics`. When the file is unavailable, `data` is null.
+
+## Agents
+
+`GET /api/agents` requires the access key and an allowed Host. The response
+uses the same `status`, `stale_since`, and `data` fields. The `data` object
+contains three arrays.
+
+- `slots` contains entries with a `pool` name and nonnegative integer `used`
+  and `max` counts.
+- `resets` contains entries with an `agent` name and an RFC 3339 `resets_at`.
+- `holds` contains active holds from the daemon snapshot, including the
+  `app` name, numeric `id`, cleaned `reason`, and RFC 3339 `until` or null
+  for an indefinite hold. Every hold has `"source": "daemon"`. The daemon's
+  snapshot is shared with the lane view and cached for up to one second.
+
+Fleet can publish slots and resets using the [agents source schema](schemas/agents.schema.json).
+Write both lists, using empty arrays when applicable. When `agents.json` is
+missing, the lists are empty and `status` is `ok` if the daemon snapshot could
+be read. If the file is invalid or unreadable, `status` is `unavailable` and
+any holds from the daemon are still included. If the snapshot is unavailable,
+the holds list is empty and valid file data is still served.
+
+## Sources and staleness
+
+Write sources under `$OXIDEPM_HOME/adapters/state/ui-web/sources/`, using
+`~/.oxidepm` when `OXIDEPM_HOME` is unset. The reader uses fixed filenames.
+
+| Config table | Filename |
+| --- | --- |
+| `sources.machine` | `machine.json` |
+| `sources.agents` | `agents.json` |
+| `sources.items` | `items.json` |
+| `sources.questions` | `questions.jsonl` |
+
+The machine and agent routes use the first two files. In `config.toml`, each
+source defaults to a 120-second freshness limit and accepts 10 to 86400
+seconds. For example, configure the machine source as follows.
+
+```toml
+[sources.machine]
+stale_after_secs = 60
+```
+
+An available source has `status` set to `ok`. When the file is older than its
+limit, `stale_since` is the file's modification time in RFC 3339. It is null
+for fresh or unavailable files. Source errors are reported in the JSON
+response with HTTP 200.
+
+The reader accepts regular files owned by the adapter user that are writable
+only by the owner. It rejects symbolic links and files over 256 KiB or with
+more than eight levels of objects or arrays per JSON value. It limits text
+values to 2 KiB, removes control characters, and drops fields with
+secret-related names at every depth. Keep credentials out of source values.
+Writers should create the `sources` directory with mode `0700` and publish
+each file by renaming a complete temporary file with mode `0600` in that
+directory.
+
+## Feeders
+
+The Guard feeder runs as your Linux user outside the adapter sandbox. It
+needs `oxidepm` and `jq` on its PATH and an enabled Guard adapter. From the
+`ui-web` directory, run it as an OxidePM-managed app.
+
+```sh
+oxidepm start feeders/feed-guard.sh --name view-feed-guard
+```
+
+If you use a custom OxidePM home, pass it to the app with
+`--env "OXIDEPM_HOME=$OXIDEPM_HOME"`. Pass an interval in seconds as a script
+argument, for example `-- 30`. The default is 15 seconds. The feeder
+replaces `machine.json` atomically after a successful Guard call. It leaves
+the last file and its modification time in place on failure so the API can
+report its age. The script exits with status 1 after three consecutive failures.
