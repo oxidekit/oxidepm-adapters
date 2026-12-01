@@ -104,10 +104,11 @@ fn loopback_without_key_is_refused() {
         "started"
     );
     let before = app_count(&env);
-    for (method, path, body) in [
-        ("GET", "/api/processes", ""),
-        ("GET", "/api/processes/secret-app-name", ""),
-        ("GET", "/api/processes/secret-app-name/logs", ""),
+    let protected_reads = GET_ROUTES
+        .into_iter()
+        .filter(|&(_, status)| status == 401)
+        .map(|(path, _)| ("GET", path, ""));
+    for (method, path, body) in protected_reads.chain([
         (
             "POST",
             "/api/processes",
@@ -118,8 +119,7 @@ fn loopback_without_key_is_refused() {
         ("DELETE", "/api/processes/all", ""),
         ("POST", "/api/save", ""),
         ("POST", "/api/resurrect", ""),
-        ("GET", "/api/ping", ""),
-    ] {
+    ]) {
         for headers in [
             vec![],
             vec![("X-API-Key", "wrong-key-wrong-key-wrong")],
@@ -155,11 +155,8 @@ fn rebound_host_header_is_refused() {
         format!("localhost.evil.example:{port}"),
         "127.0.0.1".to_string(),
     ] {
-        for (method, path) in [
-            ("GET", "/api/processes"),
-            ("POST", "/api/processes/x/restart"),
-            ("GET", "/api/health"),
-        ] {
+        let reads = GET_ROUTES.into_iter().map(|(path, _)| ("GET", path));
+        for (method, path) in reads.chain([("POST", "/api/processes/x/restart")]) {
             let r = request_with(&addr, method, path, Some(&host), &key, "").unwrap();
             assert_eq!(
                 r.status, 403,

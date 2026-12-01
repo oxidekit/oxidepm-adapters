@@ -148,7 +148,7 @@ impl Web {
             rules,
             self.grant,
             self.hub.clone(),
-            Sources::new(self.state_dir.clone()),
+            Sources::new(self.state_dir.clone(), config.sources),
             config.lanes,
         );
         let task = tokio::spawn(accept(config.listen, api::router(shared.clone())));

@@ -29,12 +29,13 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::sync::{watch, Semaphore};
 
+use crate::agents::{AgentData, Hold};
 use crate::config::LanesConfig;
 use crate::daemon::{Daemon, Fail, Limiter};
 use crate::guard::{self, Refusal, Rules, WS_PROTOCOL};
 use crate::hub::Hub;
 use crate::lanes::Document;
-use crate::sources::Sources;
+use crate::sources::{Source, SourceFile, SourceResponse, Sources, Unavailable};
 
 /// The adapter's name, as an app lists it under `adapters`.
 pub const ADAPTER: &str = "ui-web";
@@ -249,6 +250,11 @@ impl Shared {
         self.cached_apps(&self.status, "status").await
     }
 
+    async fn snapshots(&self) -> Result<Arc<Value>, ApiError> {
+        self.cached_apps(&self.status_snapshot, "status_snapshot")
+            .await
+    }
+
     async fn cached_apps(
         &self,
         cache: &tokio::sync::Mutex<Option<CachedApps>>,
@@ -269,10 +275,7 @@ impl Shared {
     }
 
     pub async fn lanes(&self) -> Result<Document, ApiError> {
-        let (apps, snapshots) = tokio::try_join!(
-            self.apps(),
-            self.cached_apps(&self.status_snapshot, "status_snapshot")
-        )?;
+        let (apps, snapshots) = tokio::try_join!(self.apps(), self.snapshots())?;
         let sources = self.sources.clone();
         let config = self.lanes_config;
         // A timed-out HTTP request can leave the blocking read in progress.
@@ -295,6 +298,21 @@ impl Shared {
             )
         })
     }
+
+    async fn read_source<T: Send + 'static>(
+        &self,
+        source: Source,
+        parse: impl FnOnce(Value) -> Option<T> + Send + 'static,
+    ) -> Result<Option<SourceFile<T>>, Unavailable> {
+        let sources = self.sources.clone();
+        let scan = self.source_scan.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _scan = scan;
+            sources.read(source, parse)
+        })
+        .await
+        .map_err(|_| Unavailable)?
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -306,6 +324,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/health", get(health))
         .route("/api/ping", get(ping))
         .route("/api/lanes", get(lanes))
+        .route("/api/machine", get(machine))
+        .route("/api/agents", get(agents))
         .route("/api/processes", get(list).post(start))
         .route("/api/processes/:selector", get(show).delete(delete))
         .route("/api/processes/:selector/stop", post(stop))
@@ -428,6 +448,36 @@ fn cors_headers(response: &mut Response, origin: &str) {
 
 async fn lanes(State(sh): State<Arc<Shared>>) -> Result<axum::Json<Document>, ApiError> {
     Ok(axum::Json(sh.lanes().await?))
+}
+
+async fn machine(State(sh): State<Arc<Shared>>) -> axum::Json<SourceResponse<Option<Value>>> {
+    let file = sh
+        .read_source(Source::Machine, |value| {
+            let valid = value["schema_version"].as_u64().is_some_and(|v| v >= 2)
+                && value["state"].is_string()
+                && value["metrics"].is_object();
+            valid.then_some(value)
+        })
+        .await;
+    axum::Json(match file {
+        Ok(Some(file)) => SourceResponse::new(true, file.stale_since, Some(file.data)),
+        _ => SourceResponse::new(false, None, None),
+    })
+}
+
+async fn agents(State(sh): State<Arc<Shared>>) -> axum::Json<SourceResponse<AgentData>> {
+    let (file, snapshots) = tokio::join!(
+        sh.read_source(Source::Agents, |value| serde_json::from_value(value).ok()),
+        sh.snapshots()
+    );
+    let holds = snapshots.ok().and_then(|rows| Hold::read(&rows));
+    let (available, stale_since, mut data) = match file {
+        Ok(Some(file)) => (true, file.stale_since, file.data),
+        Ok(None) => (holds.is_some(), None, AgentData::default()),
+        Err(Unavailable) => (false, None, AgentData::default()),
+    };
+    data.holds = holds.unwrap_or_default();
+    axum::Json(SourceResponse::new(available, stale_since, data))
 }
 
 async fn not_found() -> ApiError {
@@ -907,7 +957,7 @@ mod tests {
             rules,
             grant(level),
             Hub::new(),
-            Sources::new(std::path::PathBuf::new()),
+            Sources::new(std::path::PathBuf::new(), Default::default()),
             LanesConfig::default(),
         ))
     }
@@ -1365,7 +1415,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lane_requests_reuse_both_status_answers() {
+    async fn lanes_and_agents_reuse_status_answers() {
         let fake = Fake::new(vec![
             Ok(json!({"type": "status", "apps": []})),
             Ok(json!({"type": "status_snapshot", "apps": []})),
@@ -1374,6 +1424,9 @@ mod tests {
         for _ in 0..3 {
             let (code, body, _) = call(&router, "GET", "/api/lanes", &[], "").await;
             assert_eq!(code, 200, "{body}");
+            let (code, body, _) = call(&router, "GET", "/api/agents", &[], "").await;
+            assert_eq!(code, 200, "{body}");
+            assert_eq!(body["status"], "ok");
         }
         assert_eq!(
             fake.seen(),
@@ -1381,6 +1434,22 @@ mod tests {
                 json!({"type": "status"}),
                 json!({"type": "status_snapshot"}),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn agents_are_unavailable_when_both_sources_are_missing() {
+        let fake = Fake::new(vec![Err(Fail::Gone)]);
+        let router = app_router(fake, HostLevel::Read);
+        let (code, body, _) = call(&router, "GET", "/api/agents", &[], "").await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "status": "unavailable",
+                "stale_since": null,
+                "data": {"slots": [], "resets": [], "holds": []}
+            })
         );
     }
 
@@ -1418,7 +1487,7 @@ mod tests {
             rules,
             grant(HostLevel::Lifecycle),
             Hub::new(),
-            Sources::new(std::path::PathBuf::new()),
+            Sources::new(std::path::PathBuf::new(), Default::default()),
             LanesConfig::default(),
         );
         let router = router(shared.clone());

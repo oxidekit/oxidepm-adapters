@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OxidePM agents source",
+  "type": "object",
+  "required": ["slots", "resets"],
+  "additionalProperties": true,
+  "properties": {
+    "slots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["pool", "used", "max"],
+        "properties": {
+          "pool": {"type": "string"},
+          "used": {"type": "integer", "minimum": 0},
+          "max": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "resets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["agent", "resets_at"],
+        "properties": {
+          "agent": {"type": "string"},
+          "resets_at": {"type": "string", "format": "date-time"}
+        }
+      }
+    }
+  }
+}

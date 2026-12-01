@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OxidePM machine source",
+  "type": "object",
+  "required": ["schema_version", "state", "metrics"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {"type": "integer", "minimum": 2},
+    "state": {"type": "string"},
+    "metrics": {"type": "object"},
+    "slots": {"description": "Guard's slot counts by pool."},
+    "slot_reasons": {"description": "Guard's recent slot changes."}
+  }
+}

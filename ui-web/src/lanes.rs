@@ -426,7 +426,7 @@ mod tests {
                 scope: HostScope::OptedIn,
             },
             Hub::new(),
-            Sources::new(state.path().to_path_buf()),
+            Sources::new(state.path().to_path_buf(), Default::default()),
             LanesConfig::default(),
         );
         serde_json::to_value(shared.lanes().await.unwrap()).unwrap()
@@ -552,7 +552,10 @@ mod tests {
                 .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
                 .unwrap();
         }
-        let (files, report) = lane_files(&Sources::new(state.path().to_path_buf()));
+        let (files, report) = lane_files(&Sources::new(
+            state.path().to_path_buf(),
+            Default::default(),
+        ));
         assert_eq!(report.files, 2);
         assert_eq!(files.len(), 1);
         assert_eq!(files["build"].0.project.as_deref(), Some("new"));

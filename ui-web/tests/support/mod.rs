@@ -23,6 +23,19 @@ pub const ADAPTER: &str = "ui-web";
 /// The key the tests put in the configuration (a test needs to know it).
 pub const KEY: &str = "test-key-0123456789-abcdefghij";
 
+// GET routes and their response to an absent or invalid key.
+pub const GET_ROUTES: [(&str, u16); 9] = [
+    ("/api/health", 200),
+    ("/api/ping", 401),
+    ("/api/lanes", 401),
+    ("/api/machine", 401),
+    ("/api/agents", 401),
+    ("/api/processes", 401),
+    ("/api/processes/secret-app-name", 401),
+    ("/api/processes/secret-app-name/logs", 401),
+    ("/ws", 401),
+];
+
 pub fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap().to_os_string();
     name.push(".bak");

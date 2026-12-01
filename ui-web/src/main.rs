@@ -1,6 +1,7 @@
 //! `oxidepm-ui-web`: the web API adapter. It is started by `oxidepmd` and speaks the adapter
 //! protocol on stdin and stdout; stderr is its log.
 
+mod agents;
 mod api;
 mod config;
 mod daemon;

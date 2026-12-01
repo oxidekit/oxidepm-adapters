@@ -10,10 +10,13 @@
 //! A file that does not parse is an error: the adapter then listens nowhere and says why. It is
 //! never replaced by the defaults. The key is required on every address, loopback included.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+use crate::sources::Source;
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:9615";
 /// The shortest key accepted (a generated one is 64 characters).
@@ -26,6 +29,7 @@ pub struct Config {
     pub origin: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub lanes: LanesConfig,
+    pub sources: SourcesConfig,
 }
 
 impl Default for Config {
@@ -36,6 +40,7 @@ impl Default for Config {
             origin: None,
             allowed_hosts: Vec::new(),
             lanes: LanesConfig::default(),
+            sources: SourcesConfig::default(),
         }
     }
 }
@@ -56,6 +61,22 @@ impl Default for LanesConfig {
     }
 }
 
+pub type SourcesConfig = BTreeMap<Source, SourceConfig>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SourceConfig {
+    pub stale_after_secs: u64,
+}
+
+impl Default for SourceConfig {
+    fn default() -> Self {
+        Self {
+            stale_after_secs: 120,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 struct File {
@@ -69,6 +90,8 @@ struct File {
     allowed_hosts: Vec<String>,
     #[serde(default)]
     lanes: LanesConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sources: SourcesConfig,
 }
 
 /// The configuration in `path`; `None` when there is no such file.
@@ -153,12 +176,21 @@ pub fn parse(text: &str) -> Result<Config, String> {
             return Err(format!("lanes.{name} must be between 30 and 86400 seconds"));
         }
     }
+    for (source, config) in &file.sources {
+        if !(10..=86_400).contains(&config.stale_after_secs) {
+            return Err(format!(
+                "sources.{}.stale_after_secs must be between 10 and 86400 seconds",
+                source.name()
+            ));
+        }
+    }
     Ok(Config {
         listen,
         key: file.key,
         origin: file.origin,
         allowed_hosts,
         lanes: file.lanes,
+        sources: file.sources,
     })
 }
 
@@ -170,6 +202,7 @@ pub fn render(config: &Config) -> String {
         origin: config.origin.clone(),
         allowed_hosts: config.allowed_hosts.clone(),
         lanes: config.lanes,
+        sources: config.sources.clone(),
     };
     let body = toml::to_string(&file).unwrap_or_default();
     format!(
@@ -273,6 +306,12 @@ mod tests {
                 stuck_after_secs: 30,
                 stale_after_secs: 86_400,
             },
+            sources: BTreeMap::from([(
+                Source::Machine,
+                SourceConfig {
+                    stale_after_secs: 10,
+                },
+            )]),
         };
         assert_eq!(parse(&render(&c)).unwrap(), c);
         let bare = Config {
@@ -282,6 +321,27 @@ mod tests {
             ..c
         };
         assert_eq!(parse(&render(&bare)).unwrap(), bare);
+    }
+
+    #[test]
+    fn source_thresholds_accept_only_known_sources_and_valid_intervals() {
+        let config = parse(
+            "[sources.machine]\n[sources.agents]\nstale_after_secs = 10\n\
+             [sources.items]\nstale_after_secs = 86400\n[sources.questions]\n",
+        )
+        .unwrap();
+        assert_eq!(config.sources[&Source::Machine].stale_after_secs, 120);
+        assert_eq!(config.sources[&Source::Agents].stale_after_secs, 10);
+        assert_eq!(config.sources[&Source::Items].stale_after_secs, 86_400);
+        assert_eq!(config.sources[&Source::Questions].stale_after_secs, 120);
+        for setting in [
+            "[sources.other]\n",
+            "[sources.machine]\npath = 'elsewhere.json'\n",
+            "[sources.machine]\nstale_after_secs = 9\n",
+            "[sources.machine]\nstale_after_secs = 86401\n",
+        ] {
+            assert!(parse(setting).is_err(), "{setting}");
+        }
     }
 
     #[test]

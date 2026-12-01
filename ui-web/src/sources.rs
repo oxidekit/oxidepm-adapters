@@ -8,12 +8,14 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::config::SourcesConfig;
 
 const MAX_FILES: usize = 256;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
@@ -35,9 +37,65 @@ const OPEN: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NONBLOCK);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Machine,
+    Agents,
+    Items,
+    Questions,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::Agents => "agents",
+            Self::Items => "items",
+            Self::Questions => "questions",
+        }
+    }
+
+    fn filename(self) -> &'static str {
+        match self {
+            Self::Machine => "machine.json",
+            Self::Agents => "agents.json",
+            Self::Items => "items.json",
+            Self::Questions => "questions.jsonl",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Sources {
     state: PathBuf,
+    config: SourcesConfig,
+}
+
+pub struct SourceFile<T> {
+    pub data: T,
+    pub stale_since: Option<DateTime<Utc>>,
+}
+
+/// The file could not be read or did not meet the source contract.
+#[derive(Debug)]
+pub struct Unavailable;
+
+#[derive(Serialize)]
+pub struct SourceResponse<T> {
+    status: &'static str,
+    stale_since: Option<DateTime<Utc>>,
+    data: T,
+}
+
+impl<T> SourceResponse<T> {
+    pub fn new(available: bool, stale_since: Option<DateTime<Utc>>, data: T) -> Self {
+        Self {
+            status: if available { "ok" } else { "unavailable" },
+            stale_since,
+            data,
+        }
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -68,8 +126,31 @@ pub struct JsonFiles {
 }
 
 impl Sources {
-    pub fn new(state: PathBuf) -> Self {
-        Self { state }
+    pub fn new(state: PathBuf, config: SourcesConfig) -> Self {
+        Self { state, config }
+    }
+
+    pub fn read<T>(
+        &self,
+        source: Source,
+        parse: impl FnOnce(Value) -> Option<T>,
+    ) -> Result<Option<SourceFile<T>>, Unavailable> {
+        let fd = match self
+            .open_sources()
+            .and_then(|dir| fs::openat(dir, source.filename(), OPEN, Mode::empty()))
+        {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(Unavailable),
+        };
+        let (file, _) = read_json(fd, source == Source::Questions).ok_or(Unavailable)?;
+        let data = parse(file.value).ok_or(Unavailable)?;
+        let config = self.config.get(&source).copied().unwrap_or_default();
+        let stale = Utc::now() - file.modified > TimeDelta::seconds(config.stale_after_secs as i64);
+        Ok(Some(SourceFile {
+            data,
+            stale_since: stale.then_some(file.modified),
+        }))
     }
 
     /// Read at most the newest 256 candidates. Keep the directory descriptor for all file opens.
@@ -129,10 +210,18 @@ impl Sources {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(Errno::INVAL);
         }
+        fs::openat(
+            self.open_sources()?,
+            name,
+            OPEN | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+    }
+
+    fn open_sources(&self) -> rustix::io::Result<OwnedFd> {
         let flags = OPEN | OFlags::DIRECTORY;
         let state = fs::open(&self.state, flags, Mode::empty())?;
-        let sources = fs::openat(&state, "sources", flags, Mode::empty())?;
-        fs::openat(&sources, name, flags, Mode::empty())
+        fs::openat(&state, "sources", flags, Mode::empty())
     }
 }
 
@@ -142,7 +231,10 @@ impl Iterator for JsonFiles {
     fn next(&mut self) -> Option<JsonFile> {
         let dir = self.dir.as_ref()?;
         for name in self.names.by_ref() {
-            match read_json(dir, Path::new(&name)) {
+            let file = fs::openat(dir, Path::new(&name), OPEN, Mode::empty())
+                .ok()
+                .and_then(|fd| read_json(fd, false));
+            match file {
                 Some((file, redacted)) => {
                     self.report.files += 1;
                     self.report.redacted_keys += redacted;
@@ -172,8 +264,7 @@ fn valid_file(stat: &Stat) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(stat.st_mtime, stat.st_mtime_nsec.try_into().ok()?)
 }
 
-fn read_json(dir: &OwnedFd, name: &Path) -> Option<(JsonFile, usize)> {
-    let fd = fs::openat(dir, name, OPEN, Mode::empty()).ok()?;
+fn read_json(fd: OwnedFd, json_lines: bool) -> Option<(JsonFile, usize)> {
     let modified = valid_file(&fs::fstat(&fd).ok()?)?;
     let mut bytes = Vec::new();
     File::from(fd)
@@ -183,12 +274,23 @@ fn read_json(dir: &OwnedFd, name: &Path) -> Option<(JsonFile, usize)> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return None;
     }
-    let mut value = serde_json::from_slice(&bytes).ok()?;
-    if !depth_ok(&value, 0) {
-        return None;
-    }
+    let mut value = if json_lines {
+        let records = std::str::from_utf8(&bytes)
+            .ok()?
+            .lines()
+            .map(|line| parse_json(line.as_bytes()))
+            .collect::<Option<Vec<_>>>()?;
+        Value::Array(records)
+    } else {
+        parse_json(&bytes)?
+    };
     let redacted = sanitize(&mut value);
     Some((JsonFile { value, modified }, redacted))
+}
+
+fn parse_json(bytes: &[u8]) -> Option<Value> {
+    let value = serde_json::from_slice(bytes).ok()?;
+    depth_ok(&value, 0).then_some(value)
 }
 
 fn depth_ok(value: &Value, depth: usize) -> bool {
@@ -250,6 +352,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn named_sources_read_only_their_file_formats() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("sources");
+        let sources = Sources::new(state.path().to_path_buf(), SourcesConfig::default());
+        assert!(sources.read(Source::Items, Some).unwrap().is_none());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("items.json"), r#"[{"id":1}]"#).unwrap();
+        let items = sources.read(Source::Items, Some).unwrap().unwrap();
+        assert_eq!(items.data, json!([{"id": 1}]));
+        assert_eq!(items.stale_since, None);
+
+        let questions = dir.join("questions.jsonl");
+        fs::write(&questions, "{\"id\":1}\n{\"id\":2,\"secret\":\"hidden\"}\n").unwrap();
+        let rows = sources.read(Source::Questions, Some).unwrap().unwrap();
+        assert_eq!(rows.data, json!([{"id": 1}, {"id": 2}]));
+        fs::write(questions, "{}\ninvalid\n").unwrap();
+        assert!(sources.read(Source::Questions, Some).is_err());
+    }
+
+    #[test]
     fn the_directory_reader_selects_the_newest_files_first() {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path().join("sources/lanes");
@@ -263,7 +385,8 @@ mod tests {
                 .unwrap();
         }
         fs::write(dir.join("in-progress.tmp"), "draft").unwrap();
-        let mut files = Sources::new(state.path().to_path_buf()).read_dir_json("lanes");
+        let mut files = Sources::new(state.path().to_path_buf(), SourcesConfig::default())
+            .read_dir_json("lanes");
         let values: Vec<_> = files
             .by_ref()
             .map(|row| row.value.as_u64().unwrap())
@@ -283,7 +406,8 @@ mod tests {
         fs::write(dir.join("allowed.json"), json_at(8)).unwrap();
         fs::write(dir.join("deep.json"), json_at(9)).unwrap();
         fs::write(dir.join("malformed.json"), "{").unwrap();
-        let mut files = Sources::new(state.path().to_path_buf()).read_dir_json("lanes");
+        let mut files = Sources::new(state.path().to_path_buf(), SourcesConfig::default())
+            .read_dir_json("lanes");
         assert_eq!(files.next().unwrap().value.to_string(), json_at(8));
         assert!(files.next().is_none());
         let report = files.report();
