@@ -58,12 +58,16 @@ pub struct RoadJump {
 }
 
 impl Ledger {
+    pub(crate) fn latest_road_entry(&self) -> Option<&Entry> {
+        Some(&self.records[*self.road_jumps.last()?].entry)
+    }
+
     /// The most recent road creation that is still in effect.
     pub fn road_jump(&self) -> Option<RoadJump> {
-        let record = &self.records[*self.road_jumps.last()?];
-        let road = record.entry.road.as_ref()?;
+        let entry = self.latest_road_entry()?;
+        let road = entry.road.as_ref()?;
         Some(RoadJump {
-            sequence: record.entry.sequence,
+            sequence: entry.sequence,
             road_version: road.to_version,
             before_percent: road.before_percent,
             after_percent: road.after_percent,

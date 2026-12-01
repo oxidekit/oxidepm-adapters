@@ -122,6 +122,7 @@ pub(crate) type RoadSaved = (BTreeMap<String, Vec<usize>>, BTreeMap<String, u64>
 
 #[derive(Debug)]
 pub struct Ledger {
+    pub(crate) name: String,
     pub snapshot: Snapshot,
     pub records: Vec<Record>,
     pub(crate) active_changes: BTreeMap<String, Vec<usize>>,
@@ -131,8 +132,9 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    fn new(road: Road) -> Self {
+    fn new(name: &str, road: Road) -> Self {
         Self {
+            name: name.into(),
             snapshot: Snapshot {
                 schema_version: SCHEMA_VERSION,
                 road_version: road.version,
@@ -291,7 +293,7 @@ impl Store {
 
     pub fn read(&self) -> io::Result<Ledger> {
         let Some(_lock) = self.lock(false, false)? else {
-            return Ok(Ledger::new(INITIAL_ROAD));
+            return Ok(Ledger::new(&self.name, INITIAL_ROAD));
         };
         self.replay(false)
     }
@@ -333,7 +335,7 @@ impl Store {
         let lock = self.lock(!dry_run && operation == Operation::Add, !dry_run)?;
         let mut ledger = match &lock {
             Some(_) => self.replay(!dry_run)?,
-            None => Ledger::new(INITIAL_ROAD),
+            None => Ledger::new(&self.name, INITIAL_ROAD),
         };
         let before = ledger.snapshot.rows.get(&row_id).cloned();
         check_locked(before.as_ref(), actor)?;
@@ -479,7 +481,7 @@ impl Store {
 
     pub(crate) fn replay(&self, recover: bool) -> io::Result<Ledger> {
         let road = self.road()?;
-        let mut ledger = Ledger::new(road.unwrap_or(INITIAL_ROAD));
+        let mut ledger = Ledger::new(&self.name, road.unwrap_or(INITIAL_ROAD));
         let journal = self.journal();
         let suffix = journal.replay(recover, |record, line| ledger.apply(record, line))?;
         if !ledger.records.is_empty() && road.is_none() {

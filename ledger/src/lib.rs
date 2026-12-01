@@ -3,6 +3,7 @@
 pub mod decisions;
 mod deps;
 pub mod evidence;
+pub mod export;
 pub mod files;
 pub mod journal;
 pub mod lint;

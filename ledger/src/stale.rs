@@ -8,7 +8,7 @@ use crate::row::check_id;
 use crate::{Row, Store};
 
 pub const DEFAULT_STALE_AFTER_DAYS: u32 = 7;
-const DAY_MS: u64 = 86_400_000;
+pub(crate) const DAY_MS: u64 = 86_400_000;
 const PAGE_SIZE: usize = 100;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
