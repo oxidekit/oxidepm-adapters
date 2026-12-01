@@ -83,7 +83,7 @@ for the same bundle costs nothing. A bundle with no items is never sent.
 ```toml
 [provider]
 enabled = false                      # explanations are off until this is true
-kind = "chat-completions"           # the only kind
+kind = "chat-completions"            # the only kind
 endpoint = "http://127.0.0.1:8091/v1/chat/completions"
 model = "local"
 timeout_secs = 30                    # 1 to 120

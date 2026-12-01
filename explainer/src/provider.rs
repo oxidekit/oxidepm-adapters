@@ -162,7 +162,7 @@ impl Provider for ScriptedProvider {
     }
 }
 
-/// Client for an chat completions chat completions endpoint on this machine.
+/// Client for a chat completions endpoint on this machine.
 pub struct ChatClient {
     client: reqwest::Client,
     url: url::Url,
