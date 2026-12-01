@@ -68,11 +68,12 @@ cargo build --release -p oxidepm-adapter-guard -p oxidepm-adapter-bundle
 target/release/oxidepm-adapter-bundle --out target/guard-bundle \
     --target x86_64-unknown-linux-gnu --url-base https://example.org/adapters --sequence 1 \
     guard:target/release/oxidepm-guard
-oxidepm adapter import ./target/guard-bundle/guard-0.5.0-rc.3.tar.gz --sha256 <digest> --allow-reserved-name
+oxidepm adapter import ./target/guard-bundle/guard-0.5.0-rc.3.tar.gz --sha256 <digest>
 oxidepm adapter info guard
 oxidepm adapter enable guard --accept <fingerprint>
 ```
 
+The `--allow-reserved-name` flag is only for names that core reserves for signed adapters, such as `watch`; the preview adapters do not need it.
 Take the digest from `target/guard-bundle/SHA256SUMS` and the fingerprint from the output of
 `adapter info`. Each adapter has its own README with its configuration; `guard` and `sentinel`
 read an optional `config.toml` from their state directory, so write it before you enable them.
@@ -339,7 +340,7 @@ target/release/oxidepm-adapter-bundle --out target/watch-bundle \
 Use the archive digest from `target/watch-bundle/SHA256SUMS`:
 
 ```sh
-oxidepm adapter import ./target/watch-bundle/watch-0.4.0.tar.gz --sha256 <digest> --allow-reserved-name --enable
+oxidepm adapter import ./target/watch-bundle/watch-0.5.0-rc.3.tar.gz --sha256 <digest> --allow-reserved-name --enable
 ```
 
 The bundle builder takes a catalog URL even for archives you import locally.
