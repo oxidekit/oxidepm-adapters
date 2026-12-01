@@ -188,17 +188,20 @@ fn serves_status_and_explain_in_the_sandbox() {
     assert_eq!(ledger.code, 0, "{}", ledger.all());
     assert_eq!(ledger.stdout, "No ledger lanes are configured.\n");
 
-    for command in ["space", "yield"] {
-        let reply = env.cli(&["guard", command]);
-        assert_eq!(reply.code, 2, "{}", reply.all());
-        assert!(
-            reply
-                .stderr
-                .contains(&format!("{command} is not available yet")),
-            "{}",
-            reply.all()
-        );
-    }
+    let space = env.cli(&["guard", "space"]);
+    assert_eq!(space.code, 2, "{}", space.all());
+    assert_eq!(space.stderr, "guard space is not available yet\n");
+
+    let usage = env.cli(&["guard", "yield"]);
+    assert_eq!(usage.code, 2, "{}", usage.all());
+    assert!(
+        usage.stderr.starts_with("Usage: oxidepm guard yield start"),
+        "{}",
+        usage.all()
+    );
+    let yields = env.cli(&["guard", "yield", "list"]);
+    assert_eq!(yields.code, 0, "{}", yields.all());
+    assert_eq!(yields.stdout, "No active yields.\n");
 }
 
 #[test]
