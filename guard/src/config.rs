@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use oxidepm_core::validate::{check_app_name, check_tag, MAX_NAME_LEN};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::floors::{metric_rules, Thresholds};
 use crate::sample::MetricValue;
@@ -25,6 +25,7 @@ pub struct Config {
     pub protected_paths: Vec<PathBuf>,
     pub ledger: LedgerConfig,
     pub gate: GateConfig,
+    pub retry: BTreeMap<String, RetryConfig>,
 }
 
 impl Default for Config {
@@ -41,6 +42,7 @@ impl Default for Config {
             protected_paths: Vec::new(),
             ledger: LedgerConfig::default(),
             gate: GateConfig::default(),
+            retry: BTreeMap::new(),
         }
     }
 }
@@ -93,6 +95,51 @@ impl GateConfig {
                 return Err(ConfigError::new(
                     "E_GUARD_CONFIG_GATE",
                     format!("gate.{key} must be in 1..={max}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetryConfig {
+    pub max_attempts: i64,
+    pub backoff_seconds: i64,
+    pub backoff_max_seconds: i64,
+    pub jitter_percent: i64,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            backoff_seconds: 30,
+            backoff_max_seconds: 300,
+            jitter_percent: 20,
+        }
+    }
+}
+
+impl RetryConfig {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        let max_seconds = i64::from(u32::MAX);
+        for (key, value, min, max) in [
+            ("max_attempts", self.max_attempts, 2, 10),
+            ("backoff_seconds", self.backoff_seconds, 1, max_seconds),
+            (
+                "backoff_max_seconds",
+                self.backoff_max_seconds,
+                1,
+                max_seconds,
+            ),
+            ("jitter_percent", self.jitter_percent, 0, 50),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(ConfigError::new(
+                    "E_GUARD_CONFIG_RETRY",
+                    format!("retry {key} must be in {min}..={max}"),
                 ));
             }
         }
@@ -275,6 +322,12 @@ impl Config {
         slots::validate(self)?;
         self.ledger.validate()?;
         self.gate.validate()?;
+        for (name, policy) in &self.retry {
+            check_tag(name).map_err(|_| {
+                ConfigError::new("E_GUARD_CONFIG_RETRY", "retry policy needs a valid name")
+            })?;
+            policy.validate()?;
+        }
         for path in &self.protected_paths {
             if !valid_path(path) {
                 return Err(ConfigError::new(
@@ -488,6 +541,29 @@ mod tests {
             }
         }
         assert_error("[gate]\nunknown = 1", "E_GUARD_CONFIG_TOML");
+    }
+
+    #[test]
+    fn reads_retry_policy_defaults_and_limits() {
+        let defaults = Config::parse("[retry.engine]").unwrap();
+        let explicit = Config::parse(
+            "[retry.engine]\nmax_attempts = 4\nbackoff_seconds = 30\nbackoff_max_seconds = 300\njitter_percent = 20",
+        )
+        .unwrap();
+        assert_eq!(defaults, explicit);
+        for (key, value) in [
+            ("max_attempts", 1),
+            ("max_attempts", 11),
+            ("backoff_seconds", 0),
+            ("backoff_max_seconds", 0),
+            ("jitter_percent", 51),
+        ] {
+            assert_error(
+                &format!("[retry.engine]\n{key} = {value}"),
+                "E_GUARD_CONFIG_RETRY",
+            );
+        }
+        assert_error("[retry.'bad name']", "E_GUARD_CONFIG_RETRY");
     }
 
     #[test]
