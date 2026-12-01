@@ -162,8 +162,8 @@ impl Provider for ScriptedProvider {
     }
 }
 
-/// Client for an OpenAI-compatible chat completions endpoint on this machine.
-pub struct OpenAiCompat {
+/// Client for an chat completions chat completions endpoint on this machine.
+pub struct ChatClient {
     client: reqwest::Client,
     url: url::Url,
     model: String,
@@ -194,7 +194,7 @@ struct Usage {
     completion_tokens: Option<u64>,
 }
 
-impl OpenAiCompat {
+impl ChatClient {
     /// Takes an endpoint that already passed validation, so a bad URL cannot reach the client.
     pub fn new(endpoint: &Endpoint, model: &str, timeout: Duration) -> Result<Self, ProviderError> {
         let mut builder = oxidepm_fetch::http_client_builder()
@@ -248,7 +248,7 @@ fn classify(err: &reqwest::Error) -> ProviderError {
 }
 
 #[async_trait]
-impl Provider for OpenAiCompat {
+impl Provider for ChatClient {
     async fn complete(&self, request: &ModelRequest) -> Result<ModelReply, ProviderError> {
         let body = serde_json::to_vec(&self.body(request)).map_err(|_| ProviderError::BadBody)?;
         let mut response = self

@@ -4,7 +4,7 @@ mod common;
 use std::time::Duration;
 
 use common::{completion, ok_json, serve};
-use oxidepm_adapter_explainer::{Endpoint, ModelRequest, OpenAiCompat, Provider};
+use oxidepm_adapter_explainer::{ChatClient, Endpoint, ModelRequest, Provider};
 
 #[tokio::test]
 async fn a_proxy_setting_never_receives_the_request() {
@@ -25,7 +25,7 @@ async fn a_proxy_setting_never_receives_the_request() {
     std::env::remove_var("NO_PROXY");
     std::env::remove_var("no_proxy");
     let endpoint = Endpoint::parse(&target.endpoint()).unwrap();
-    let client = OpenAiCompat::new(&endpoint, "m", Duration::from_secs(5)).unwrap();
+    let client = ChatClient::new(&endpoint, "m", Duration::from_secs(5)).unwrap();
     let reply = client
         .complete(&ModelRequest {
             system: "s",

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use common::{completion, http, ok_json, serve};
 use oxidepm_adapter_explainer::{
-    Endpoint, ModelReply, ModelRequest, OpenAiCompat, Provider, ProviderError, ScriptedProvider,
+    ChatClient, Endpoint, ModelReply, ModelRequest, Provider, ProviderError, ScriptedProvider,
     MAX_REPLY_CONTENT,
 };
 use serde_json::{json, Value};
@@ -19,8 +19,8 @@ fn request() -> ModelRequest {
     }
 }
 
-fn client(endpoint: &str, timeout: Duration) -> OpenAiCompat {
-    OpenAiCompat::new(&Endpoint::parse(endpoint).unwrap(), "local-model", timeout).unwrap()
+fn client(endpoint: &str, timeout: Duration) -> ChatClient {
+    ChatClient::new(&Endpoint::parse(endpoint).unwrap(), "local-model", timeout).unwrap()
 }
 
 #[tokio::test]

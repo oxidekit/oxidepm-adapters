@@ -42,8 +42,8 @@ impl std::error::Error for ConfigError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum Kind {
-    #[serde(rename = "openai-compatible")]
-    OpenAiCompatible,
+    #[serde(rename = "chat-completions")]
+    ChatCompletions,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -61,7 +61,7 @@ impl Default for Provider {
     fn default() -> Self {
         Self {
             enabled: false,
-            kind: Kind::OpenAiCompatible,
+            kind: Kind::ChatCompletions,
             endpoint: DEFAULT_ENDPOINT.to_owned(),
             model: "local".to_owned(),
             timeout_secs: 30,

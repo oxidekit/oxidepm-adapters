@@ -83,7 +83,7 @@ for the same bundle costs nothing. A bundle with no items is never sent.
 ```toml
 [provider]
 enabled = false                      # explanations are off until this is true
-kind = "openai-compatible"           # the only kind
+kind = "chat-completions"           # the only kind
 endpoint = "http://127.0.0.1:8091/v1/chat/completions"
 model = "local"
 timeout_secs = 30                    # 1 to 120
@@ -103,7 +103,7 @@ is taken as the two loopback addresses without asking a resolver. The client sen
 traffic, never follows a redirect and reads at most 64 KiB of a reply. The host list is checked
 by the adapter, not enforced by the kernel.
 
-**Local model quick start.** Run any server that speaks the OpenAI chat completions protocol on
+**Local model quick start.** Run any server that speaks the chat completions protocol on
 this machine, for example a llama.cpp style server on `127.0.0.1:8091`:
 
 ```sh

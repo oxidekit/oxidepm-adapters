@@ -30,7 +30,7 @@ pub use model::{
 };
 pub use prompt::{request as build_request, user_message, SYSTEM_PROMPT};
 pub use provider::{
-    ModelReply, ModelRequest, OpenAiCompat, Provider, ProviderError, ScriptedProvider,
+    ChatClient, ModelReply, ModelRequest, Provider, ProviderError, ScriptedProvider,
     MAX_REPLY_CONTENT, MAX_RESPONSE_BYTES,
 };
 pub use store::BundleStore;
