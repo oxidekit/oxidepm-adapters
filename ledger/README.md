@@ -247,6 +247,95 @@ reports 0% for an empty roadmap.
   1 and the denominator by 7. The new value is `6/14`, or **43%**. The
   original rows retain all their progress.
 
+## Exports
+
+```sh
+oxidepm ledger export NAME --format json
+oxidepm ledger export NAME --format md --stage Build
+oxidepm ledger export NAME --format chat --colour emoji
+oxidepm ledger export NAME --format bar
+```
+
+- `json` provides the versioned [export schema](schemas/ledger-export.schema.json)
+  for programs and feeds. The CLI prints compact JSON on one line. If a single
+  row needs more than one stdout message, the CLI uses multiple JSON lines.
+  If a single field is too wide for that relay, use
+  `oxidepm --json ledger export NAME --format json` and read `result`.
+- `md` makes a Markdown table for a report. It includes the latest road jump
+  and marks stale rows.
+- `chat` gives one plain-text line per row, with ten progress dots.
+  `--colour emoji` uses green for finished steps on done rows, yellow for
+  other finished steps, and white for remaining steps.
+- `bar` emits one widget JSON object with `text`, `tooltip`, `class`, and
+  `percentage`. The class is `idle` with no rows, `crit` for a drop of at least
+  ten percentage points in the latest road jump less than 24 hours ago,
+  `warn` if any row is stale, or `ok`.
+
+All formats order rows by stage and then by row ID. `--stage STAGE` selects an
+exact stage name. The overall percent, latest jump, and widget class describe
+the whole ledger. Markdown, chat, and the widget tooltip show up to 60 rows
+and use `+N more rows` when space runs out. The tooltip fits in 1024 characters.
+These previews escape controls and shorten titles and public details to 100
+and 300 characters, including the ellipsis.
+
+A JSON page holds up to 100 rows and at most 192 KiB. The CLI can use smaller
+pages to fit the relay. If `next_after` is a row ID, pass it as `--after ROW_ID`
+with the same stage selection. A null cursor marks the last page. Use a ledger
+that stays unchanged for the duration of a full scan. With any format, the
+global `--json` flag puts the public JSON page in `result`.
+
+### Public fields
+
+- A page contains `schema_version` (1), `name`, `generated_at` (Unix
+  milliseconds), `road_version`, `percent`, `finished_rows`, `road_jump`,
+  `rows`, and `next_after`.
+- A road jump contains `before_percent`, `after_percent`, `reason`, and `at`
+  (Unix milliseconds). With no jump, `road_jump` is null.
+- Each row contains `id`, `title`, `group`, `stage`, `state`, `steps`,
+  `weight`, `depends_on` (row IDs), `detail_public`, `stale`, `evidence`, and
+  `live`. In JSON, public text fields retain their stored values. A stale row
+  has `since_days` (whole days since movement) and `after_days` (the threshold).
+  Other rows have a null `stale`. `live` is reserved and currently null.
+- Evidence contains `kind` and `ref`. A commit or decision reference is kept
+  if it is 1–64 characters from `A–Z`, `a–z`, `0–9`, `.`, `_`, `:`, or `-`.
+  Every other structured evidence reference is null.
+
+Exports omit `detail_private`, `locked`, `updated_by`, raw row timestamps
+and stale settings, feeder names, legacy evidence strings, evidence checksums
+and verification status, gate and manifest references, road approvers, and the
+ledger's archived rows and history.
+
+### Command widget
+
+For Waybar, add `custom/ledger` to a module list such as `modules-right` and
+merge this module into your configuration. [Waybar custom module](https://github.com/Alexays/Waybar/blob/master/man/waybar-custom.5.scd)
+
+```json
+{
+  "custom/ledger": {
+    "exec": "oxidepm ledger export NAME --format bar",
+    "return-type": "json",
+    "escape": true,
+    "interval": 60
+  }
+}
+```
+
+In the native Omarchy bar, add this object to a `bar.layout` array such as
+`bar.layout.right` in `~/.config/omarchy/shell.json`. [Omarchy command widgets](https://github.com/omacom/omarchy/blob/quattro/shell/plugins/bar/README.md)
+
+```json
+{
+  "id": "ledger",
+  "type": "command",
+  "exec": "oxidepm ledger export NAME --format bar",
+  "interval": 60
+}
+```
+
+A [systemd user timer](examples/export-timer.md) can publish a JSON page for
+the web view.
+
 ## Storage
 
 Each ledger lives at `$STATE/ledgers/<name>/`. Its directories and files are
