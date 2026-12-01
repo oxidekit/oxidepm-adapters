@@ -9,6 +9,7 @@ mod budget;
 mod build;
 mod config;
 mod endpoint;
+mod explain;
 mod fsutil;
 mod model;
 mod prompt;
@@ -20,6 +21,9 @@ pub use budget::{estimate_tokens, utc_day, Budget, Denied, Reservation, State as
 pub use build::{Builder, RawItem};
 pub use config::{Budget as BudgetConfig, Config, ConfigError, Kind, Provider as ProviderConfig};
 pub use endpoint::{Endpoint, EndpointError};
+pub use explain::{
+    explain, Explanation, ExplanationStore, Failure, Outcome, SkipReason, Stats, Tokens, LABEL,
+};
 pub use model::{
     Bundle, Error, Facts, Item, Machine, Severity, Transition, Verdict, Verdicts, MAX_BUNDLE_BYTES,
     MAX_EVIDENCE_IDS, MAX_FACTS, MAX_HISTORY, MAX_ITEMS, MAX_TOKEN, SCHEMA_VERSION,

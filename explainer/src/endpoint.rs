@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use url::{Host, Url};
+use url::Url;
 
 /// Why an endpoint was refused. The text never repeats the endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,16 +55,18 @@ impl Endpoint {
         }
         let port = url.port_or_known_default().ok_or(EndpointError::NoHost)?;
         let ips: Vec<IpAddr> = match url.host().ok_or(EndpointError::NoHost)? {
-            Host::Ipv4(ip) if ip.is_loopback() => vec![IpAddr::V4(ip)],
-            Host::Ipv6(ip) if ip == Ipv6Addr::LOCALHOST => vec![IpAddr::V6(ip)],
+            url::Host::Ipv4(ip) if ip.is_loopback() => vec![IpAddr::V4(ip)],
+            url::Host::Ipv6(ip) if ip == Ipv6Addr::LOCALHOST => vec![IpAddr::V6(ip)],
             // Exactly the name `localhost`; a trailing dot or any other name is remote.
-            Host::Domain("localhost") => {
+            url::Host::Domain("localhost") => {
                 vec![
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     IpAddr::V6(Ipv6Addr::LOCALHOST),
                 ]
             }
-            Host::Domain(_) | Host::Ipv4(_) | Host::Ipv6(_) => return Err(EndpointError::Remote),
+            url::Host::Domain(_) | url::Host::Ipv4(_) | url::Host::Ipv6(_) => {
+                return Err(EndpointError::Remote)
+            }
         };
         if !url.path().starts_with("/v1/") {
             return Err(EndpointError::Path);
