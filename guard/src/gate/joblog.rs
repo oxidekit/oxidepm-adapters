@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::{Outcome, Ticket, TicketState};
 
-/// Appends terminal changes to the job history. Use one writer per state directory.
+/// Appends finished attempts to the job history. Use one writer per state directory.
 #[derive(Debug)]
 pub struct JobLog {
     state_dir: PathBuf,
@@ -31,6 +31,12 @@ struct Record<'a> {
     exit_code: Option<i32>,
     outcome: Outcome,
     log_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt_log_paths: Option<Vec<Option<&'a str>>>,
 }
 
 impl JobLog {
@@ -73,6 +79,16 @@ impl JobLog {
             exit_code: ticket.exit_code,
             outcome,
             log_path: ticket.log_path.as_deref(),
+            job_id: ticket.job_id.as_deref(),
+            attempt: ticket.job_id.as_ref().map(|_| ticket.attempt),
+            attempt_log_paths: (outcome == Outcome::RetryCap).then(|| {
+                ticket
+                    .earlier_logs
+                    .iter()
+                    .chain(std::iter::once(&ticket.log_path))
+                    .map(Option::as_deref)
+                    .collect()
+            }),
         };
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');

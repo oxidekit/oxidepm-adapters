@@ -26,6 +26,8 @@ fn request(project: &str, weight: u32) -> Request {
         label: String::new(),
         log_path: None,
         lease_seconds: None,
+        retry: None,
+        mutex: None,
     }
 }
 

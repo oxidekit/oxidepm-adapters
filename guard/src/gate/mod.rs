@@ -4,15 +4,21 @@ mod fairness;
 mod joblog;
 mod lease;
 mod queue;
+mod retry;
 
 pub use joblog::JobLog;
 pub use queue::{Gate, QueuedTicket, Snapshot};
+pub use retry::RetryRelease;
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use chrono::{DateTime, Utc};
+use rustix::io::retry_on_intr;
+use rustix::rand::{getrandom, GetRandomFlags};
 use serde::{Deserialize, Serialize};
+
+use crate::config::RetryConfig;
 
 /// A queue entry and its lifecycle timestamps. Add new persisted fields with serde defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +42,23 @@ pub struct Ticket {
     /// Per-ticket lease override, persisted while the ticket waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_seconds: Option<i64>,
+    /// The first ticket ID stays with a job that has a retry policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default = "first_attempt")]
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry: Option<RetryConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier_logs: Vec<Option<String>>,
+}
+
+fn first_attempt() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +76,8 @@ pub enum Outcome {
     Failed,
     LeaseExpired,
     Cancelled,
+    RetryBackoff,
+    RetryCap,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +90,8 @@ pub struct Request {
     pub label: String,
     pub log_path: Option<String>,
     pub lease_seconds: Option<i64>,
+    pub retry: Option<String>,
+    pub mutex: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +102,7 @@ pub struct Submitted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Granted(Ticket),
-    /// Terminal record to append to the job log.
+    /// Finished attempt to append to the job log.
     Finished(Ticket),
     QueueReasonChanged {
         id: String,
@@ -124,3 +151,14 @@ impl fmt::Display for GateError {
 }
 
 impl std::error::Error for GateError {}
+
+fn random_u32() -> Result<u32, GateError> {
+    let mut random = [0; 4];
+    // Linux fills small requests from the initialized random source in one call.
+    let count = retry_on_intr(|| getrandom(&mut random, GetRandomFlags::empty()))
+        .map_err(|error| GateError::state(format!("could not get random bytes: {error}")))?;
+    if count != random.len() {
+        return Err(GateError::state("could not get random bytes"));
+    }
+    Ok(u32::from_be_bytes(random))
+}

@@ -26,6 +26,8 @@ fn request(project: &str) -> Request {
         label: "compile".to_owned(),
         log_path: Some("/unavailable/job.log".to_owned()),
         lease_seconds: None,
+        retry: None,
+        mutex: None,
     }
 }
 

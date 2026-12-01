@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use oxidepm_adapter_guard::gate::{Env, Gate, Request};
+use oxidepm_adapter_guard::gate::{Env, Gate, Request, RetryRelease};
 use oxidepm_adapter_guard::holds::HoldRule;
 use oxidepm_adapter_guard::ledger::{self, Report as LedgerReport};
 use oxidepm_adapter_guard::publish::{reason_token, PublicGate, PublicWaiter};
@@ -17,7 +17,7 @@ use crate::Guard;
 const LEDGER_USAGE: &str = "Usage: oxidepm guard ledger [--lane NAME] [--json] | --grant";
 const HOLD_USAGE: &str =
     "Usage: oxidepm guard hold add TAG --reason REASON --until RFC3339 | list | lift TAG";
-const GATE_USAGE: &str = "Usage: oxidepm guard gate acquire --project P --class C [--weight N] [--tag T]... [--lane L] [--label TEXT] [--log PATH] [--lease SECONDS]\n       oxidepm guard gate release ID [--exit CODE]\n       oxidepm guard gate renew ID --lease SECONDS\n       oxidepm guard gate cancel ID\n       oxidepm guard gate queue [--json]";
+const GATE_USAGE: &str = "Usage: oxidepm guard gate acquire --project P --class C [--weight N] [--tag T]... [--lane L] [--label TEXT] [--log PATH] [--lease SECONDS] [--retry NAME] [--mutex KEY]\n       oxidepm guard gate release ID [--exit CODE [--conflict [--next-log PATH]]]\n       oxidepm guard gate renew ID --lease SECONDS\n       oxidepm guard gate cancel ID\n       oxidepm guard gate queue [--json]";
 
 /// Run one `guard` verb call and shape its reply.
 pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> InvokeResult {
@@ -316,6 +316,11 @@ impl Guard {
 pub(crate) enum GateCommand {
     Acquire(Request),
     Release(String, Option<i32>),
+    ReleaseConflict {
+        id: String,
+        code: i32,
+        next_log: Option<String>,
+    },
     Renew(String, i64),
     Cancel(String),
     Queue,
@@ -334,6 +339,18 @@ impl GateCommand {
             ["release", id] => Self::Release((*id).into(), None),
             ["release", id, "--exit", code] => {
                 Self::Release((*id).into(), Some(number(code, "--exit")?))
+            }
+            ["release", id, "--exit", code, "--conflict", options @ ..] => {
+                let next_log = match options {
+                    [] => None,
+                    ["--next-log", path] => Some((*path).into()),
+                    _ => return Err(GATE_USAGE.into()),
+                };
+                Self::ReleaseConflict {
+                    id: (*id).into(),
+                    code: number(code, "--exit")?,
+                    next_log,
+                }
             }
             ["renew", id, "--lease", seconds] => {
                 Self::Renew((*id).into(), number(seconds, "--lease")?)
@@ -409,6 +426,23 @@ impl GateCommand {
                 .map_err(|error| error.to_string())?;
                 (0, format!("Released {id}.\n"), json!({"ticket": id}))
             }
+            Self::ReleaseConflict { id, code, next_log } => {
+                match gate
+                    .release_conflict(&id, code, next_log, now)
+                    .map_err(|error| error.to_string())?
+                {
+                    RetryRelease::Queued { id } => (
+                        0,
+                        format!("ticket={id} state=queued reason=retry_backoff\n"),
+                        json!({"ticket": id, "state": "queued", "reason": "retry_backoff"}),
+                    ),
+                    RetryRelease::Capped => (
+                        0,
+                        format!("ticket={id} state=done outcome=retry_cap\n"),
+                        json!({"ticket": id, "state": "done", "outcome": "retry_cap"}),
+                    ),
+                }
+            }
             Self::Renew(id, seconds) => {
                 let expires = gate
                     .renew(&id, seconds, now)
@@ -454,6 +488,8 @@ fn acquire_options(args: &[&str]) -> Result<Request, String> {
     let (mut project, mut class, mut weight, mut lane, mut label, mut log_path, mut lease_seconds) =
         (None, None, None, None, None, None, None);
     let mut tags = Vec::new();
+    let mut retry = None;
+    let mut mutex = None;
     for pair in args.chunks(2) {
         match pair {
             ["--project", value] if project.is_none() => project = Some((*value).into()),
@@ -466,6 +502,8 @@ fn acquire_options(args: &[&str]) -> Result<Request, String> {
             ["--lease", value] if lease_seconds.is_none() => {
                 lease_seconds = Some(number(value, "--lease")?);
             }
+            ["--retry", value] if retry.is_none() => retry = Some((*value).into()),
+            ["--mutex", value] if mutex.is_none() => mutex = Some((*value).into()),
             _ => return Err(GATE_USAGE.into()),
         }
     }
@@ -478,6 +516,8 @@ fn acquire_options(args: &[&str]) -> Result<Request, String> {
         label: label.unwrap_or_default(),
         log_path,
         lease_seconds,
+        retry,
+        mutex,
     })
 }
 

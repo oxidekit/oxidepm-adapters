@@ -8,15 +8,13 @@ use chrono::{DateTime, Utc};
 use oxidepm_adapter_proto::text::has_control;
 use oxidepm_core::fsutil::write_atomic;
 use oxidepm_core::validate::check_tag;
-use rustix::io::retry_on_intr;
-use rustix::rand::{getrandom, GetRandomFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{valid_tag, Config, GateConfig, MAX_GATE_LEASE_SECONDS};
+use crate::config::{valid_tag, Config, GateConfig, RetryConfig, MAX_GATE_LEASE_SECONDS};
 
 use super::{
-    fairness, lease, Change, Env, GateError, JobLog, Outcome, Request, Submitted, Ticket,
-    TicketState,
+    fairness, lease, random_u32, retry, Change, Env, GateError, JobLog, Outcome, Request,
+    RetryRelease, Submitted, Ticket, TicketState,
 };
 
 const STATE_FILE: &str = "gate.json";
@@ -27,6 +25,7 @@ const SEQUENCE_DIGITS: usize = 20;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gate {
     config: GateConfig,
+    retry: BTreeMap<String, RetryConfig>,
     ceilings: BTreeMap<String, u32>,
     next_seq: u64,
     queued: Vec<QueuedTicket>,
@@ -37,8 +36,20 @@ pub struct Gate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QueuedTicket {
     pub ticket: Ticket,
-    /// Current hold, freeze or configuration reason, evaluated on each tick.
+    /// Current reason this ticket cannot be granted, evaluated on each tick.
     pub reason: Option<String>,
+}
+
+impl QueuedTicket {
+    fn update_reason(&mut self, reason: Option<String>, changes: &mut Vec<Change>) {
+        if self.reason != reason {
+            self.reason = reason.clone();
+            changes.push(Change::QueueReasonChanged {
+                id: self.ticket.id.clone(),
+                reason,
+            });
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -125,6 +136,7 @@ impl Gate {
     pub fn new(config: &Config) -> Self {
         Self {
             config: config.gate.clone(),
+            retry: config.retry.clone(),
             ceilings: config
                 .slot_rules
                 .iter()
@@ -171,6 +183,15 @@ impl Gate {
                 format!("weight must be positive and at most the pool ceiling ({ceiling})"),
             ));
         }
+        let retry = request
+            .retry
+            .as_ref()
+            .map(|name| {
+                self.retry.get(name).copied().ok_or_else(|| {
+                    GateError::new("E_GUARD_GATE_RETRY", "retry policy is not configured")
+                })
+            })
+            .transpose()?;
         let mut ticket = Ticket {
             id: String::new(),
             seq: self.next_seq,
@@ -189,6 +210,12 @@ impl Gate {
             exit_code: None,
             outcome: None,
             lease_seconds: request.lease_seconds,
+            job_id: None,
+            attempt: 1,
+            not_before: None,
+            mutex: request.mutex,
+            retry,
+            earlier_logs: Vec::new(),
         };
         ticket.validate_details()?;
         if self.queued.len() >= self.config.max_queue as usize
@@ -208,7 +235,8 @@ impl Gate {
             .ok_or_else(|| GateError::new("E_GUARD_GATE_FULL", "ticket sequence exhausted"))?;
         ticket.id = new_id(ticket.seq)?;
         let id = ticket.id.clone();
-        let reason = queue_reason(&ticket, &self.ceilings, env);
+        ticket.job_id = retry.map(|_| id.clone());
+        let reason = queue_reason(&ticket, now, &self.ceilings, &self.busy_mutexes(), env);
         self.queued.push(QueuedTicket { ticket, reason });
         self.next_seq = next_seq;
         Ok(Submitted { id })
@@ -226,15 +254,10 @@ impl Gate {
                 Change::Finished(ticket) => Some(ticket.clone()),
                 _ => None,
             }));
+        let busy = self.busy_mutexes();
         for queued in &mut self.queued {
-            let reason = queue_reason(&queued.ticket, &self.ceilings, env);
-            if reason != queued.reason {
-                queued.reason = reason.clone();
-                changes.push(Change::QueueReasonChanged {
-                    id: queued.ticket.id.clone(),
-                    reason,
-                });
-            }
+            let reason = queue_reason(&queued.ticket, now, &self.ceilings, &busy, env);
+            queued.update_reason(reason, &mut changes);
         }
         if env.frozen || self.queued.is_empty() {
             return changes;
@@ -260,6 +283,7 @@ impl Gate {
             let mut ticket = self.queued.remove(index).ticket;
             let duration = ticket.lease_seconds.unwrap_or(self.config.lease_seconds);
             ticket.state = TicketState::Running;
+            ticket.not_before = None;
             ticket.granted_at = Some(now);
             ticket.lease_expires_at = Some(lease::deadline(now, duration));
 
@@ -269,6 +293,13 @@ impl Gate {
                 .expect("grant requires a slot pool") -= weight;
             *project_weight.entry(ticket.project.clone()).or_default() += weight;
             changes.push(Change::Granted(ticket.clone()));
+            if let Some(key) = &ticket.mutex {
+                for queued in &mut self.queued {
+                    if queued.reason.is_none() && queued.ticket.mutex.as_ref() == Some(key) {
+                        queued.update_reason(Some(mutex_reason(key)), &mut changes);
+                    }
+                }
+            }
             self.running.push(ticket);
         }
         changes
@@ -289,6 +320,74 @@ impl Gate {
         let change = self.running.remove(index).finish(now, exit_code, outcome);
         self.keep_finish(&change);
         Ok(change)
+    }
+
+    /// Finish one conflicting attempt and queue another if the job has tries left.
+    pub fn release_conflict(
+        &mut self,
+        id: &str,
+        exit_code: i32,
+        next_log: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<RetryRelease, GateError> {
+        let index = self.live_lease(id, now)?;
+        let current = &self.running[index];
+        let config = current.retry.ok_or_else(|| {
+            GateError::new(
+                "E_GUARD_GATE_RETRY",
+                "conflict release needs a retry policy",
+            )
+        })?;
+        if exit_code == 0 {
+            return Err(GateError::new(
+                "E_GUARD_GATE_RETRY",
+                "conflict release needs a nonzero exit code",
+            ));
+        }
+        validate_log_path(next_log.as_deref())?;
+        if i64::from(current.attempt) >= config.max_attempts {
+            let change = self
+                .running
+                .remove(index)
+                .finish(now, Some(exit_code), Outcome::RetryCap);
+            self.keep_finish(&change);
+            return Ok(RetryRelease::Capped);
+        }
+
+        let seq = self.next_seq;
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| GateError::new("E_GUARD_GATE_FULL", "ticket sequence exhausted"))?;
+        let delay = retry::backoff(config, current.attempt)?;
+        let mut next = current.clone();
+        next.id = new_id(seq)?;
+        next.seq = seq;
+        next.attempt += 1;
+        next.earlier_logs.push(current.log_path.clone());
+        if let Some(next_log) = next_log {
+            next.log_path = Some(next_log);
+        }
+        next.created_at = now;
+        next.not_before = Some(
+            now.checked_add_signed(delay)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC),
+        );
+        next.state = TicketState::Queued;
+        next.granted_at = None;
+        next.lease_expires_at = None;
+        let id = next.id.clone();
+
+        let change = self
+            .running
+            .remove(index)
+            .finish(now, Some(exit_code), Outcome::RetryBackoff);
+        self.keep_finish(&change);
+        self.queued.push(QueuedTicket {
+            ticket: next,
+            reason: Some("retry_backoff".to_owned()),
+        });
+        self.next_seq = next_seq;
+        Ok(RetryRelease::Queued { id })
     }
 
     /// Extend a live lease from the supplied time, subject to the grant's deadline cap.
@@ -328,6 +427,13 @@ impl Gate {
         if let Change::Finished(ticket) = change {
             self.pending_history.push_back(ticket.clone());
         }
+    }
+
+    fn busy_mutexes(&self) -> BTreeSet<String> {
+        self.running
+            .iter()
+            .filter_map(|ticket| ticket.mutex.clone())
+            .collect()
     }
 
     fn live_lease(&self, id: &str, now: DateTime<Utc>) -> Result<usize, GateError> {
@@ -387,10 +493,16 @@ impl Persisted<Ticket> {
             ));
         }
         let mut sequences = BTreeSet::new();
+        let mut mutexes = BTreeSet::new();
         for ticket in &persisted.tickets {
             if ticket.seq >= persisted.next_seq
                 || !sequences.insert(ticket.seq)
                 || !ticket.valid_state(false)
+                || (ticket.state == TicketState::Running
+                    && ticket
+                        .mutex
+                        .as_ref()
+                        .is_some_and(|key| !mutexes.insert(key)))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -419,15 +531,8 @@ impl Ticket {
             || self.weight == 0
             || check_tag(&self.class).is_err()
             || self.validate_details().is_err()
-        {
-            return false;
-        }
-        let Some((prefix, random)) = self.id.split_once('-') else {
-            return false;
-        };
-        if prefix != format!("t{:0SEQUENCE_DIGITS$}", self.seq)
-            || random.len() != 8
-            || !random.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || id_sequence(&self.id) != Some(self.seq)
+            || !self.valid_attempt()
         {
             return false;
         }
@@ -454,10 +559,44 @@ impl Ticket {
                 Some(Outcome::Cancelled) => no_lease && self.exit_code.is_none(),
                 Some(Outcome::LeaseExpired) => valid_lease && self.exit_code.is_none(),
                 Some(Outcome::Done) => valid_lease && matches!(self.exit_code, None | Some(0)),
-                Some(Outcome::Failed) => {
+                Some(Outcome::Failed | Outcome::RetryBackoff | Outcome::RetryCap) => {
                     valid_lease && self.exit_code.is_some_and(|code| code != 0)
                 }
                 None => false,
+            }
+    }
+
+    fn valid_attempt(&self) -> bool {
+        let Some(policy) = self.retry else {
+            return self.job_id.is_none()
+                && self.attempt == 1
+                && self.earlier_logs.is_empty()
+                && self.not_before.is_none()
+                && !matches!(
+                    self.outcome,
+                    Some(Outcome::RetryBackoff | Outcome::RetryCap)
+                );
+        };
+        let attempt = i64::from(self.attempt);
+        policy.validate().is_ok()
+            && (1..=policy.max_attempts).contains(&attempt)
+            && self.earlier_logs.len() + 1 == self.attempt as usize
+            && self
+                .earlier_logs
+                .iter()
+                .all(|path| validate_log_path(path.as_deref()).is_ok())
+            && self.job_id.as_deref().is_some_and(|id| {
+                if self.attempt == 1 {
+                    id == self.id
+                } else {
+                    id_sequence(id).is_some_and(|seq| seq != 0 && seq < self.seq)
+                }
+            })
+            && self.not_before.is_some() == (self.attempt > 1 && self.state == TicketState::Queued)
+            && match self.outcome {
+                Some(Outcome::RetryBackoff) => attempt < policy.max_attempts,
+                Some(Outcome::RetryCap) => attempt == policy.max_attempts,
+                _ => true,
             }
     }
 
@@ -478,14 +617,13 @@ impl Ticket {
                 "label must be at most 64 bytes without control characters",
             ));
         }
+        validate_log_path(self.log_path.as_deref())?;
         if self
-            .log_path
+            .mutex
             .as_ref()
-            .is_some_and(|path| path.len() > 512 || !Path::new(path).is_absolute())
+            .is_some_and(|key| check_tag(key).is_err())
         {
-            return Err(GateError::state(
-                "log path must be absolute and at most 512 bytes",
-            ));
+            return Err(GateError::state("mutex key must be a valid name"));
         }
         if let Some(seconds) = self.lease_seconds {
             lease::validate_duration(seconds)?;
@@ -495,6 +633,7 @@ impl Ticket {
 
     fn finish(mut self, now: DateTime<Utc>, exit_code: Option<i32>, outcome: Outcome) -> Change {
         self.state = TicketState::Done;
+        self.not_before = None;
         self.finished_at = Some(now);
         self.exit_code = exit_code;
         self.outcome = Some(outcome);
@@ -504,9 +643,14 @@ impl Ticket {
 
 fn queue_reason(
     ticket: &Ticket,
+    now: DateTime<Utc>,
     ceilings: &BTreeMap<String, u32>,
+    busy_mutexes: &BTreeSet<String>,
     env: &Env<'_>,
 ) -> Option<String> {
+    if ticket.not_before.is_some_and(|deadline| now < deadline) {
+        return Some("retry_backoff".to_owned());
+    }
     if let Some(reason) = (env.hold_reason)(ticket) {
         return Some(format!("held: {reason}"));
     }
@@ -516,20 +660,39 @@ fn queue_reason(
     match ceilings.get(&ticket.class) {
         None => Some("pool_unavailable".to_owned()),
         Some(&ceiling) if ticket.weight > ceiling => Some("weight_above_pool_ceiling".to_owned()),
-        Some(_) => None,
+        Some(_) => ticket
+            .mutex
+            .as_ref()
+            .filter(|key| busy_mutexes.contains(*key))
+            .map(|key| mutex_reason(key)),
     }
 }
 
-fn new_id(seq: u64) -> Result<String, GateError> {
-    let mut random = [0; 4];
-    // Linux fills small requests from the initialized random source in one call.
-    let count = retry_on_intr(|| getrandom(&mut random, GetRandomFlags::empty()))
-        .map_err(|error| GateError::state(format!("could not generate ticket ID: {error}")))?;
-    if count != random.len() {
-        return Err(GateError::state("could not generate ticket ID"));
+fn mutex_reason(key: &str) -> String {
+    format!("mutex_{key}_busy")
+}
+
+fn validate_log_path(path: Option<&str>) -> Result<(), GateError> {
+    if path.is_some_and(|path| path.len() > 512 || !Path::new(path).is_absolute()) {
+        return Err(GateError::state(
+            "log path must be absolute and at most 512 bytes",
+        ));
     }
-    Ok(format!(
-        "t{seq:0SEQUENCE_DIGITS$}-{:08x}",
-        u32::from_be_bytes(random)
-    ))
+    Ok(())
+}
+
+fn id_sequence(id: &str) -> Option<u64> {
+    let (sequence, random) = id.strip_prefix('t')?.split_once('-')?;
+    if sequence.len() != SEQUENCE_DIGITS
+        || !sequence.bytes().all(|byte| byte.is_ascii_digit())
+        || random.len() != 8
+        || !random.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    sequence.parse().ok()
+}
+
+fn new_id(seq: u64) -> Result<String, GateError> {
+    Ok(format!("t{seq:0SEQUENCE_DIGITS$}-{:08x}", random_u32()?))
 }
