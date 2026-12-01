@@ -20,12 +20,12 @@ pub struct Record<T> {
 }
 
 impl<T: Serialize> Record<T> {
-    pub(crate) fn new(entry: T) -> io::Result<Self> {
+    pub fn new(entry: T) -> io::Result<Self> {
         let sha256 = hash(&serde_json::to_vec(&entry)?);
         Ok(Self { entry, sha256 })
     }
 
-    pub(crate) fn line(&self) -> io::Result<Vec<u8>> {
+    pub fn line(&self) -> io::Result<Vec<u8>> {
         let mut line = serde_json::to_vec(self)?;
         line.push(b'\n');
         Ok(line)
@@ -42,7 +42,7 @@ impl<T: DeserializeOwned + Serialize> Record<T> {
     }
 }
 
-pub(crate) struct Journal<'a> {
+pub struct Journal<'a> {
     pub dir: &'a Path,
     pub file: &'static str,
     pub pending: &'static str,
@@ -136,6 +136,6 @@ impl Journal<'_> {
     }
 }
 
-pub(crate) fn hash(bytes: &[u8]) -> String {
+pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }

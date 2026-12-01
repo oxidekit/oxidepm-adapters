@@ -3,8 +3,8 @@
 pub mod decisions;
 mod deps;
 pub mod evidence;
-mod files;
-mod journal;
+pub mod files;
+pub mod journal;
 pub mod lint;
 mod lock;
 pub mod roads;
