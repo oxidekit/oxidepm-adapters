@@ -5,12 +5,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_proto::messages::LogLine;
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
+use crate::config::OutputConfig;
 use crate::delta::{Alert, Engine, Feedback, Policy, Transition};
+use crate::out::{self, Outputs};
 use crate::rules::{clean_with_limit, Options};
 
 const SEGMENT_BYTES: u64 = 64 * 1024;
@@ -121,6 +124,7 @@ pub struct Store {
     checkpoint: Checkpoint,
     ledger: Ledger,
     write_state: WriteState,
+    outputs: Outputs,
 }
 
 enum WriteState {
@@ -131,6 +135,17 @@ enum WriteState {
 
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Self> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        Self::open_with_outputs(
+            dir,
+            OutputConfig::default(),
+            now.as_millis().try_into().unwrap_or(u64::MAX),
+        )
+    }
+
+    pub fn open_with_outputs(dir: &Path, config: OutputConfig, now: u64) -> io::Result<Self> {
         let mut checkpoint = load_checkpoint(dir)?;
         let mut ledger = Ledger::open(dir, true)?;
         if ledger.last_sequence() > checkpoint.sequence {
@@ -138,11 +153,14 @@ impl Store {
         }
         ledger.flush(dir, &checkpoint.pending)?;
         checkpoint.finish_feedback(dir)?;
+        let mut outputs = Outputs::new(config);
+        outputs.emit(dir, &checkpoint.engine, now);
         Ok(Self {
             dir: dir.to_path_buf(),
             checkpoint,
             ledger,
             write_state: WriteState::Ready,
+            outputs,
         })
     }
 
@@ -152,6 +170,7 @@ impl Store {
             checkpoint: load_checkpoint(dir)?,
             ledger: Ledger::open(dir, false)?,
             write_state: WriteState::Preview,
+            outputs: Outputs::new(OutputConfig::default()),
         })
     }
 
@@ -161,6 +180,14 @@ impl Store {
 
     pub fn records(&self) -> &[Record] {
         &self.ledger.records
+    }
+
+    pub fn bar(&self) -> io::Result<serde_json::Value> {
+        out::read_bar(&self.dir)
+    }
+
+    pub fn output_errors(&self) -> u64 {
+        self.outputs.errors()
     }
 
     pub fn stats(&self) -> &BTreeMap<String, RuleStats> {
@@ -320,6 +347,7 @@ impl Store {
         checkpoint.finish_feedback(&self.dir)?;
         self.checkpoint = checkpoint;
         self.write_state = WriteState::Ready;
+        self.outputs.emit(&self.dir, &self.checkpoint.engine, now);
         Ok(())
     }
 }

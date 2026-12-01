@@ -8,13 +8,14 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 const USAGE: &str =
-    "usage: oxidepm sentinel status | items | sent | stats | resolve ID [NOTE...] | wrong ID [NOTE...]";
+    "usage: oxidepm sentinel status | items | sent | stats | bar | resolve ID [NOTE...] | wrong ID [NOTE...]";
 
 pub enum Command {
     Status,
     Items,
     Sent,
     Stats,
+    Bar,
     Feedback {
         id: String,
         state: Feedback,
@@ -48,6 +49,7 @@ impl Command {
             [op] if op == "items" => Ok(Self::Items),
             [op] if op == "sent" => Ok(Self::Sent),
             [op] if op == "stats" => Ok(Self::Stats),
+            [op] if op == "bar" => Ok(Self::Bar),
             [op, id, note @ ..] if op == "resolve" || op == "wrong" => Ok(Self::Feedback {
                 id: id.clone(),
                 state: if op == "resolve" {
@@ -80,16 +82,24 @@ impl Command {
                     .count();
                 Reply::ok(
                     format!(
-                        "Daemon status: {} (polls every {interval}s)\nOpen items: {open}\nLedger entries: {} (would publish)\n",
+                        "Daemon status: {} (polls every {interval}s)\nOpen items: {open}\nLedger entries: {} (would publish)\nOutput errors: {}\n",
                         source.as_str(),
                         store.records().len(),
+                        store.output_errors(),
                     ),
                     json!({
                         "source": source, "poll_interval_secs": interval, "open_items": open,
-                        "ledger_entries": store.records().len(), "disposition": "would_publish"
+                        "ledger_entries": store.records().len(), "disposition": "would_publish",
+                        "output_errors": store.output_errors()
                     }),
                 )
             }
+            Self::Bar => match store.bar() {
+                Ok(doc) => Reply::ok(format!("{doc}\n"), doc),
+                Err(error) => {
+                    Reply::error(1, &format!("Could not read the Sentinel feed: {error}"))
+                }
+            },
             Self::Items => {
                 let items: Vec<_> = store
                     .engine()
@@ -286,8 +296,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quiet_bar_prints_ok_and_class_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let command = Command::parse(vec!["bar".into()]).ok().unwrap();
+        let reply = command
+            .run(
+                &mut store,
+                Source::Ready,
+                60,
+                0,
+                Config::default().policy(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(reply.code, 0);
+        assert_eq!(reply.text.lines().count(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply.text).unwrap(),
+            reply.data
+        );
+        assert_eq!(reply.data["text"], "ok");
+        assert_eq!(reply.data["class"], "ok");
+        assert_eq!(reply.data["items"], json!([]));
+    }
+
+    #[test]
     fn usage_lists_stats_and_optional_feedback_notes() {
-        let usage = "usage: oxidepm sentinel status | items | sent | stats | resolve ID [NOTE...] | wrong ID [NOTE...]";
+        let usage = "usage: oxidepm sentinel status | items | sent | stats | bar | resolve ID [NOTE...] | wrong ID [NOTE...]";
         for invalid in [vec!["wrong".into()], vec!["stats".into(), "extra".into()]] {
             let reply = Command::parse(invalid).err().unwrap();
             assert_eq!(reply.code, 2);

@@ -187,7 +187,7 @@ async fn run(
     let mut log_actions = JoinSet::<(LogMatch, String)>::new();
     let mut hold_pending = BTreeSet::new();
     let mut queued_actions = VecDeque::<LogMatch>::new();
-    let mut store = Store::open(path)?;
+    let mut store = Store::open_with_outputs(path, config.outputs, now_ms())?;
     let policy = config.policy();
     let mut source = Source::Waiting;
     let mut tick = tokio::time::interval(Duration::from_secs(u64::from(config.poll_interval_secs)));

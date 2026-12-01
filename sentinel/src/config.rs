@@ -18,6 +18,7 @@ pub struct Config {
     pub wrong_suppress_secs: u32,
     pub wrong_lowers_severity: bool,
     pub rules: Rules,
+    pub outputs: OutputConfig,
     pub log_rules: Vec<RuleConfig>,
     pub log_pack: BTreeMap<PackRule, PackConfig>,
     pub login_breaker: Option<BreakerConfig>,
@@ -33,6 +34,7 @@ impl Default for Config {
             wrong_suppress_secs: 86_400,
             wrong_lowers_severity: true,
             rules: Rules::default(),
+            outputs: OutputConfig::default(),
             log_rules: Vec::new(),
             log_pack: BTreeMap::new(),
             login_breaker: None,
@@ -107,6 +109,7 @@ impl Config {
             ));
         }
         config.rules.disk.validate()?;
+        config.outputs.validate()?;
         Ok(config)
     }
 
@@ -118,6 +121,46 @@ impl Config {
             wrong_suppress_ms: u64::from(self.wrong_suppress_secs) * 1_000,
             wrong_lowers_severity: self.wrong_lowers_severity,
         }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutputConfig {
+    pub spool_keep: usize,
+    pub spool_rate_per_kind_per_min: usize,
+    pub bar_top_items: usize,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            spool_keep: 512,
+            spool_rate_per_kind_per_min: 6,
+            bar_top_items: 5,
+        }
+    }
+}
+
+impl OutputConfig {
+    fn validate(self) -> io::Result<()> {
+        for (name, value, min, max) in [
+            ("spool_keep", self.spool_keep, 16, 4096),
+            (
+                "spool_rate_per_kind_per_min",
+                self.spool_rate_per_kind_per_min,
+                1,
+                60,
+            ),
+            ("bar_top_items", self.bar_top_items, 1, 20),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(io::Error::other(format!(
+                    "outputs.{name} must be between {min} and {max}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
