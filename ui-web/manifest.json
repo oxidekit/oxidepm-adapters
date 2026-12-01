@@ -19,7 +19,7 @@
         "writes": true,
         "dry_run": false,
         "max_runtime_secs": 30,
-        "args_summary": "[status] | new-key"
+        "args_summary": "[status] | new-key | lanes"
       }
     ]
   },

@@ -177,6 +177,18 @@ struct Snapshot {
 }
 
 impl Document {
+    pub fn text_lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.lanes.iter().map(|lane| {
+            format!(
+                "{}  {}  {}  {}\n",
+                lane.name,
+                lane.state,
+                lane.agent.as_deref().unwrap_or("-"),
+                lane.wait_reason.as_deref().unwrap_or("-"),
+            )
+        })
+    }
+
     pub fn load(
         apps: &Value,
         snapshots: &Value,

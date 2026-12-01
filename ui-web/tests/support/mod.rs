@@ -80,6 +80,7 @@ fn core_bins() -> &'static CoreBins {
                 "-p",
                 "oxidepm-sandbox",
                 "--offline",
+                "--locked",
                 "--quiet",
             ])
             .current_dir(&core)
@@ -219,6 +220,10 @@ impl Env {
         let child = Command::new(&bins.daemon)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .envs(
+                std::env::var_os("OXIDEPM_TEST_LANDLOCK_ABI")
+                    .map(|abi| ("OXIDEPM_TEST_LANDLOCK_ABI", abi)),
+            )
             .envs(daemon_env.iter().copied())
             .env("OXIDEPM_HOME", &home)
             .env("HOME", &home)
@@ -453,10 +458,7 @@ impl Env {
         }
         pids
     }
-}
-
-impl Drop for Env {
-    fn drop(&mut self) {
+    pub fn shutdown(&mut self) {
         if self.daemon.is_some() {
             self.delete_all();
         }
@@ -475,6 +477,12 @@ impl Drop for Env {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

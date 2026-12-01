@@ -1,5 +1,5 @@
 //! The adapter as a service: it listens for HTTP, forwards the daemon's lifecycle events to the
-//! WebSocket clients, and offers one verb, `web`, that says where it listens and prints the key.
+//! WebSocket clients, and offers one verb, `web`, for listener settings and lane status.
 //!
 //! The key is made the first time the adapter starts (no `config.toml` yet), written with mode
 //! 0600, and printed once, by `oxidepm web`; after that the verb only says where the key is kept.
@@ -14,9 +14,10 @@ use async_trait::async_trait;
 use oxidepm_adapter_proto::messages::{
     EventParams, Grant, InitializeParams, InvokeParams, InvokeResult,
 };
-use oxidepm_adapter_proto::{HostLevel, HostScope};
+use oxidepm_adapter_proto::{HostLevel, HostScope, Limits};
 use oxidepm_adapter_sdk::{Host, Output, Service};
 use oxidepm_core::fsutil::write_atomic;
+use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -195,6 +196,48 @@ impl Web {
         text
     }
 
+    async fn show_lanes(&self, out: &Output) -> Result<Value, String> {
+        let shared = {
+            let inner = self.lock();
+            inner
+                .running
+                .as_ref()
+                .map(|r| r.shared.clone())
+                .ok_or_else(|| {
+                    inner
+                        .problem
+                        .clone()
+                        .unwrap_or_else(|| "the web adapter is starting".to_string())
+                })?
+        };
+        let document = shared.lanes().await.map_err(|error| match error.code {
+            Some(code) => format!("{code}: {}", error.message),
+            None => error.message,
+        })?;
+        // The CLI consumes the structured result in JSON mode and stdout in text mode.
+        let result = serde_json::to_value(&document).map_err(|e| e.to_string())?;
+        let encoded = serde_json::to_vec(&result).map_err(|e| e.to_string())?;
+        // Leave room for the invocation reply's protocol envelope.
+        if encoded.len() > Limits::PROTOCOL_1.max_line - 1024 {
+            return Err(
+                "the lane document is too large for the command; read GET /api/lanes".to_string(),
+            );
+        }
+
+        // The relay adds a newline to each chunk, so split between complete lines.
+        let mut chunk = String::new();
+        for line in document.text_lines() {
+            if chunk.len() + line.len() > 32 * 1024 {
+                out.stdout(std::mem::take(&mut chunk));
+            }
+            chunk.push_str(&line);
+        }
+        if !chunk.is_empty() {
+            out.stdout(chunk);
+        }
+        Ok(result)
+    }
+
     fn new_key(&self) -> Result<String, String> {
         let _rotation = self.rotation.lock().unwrap_or_else(|p| p.into_inner());
         let path = self.config_path();
@@ -326,8 +369,21 @@ impl Service for Web {
                     }
                 }
             },
+            ["lanes"] => match self.show_lanes(&out).await {
+                Ok(result) => InvokeResult {
+                    exit_code: 0,
+                    result: Some(result),
+                },
+                Err(why) => {
+                    out.stderr(format!("ui-web: {why}\n"));
+                    InvokeResult {
+                        exit_code: 1,
+                        result: Some(json!({ "error": why })),
+                    }
+                }
+            },
             _ => {
-                out.stderr("usage: oxidepm web [status | new-key]\n".to_string());
+                out.stderr("usage: oxidepm web [status | new-key | lanes [--json]]\n".to_string());
                 InvokeResult {
                     exit_code: 2,
                     result: None,
