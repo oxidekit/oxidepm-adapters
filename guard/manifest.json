@@ -27,7 +27,7 @@
     "events": ["lifecycle"],
     "network": {"mode": "none"},
     "fs": {
-      "read": ["$STATE", "/proc/loadavg", "/proc/meminfo", "/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io"],
+      "read": ["$STATE", "/proc/loadavg", "/proc/meminfo", "/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io", "/sys/fs/btrfs", "/sys/devices"],
       "write": ["$STATE"]
     },
     "spawn": {"mode": "none"},
