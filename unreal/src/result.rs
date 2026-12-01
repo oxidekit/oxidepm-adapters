@@ -1,9 +1,9 @@
-//! The JSON result of one run: `{ok, exit_code, wall_s, log, key_lines, engine_version}` and a
-//! few fields that say how it ended.
+//! The JSON result of one run, including its log path, key lines and parsed report.
 //!
 //! Output lines are data. Key lines are cut short, stripped of control characters and capped in
 //! number, so a program cannot flood the result or smuggle terminal escapes into it.
 
+use oxidepm_adapter_unreal::parse::LogReport;
 use serde::Serialize;
 
 /// How many key lines a result keeps.
@@ -20,6 +20,7 @@ pub struct RunResult {
     /// The log of the run (everything the program printed).
     pub log: String,
     pub key_lines: Vec<String>,
+    pub parsed: LogReport,
     /// `major.minor.patch` as the engine's own version file says, or the version the packaged
     /// game printed; `null` when it is not known.
     pub engine_version: Option<String>,
@@ -132,6 +133,7 @@ mod tests {
             wall_s: 1.5,
             log: "/w/logs/a.log".into(),
             key_lines: vec!["Result: Succeeded".into()],
+            parsed: LogReport::default(),
             engine_version: Some("5.5.0".into()),
             kind: "ubt".into(),
             timed_out: false,
@@ -146,6 +148,7 @@ mod tests {
             "wall_s",
             "log",
             "key_lines",
+            "parsed",
             "engine_version",
         ] {
             assert!(value.get(key).is_some(), "{key}");

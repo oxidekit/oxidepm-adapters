@@ -3,8 +3,10 @@
 //! `unreal` runtime has the daemon run them.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use oxidepm_runtime_testkit::{wait_for, Adapter, Env};
@@ -222,6 +224,76 @@ fn a_failing_program_gives_a_failed_result_and_exit_code_one() {
             || run.stdout.contains("ERROR: Cook failed"),
         "{}",
         run.all()
+    );
+}
+
+#[test]
+fn a_conflicting_build_has_a_parsed_conflict_in_the_command_reply() {
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("SampleGame.uproject"), "{}").unwrap();
+    let project_path = project.path().canonicalize().unwrap();
+    let engine = Engine::new(
+        Some(project_path.join("args.log")),
+        "conflict",
+        "",
+        "echo 'Result: Succeeded'",
+    );
+    let version = env!("CARGO_PKG_VERSION");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxidepm-unreal"))
+        .current_dir(&project_path)
+        .env("OXIDEPM_ADAPTER_PROTOCOLS", "1")
+        .env("OXIDEPM_HOME", &project_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    for request in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocols": [1],
+                "host": { "name": "oxidepmd", "version": version },
+                "adapter": { "name": "unreal", "version": version },
+                "kind": "service",
+                "grant": { "level": "read", "scope": "opted-in" },
+                "paths": { "state": project_path },
+                "limits": { "max_line": 262144, "max_in_flight": 32, "event_queue": 1024 }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "command.invoke",
+            "params": {
+                "verb": "unreal",
+                "argv": ["ubt", "--engine", engine.engine(), "--project", "SampleGame.uproject"],
+                "cwd": project_path,
+                "actor": { "class": "local", "label": "test" }
+            }
+        }),
+    ] {
+        writeln!(input, "{request}").unwrap();
+    }
+    let reply = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .find(|frame| frame["id"] == 2);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    let reply = reply.expect("command response");
+    assert_eq!(reply["result"]["exit_code"], 1, "{reply}");
+    let result = &reply["result"]["result"];
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["exit_code"], 10);
+    assert_eq!(result["parsed"]["conflicting_instance"], true);
+    assert_eq!(result["parsed"]["result_code"], "succeeded");
+    assert_eq!(
+        result["parsed"]["mutex_hash"],
+        "0123456789abcdef0123456789abcdef01234567"
     );
 }
 

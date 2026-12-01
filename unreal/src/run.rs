@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use oxidepm_adapter_unreal::parse::Parser;
 use serde_json::Value;
 
 use crate::flags::{flags_for, Kind, Values};
@@ -254,6 +255,7 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
         wall_s: 0.0,
         log: prepared.log.display().to_string(),
         key_lines: Vec::new(),
+        parsed: Default::default(),
         engine_version: prepared.engine_version.clone(),
         kind: req.kind.name().to_string(),
         timed_out: false,
@@ -302,6 +304,7 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
     })?;
     let reader_thread = std::thread::spawn(move || {
         let mut scan = Scan::default();
+        let mut parser = Parser::default();
         let mut written = 0u64;
         let mut reader = BufReader::new(reader);
         let mut buf = Vec::new();
@@ -314,11 +317,12 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
                         let _ = log.write_all(&buf);
                         written += n as u64;
                     }
+                    parser.line_bytes(&buf);
                     scan.line(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']));
                 }
             }
         }
-        scan
+        (scan, parser.finish())
     });
 
     let deadline = started + req.timeout;
@@ -341,7 +345,7 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
     // Whatever the program left behind in its group goes with it, and closes the pipe.
     kill_group(pid);
     let wall_s = started.elapsed().as_secs_f64();
-    let scan = reader_thread.join().unwrap_or_default();
+    let (scan, parsed) = reader_thread.join().unwrap_or_default();
 
     let exit_code = status.and_then(|s| s.code());
     let mut result = base;
@@ -350,6 +354,7 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
     result.wall_s = (wall_s * 1000.0).round() / 1000.0;
     result.timed_out = timed_out;
     result.key_lines = scan.key_lines;
+    result.parsed = parsed;
     if result.engine_version.is_none() {
         result.engine_version = scan.engine_version;
     }
