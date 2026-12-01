@@ -1,3 +1,4 @@
+# Asks first-time contributors to sign CLA.md before a pull request can merge.
 name: CLA
 
 on:
