@@ -10,15 +10,19 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rustix::fs::{
-    open, openat, openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags,
+    open, openat, openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat,
 };
 
 use super::btrfs_du::{self, Cursor, Totals, MAX_TRACKED_EXTENTS};
 use super::cache::{Accuracy, Figure, Reach};
+use super::protect::Protection;
+
+const MAX_PROTECTED_HITS: usize = 64;
 
 /// Work allowed in one step. Each directory entry, file open and extent read costs one operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +39,8 @@ pub enum Step {
 }
 
 struct Root {
+    path: PathBuf,
+    canonical: Option<PathBuf>,
     fd: OwnedFd,
     dev: u64,
     btrfs: bool,
@@ -74,16 +80,43 @@ pub struct LaneScan {
     totals: Totals,
     linked: HashSet<(u64, u64)>,
     extents: HashSet<u64>,
+    protection: Arc<Protection>,
+    protected_hits: Vec<String>,
+    newest_modified: Option<DateTime<Utc>>,
 }
 
 impl LaneScan {
     /// Open the roots. A root that cannot be opened is recorded and left out.
     pub fn start(roots: &[PathBuf]) -> Self {
+        Self::with_protection(roots, Arc::default())
+    }
+
+    pub fn with_protection(roots: &[PathBuf], protection: Arc<Protection>) -> Self {
         let mut opened = Vec::new();
         let mut unreachable = Vec::new();
+        let mut protected_hits = Vec::new();
+        let mut newest_modified = None;
         for path in roots {
-            match open_root(path) {
-                Ok(root) => opened.push(root),
+            let opened_root = open_root(path);
+            let root_id = || {
+                opened_root
+                    .as_ref()
+                    .ok()
+                    .map(|(_, stat)| (stat.st_dev, stat.st_ino))
+            };
+            if protected_hits.len() < MAX_PROTECTED_HITS
+                && protection.check_with_id(path, root_id).is_some()
+            {
+                protected_hits.push(".".to_owned());
+            }
+            match opened_root {
+                Ok((mut root, stat)) => {
+                    newest_modified = newest_modified.max(modified(&stat));
+                    if !protection.is_empty() {
+                        root.canonical = std::fs::canonicalize(path).ok().filter(|p| p != path);
+                    }
+                    opened.push(root);
+                }
                 Err(reason) => unreachable.push((path.clone(), reason)),
             }
         }
@@ -101,6 +134,9 @@ impl LaneScan {
             totals: Totals::default(),
             linked: HashSet::new(),
             extents: HashSet::new(),
+            protection,
+            protected_hits,
+            newest_modified,
         }
     }
 
@@ -204,13 +240,27 @@ impl LaneScan {
             return;
         };
         let root = &self.roots[dir.root];
+        self.newest_modified = self.newest_modified.max(modified(&stat));
+        let name_path = Path::new(OsStr::from_bytes(bytes));
+        if self.protected_hits.len() < MAX_PROTECTED_HITS && !self.protection.is_empty() {
+            let rel = dir.rel.join(name_path);
+            let id = (stat.st_dev, stat.st_ino);
+            if self.protection.is_protected(&root.path.join(&rel), id)
+                || root
+                    .canonical
+                    .as_ref()
+                    .is_some_and(|path| self.protection.is_protected(&path.join(&rel), id))
+            {
+                self.protected_hits.push(rel.to_string_lossy().into_owned());
+            }
+        }
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
                 if stat.st_dev != root.dev {
                     self.counts.skipped_mounts += 1;
                 } else {
                     self.counts.directories += 1;
-                    let child = dir.rel.join(OsStr::from_bytes(bytes));
+                    let child = dir.rel.join(name_path);
                     self.pending.push((dir.root, child));
                 }
             }
@@ -338,11 +388,17 @@ impl LaneScan {
             unreadable_entries: counts.unreadable,
             filesystem: filesystem.to_owned(),
             notes,
+            protected_hits: std::mem::take(&mut self.protected_hits),
+            newest_modified: self.newest_modified,
         }
     }
 }
 
-fn open_root(path: &Path) -> Result<Root, String> {
+fn modified(stat: &Stat) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(stat.st_mtime, stat.st_mtime_nsec as u32)
+}
+
+fn open_root(path: &Path) -> Result<(Root, Stat), String> {
     let fd = open(
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -362,9 +418,14 @@ fn open_root(path: &Path) -> Result<Root, String> {
     })?;
     let stat = rustix::fs::fstat(&fd).map_err(|error| format!("could not be read: {error}"))?;
     let btrfs = btrfs_du::is_btrfs(fd.as_fd());
-    Ok(Root {
-        fd,
-        dev: stat.st_dev,
-        btrfs,
-    })
+    Ok((
+        Root {
+            path: path.to_owned(),
+            canonical: None,
+            fd,
+            dev: stat.st_dev,
+            btrfs,
+        },
+        stat,
+    ))
 }

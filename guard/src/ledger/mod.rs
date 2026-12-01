@@ -6,11 +6,13 @@
 
 pub mod btrfs_du;
 pub mod cache;
+pub mod protect;
 pub mod scan;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -18,12 +20,14 @@ use serde::Serialize;
 
 use crate::config::LedgerConfig;
 use cache::{Cache, CachedLane, Figure};
+use protect::Protection;
 use scan::{Budget, LaneScan, Step};
 
 struct Lane {
     roots: Vec<PathBuf>,
     scan: Option<LaneScan>,
     figure: Option<Figure>,
+    rescan_required: bool,
     due: Instant,
 }
 
@@ -57,11 +61,21 @@ pub struct Ledger {
     budget: Budget,
     rescan: Duration,
     cache: Cache,
+    protection: Arc<Protection>,
 }
 
 impl Ledger {
     /// Create the ledger for the configured lanes, reusing cached figures whose roots match.
     pub fn open(dir: &Path, config: &LedgerConfig, now: Instant) -> Self {
+        Self::open_with_protection(dir, config, Arc::default(), now)
+    }
+
+    pub fn open_with_protection(
+        dir: &Path,
+        config: &LedgerConfig,
+        protection: Arc<Protection>,
+        now: Instant,
+    ) -> Self {
         let mut cache = Cache::load(dir);
         cache.lanes.retain(|name, cached| {
             config
@@ -69,18 +83,19 @@ impl Ledger {
                 .get(name)
                 .is_some_and(|lane| lane.roots == cached.roots)
         });
+        let same_protection = cache.protection.as_ref() == Some(protection.as_ref());
         let rescan = Duration::from_secs(u64::from(config.rescan_interval_seconds));
         let mut lanes = BTreeMap::new();
         for (name, lane) in &config.lanes {
             let figure = cache.lanes.get(name).map(|cached| cached.figure.clone());
             let due = match &figure {
-                Some(figure) => {
+                Some(figure) if same_protection => {
                     let age = (Utc::now() - figure.scanned_at)
                         .to_std()
                         .unwrap_or(Duration::ZERO);
                     now + rescan.saturating_sub(age)
                 }
-                None => now,
+                _ => now,
             };
             lanes.insert(
                 name.clone(),
@@ -88,10 +103,15 @@ impl Ledger {
                     roots: lane.roots.clone(),
                     scan: None,
                     figure,
+                    rescan_required: !same_protection && cache.lanes.contains_key(name),
                     due,
                 },
             );
         }
+        if !same_protection {
+            cache.lanes.clear();
+        }
+        cache.protection = Some(protection.as_ref().clone());
         Self {
             dir: dir.to_owned(),
             order: lanes.keys().cloned().collect(),
@@ -103,6 +123,7 @@ impl Ledger {
             },
             rescan,
             cache,
+            protection,
         }
     }
 
@@ -117,7 +138,10 @@ impl Ledger {
                 if now < lane.due {
                     continue;
                 }
-                lane.scan = Some(LaneScan::start(&lane.roots));
+                lane.scan = Some(LaneScan::with_protection(
+                    &lane.roots,
+                    self.protection.clone(),
+                ));
             }
             self.cursor = index + 1;
             let step = lane.scan.as_mut().expect("scan started").step(self.budget);
@@ -129,6 +153,7 @@ impl Ledger {
                 },
                 Step::Done { ops, figure } => {
                     lane.scan = None;
+                    lane.rescan_required = false;
                     lane.due = now + self.rescan;
                     lane.figure = Some((*figure).clone());
                     self.cache.lanes.insert(
@@ -162,7 +187,7 @@ impl Ledger {
                         name.clone(),
                         LaneReport {
                             roots: lane.roots.clone(),
-                            scanning: lane.scan.is_some(),
+                            scanning: lane.scan.is_some() || lane.rescan_required,
                             figure: lane.figure.clone(),
                         },
                     )

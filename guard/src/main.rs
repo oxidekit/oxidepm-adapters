@@ -13,6 +13,7 @@ use gate_service::{GateService, Machine};
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::Evaluator;
 use oxidepm_adapter_guard::gate::Gate;
+use oxidepm_adapter_guard::ledger::protect::Protection;
 use oxidepm_adapter_guard::ledger::{self, Ledger, Report as LedgerReport};
 use oxidepm_adapter_guard::sample::ProcSampler;
 use oxidepm_adapter_guard::state::State;
@@ -126,12 +127,17 @@ async fn main() {
         let state = State::read(state_dir)
             .unwrap_or_else(|error| refuse(format_args!("state.json: {error}")));
         let ledger_config = std::mem::take(&mut config.ledger);
+        let protection = Arc::new(Protection::new(
+            &config.protected_paths,
+            &config.protected_names,
+        ));
         let ledger_roots: Vec<String> = ledger_config
             .roots()
             .iter()
             .map(|root| root.display().to_string())
             .collect();
-        let ledger = Ledger::open(state_dir, &ledger_config, Instant::now());
+        let ledger =
+            Ledger::open_with_protection(state_dir, &ledger_config, protection, Instant::now());
         let (ledger_report, ledger_status) = watch::channel(ledger.report());
         let (ledger_stop, ledger_stopped) = mpsc::channel();
         let ledger_period = Duration::from_secs(u64::from(ledger_config.tick_seconds));

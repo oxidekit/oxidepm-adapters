@@ -9,6 +9,8 @@ use chrono::{DateTime, Utc};
 use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
 
+use super::protect::Protection;
+
 const CACHE_FILE: &str = "ledger.json";
 const SCHEMA_VERSION: u64 = 1;
 
@@ -51,6 +53,10 @@ pub struct Figure {
     pub unreadable_entries: u64,
     pub filesystem: String,
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub protected_hits: Vec<String>,
+    #[serde(default)]
+    pub newest_modified: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +68,8 @@ pub struct CachedLane {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cache {
     schema_version: u64,
+    #[serde(default)]
+    pub(super) protection: Option<Protection>,
     pub lanes: BTreeMap<String, CachedLane>,
 }
 
@@ -84,6 +92,7 @@ impl Cache {
     pub fn empty() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            protection: None,
             lanes: BTreeMap::new(),
         }
     }

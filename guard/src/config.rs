@@ -23,6 +23,7 @@ pub struct Config {
     pub tags: BTreeMap<String, Vec<String>>,
     pub slot_rules: BTreeMap<String, SlotRule>,
     pub protected_paths: Vec<PathBuf>,
+    pub protected_names: Vec<String>,
     pub ledger: LedgerConfig,
     pub gate: GateConfig,
     pub retry: BTreeMap<String, RetryConfig>,
@@ -40,6 +41,7 @@ impl Default for Config {
             tags: BTreeMap::new(),
             slot_rules: BTreeMap::new(),
             protected_paths: Vec::new(),
+            protected_names: Vec::new(),
             ledger: LedgerConfig::default(),
             gate: GateConfig::default(),
             retry: BTreeMap::new(),
@@ -336,6 +338,19 @@ impl Config {
                 ));
             }
         }
+        for name in &self.protected_names {
+            if name.is_empty()
+                || matches!(name.as_str(), "." | "..")
+                || name.contains('/')
+                || name.chars().any(char::is_control)
+                || name.len() > 255
+            {
+                return Err(ConfigError::new(
+                    "E_GUARD_CONFIG_PROTECTED_NAME",
+                    format!("protected name {name:?} must be a single directory entry name"),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -401,7 +416,7 @@ pub(crate) fn valid_tag(tag: &str) -> bool {
     tag.len() <= MAX_NAME_LEN && tag.split(':').all(|part| check_tag(part).is_ok())
 }
 
-fn valid_path(path: &Path) -> bool {
+pub fn valid_path(path: &Path) -> bool {
     path.is_absolute()
         && !path.components().any(|part| part == Component::ParentDir)
         && !path.to_string_lossy().chars().any(char::is_control)
