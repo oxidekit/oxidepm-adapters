@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::cache::path_sequences;
+
 pub type FileId = (u64, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +31,7 @@ impl Match {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Protection {
+    #[serde(with = "path_sequences")]
     paths: BTreeSet<PathBuf>,
     names: BTreeSet<OsString>,
     directories: BTreeSet<FileId>,
@@ -88,7 +91,8 @@ impl Protection {
     /// Check an arbitrary path, including aliases of protected ancestors. The final entry is
     /// examined without following a symbolic link.
     pub fn check(&self, path: &Path) -> Option<Match> {
-        self.check_with_id(path, || file_id(path))
+        let path: PathBuf = path.components().collect();
+        self.check_with_id(&path, || file_id(&path))
     }
 
     pub(super) fn check_with_id(

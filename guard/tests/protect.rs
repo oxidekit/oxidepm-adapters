@@ -426,3 +426,47 @@ fn orphan_discovery_refreshes_with_the_scan_interval() {
     assert!(lane.orphan);
     assert!(lane.figure.is_some());
 }
+
+#[test]
+fn filesystem_names_without_utf8_do_not_break_the_ledger() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let lane = parent.path().join(OsStr::from_bytes(b"build-\xff"));
+    fs::create_dir(&lane).unwrap();
+    let alias = state.path().join("kept");
+    symlink(&lane, &alias).unwrap();
+    let config = Config::parse(&format!(
+        "protected_paths = ['{}']\n[ledger.orphans]\nparents = ['{}']\n",
+        alias.display(),
+        parent.path().display(),
+    ))
+    .unwrap();
+    let now = Instant::now();
+    let protection = Arc::new(Protection::new(&config.protected_paths, &[]));
+    let mut ledger = Ledger::open_with_protection(state.path(), &config.ledger, protection, now);
+    for _ in 0..10 {
+        ledger.tick(now);
+    }
+    let report = serde_json::to_value(ledger.report()).unwrap();
+    assert_eq!(
+        report["lanes"]["orphan:build-\u{fffd}"]["figure"]["protected_hits"],
+        json!(["."])
+    );
+    let cache = oxidepm_adapter_guard::ledger::cache::Cache::load(state.path());
+    assert_eq!(cache.lanes["orphan:build-\u{fffd}"].roots, [lane]);
+}
+
+#[test]
+fn trailing_separators_do_not_turn_a_final_link_into_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("kept");
+    fs::create_dir(&kept).unwrap();
+    let link = dir.path().join("link");
+    symlink(&kept, &link).unwrap();
+    let path = format!("{}/", link.display());
+    let protection = Protection::new(&[kept], &[]);
+    assert_eq!(protection.check(std::path::Path::new(&path)), None);
+}

@@ -61,8 +61,58 @@ pub struct Figure {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedLane {
+    #[serde(with = "path_sequences")]
     pub roots: Vec<PathBuf>,
     pub figure: Figure,
+}
+
+pub(super) mod path_sequences {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    struct PathRef<'a>(&'a Path);
+
+    impl Serialize for PathRef<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            if let Some(text) = self.0.to_str() {
+                serializer.serialize_str(text)
+            } else {
+                self.0.as_os_str().serialize(serializer)
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredPath {
+        Text(PathBuf),
+        Bytes(OsString),
+    }
+
+    pub fn serialize<C, S>(paths: &C, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        for<'a> &'a C: IntoIterator<Item = &'a PathBuf>,
+        S: Serializer,
+    {
+        serializer.collect_seq(paths.into_iter().map(|path| PathRef(path)))
+    }
+
+    pub fn deserialize<'de, C, D>(deserializer: D) -> Result<C, D::Error>
+    where
+        C: FromIterator<PathBuf>,
+        D: Deserializer<'de>,
+    {
+        let paths = Vec::<StoredPath>::deserialize(deserializer)?;
+        Ok(paths
+            .into_iter()
+            .map(|path| match path {
+                StoredPath::Text(path) => path,
+                StoredPath::Bytes(bytes) => PathBuf::from(bytes),
+            })
+            .collect())
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

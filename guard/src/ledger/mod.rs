@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::config::LedgerConfig;
 use cache::{Cache, CachedLane, Figure};
@@ -55,6 +55,7 @@ pub struct Report {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LaneReport {
+    #[serde(serialize_with = "display_paths")]
     pub roots: Vec<PathBuf>,
     pub scanning: bool,
     pub figure: Option<Figure>,
@@ -62,6 +63,10 @@ pub struct LaneReport {
     pub orphan: bool,
     #[serde(skip)]
     pub contains_lane: bool,
+}
+
+fn display_paths<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(paths.iter().map(|path| path.to_string_lossy()))
 }
 
 pub struct Ledger {

@@ -220,8 +220,8 @@ examines a final symlink as an entry in its own right.
 ### Leftovers report
 
 Run `oxidepm guard ledger --leftovers` to see disk use, state, age, and
-estimated reclaimable space by lane. Add `--json` to print an object with a
-`rows` array. Rows are ordered by reclaimable bytes, then age, both highest
+estimated reclaimable space by lane. With `--json`, the rows are in
+`result.rows`. Rows are ordered by reclaimable bytes, then age, both highest
 first, with the lane name breaking ties. The report reads scan results and
 deletes nothing.
 
