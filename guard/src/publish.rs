@@ -45,9 +45,9 @@ pub struct PublicStatus {
     pub gate: PublicGate,
     #[serde(default)]
     pub yields: Vec<PublicYield>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub forecast: BTreeMap<String, Forecast>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paused_lanes: BTreeMap<String, String>,
 }
 

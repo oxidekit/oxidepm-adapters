@@ -54,7 +54,9 @@ pub struct Status {
     pub metrics: BTreeMap<String, MetricStatus>,
     pub slots: BTreeMap<String, u32>,
     pub slot_reasons: Vec<SlotChange>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub paused_lanes: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub forecast: BTreeMap<String, Forecast>,
 }
 

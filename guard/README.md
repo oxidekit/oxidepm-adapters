@@ -344,7 +344,7 @@ Use `oxidepm guard ledger --forecast` for the forecast lines or add
 `--json` for the underlying estimates. `oxidepm guard explain` includes
 the same lines. `guard status` and `status.v1.json` include a `forecast`
 map keyed by mount and a `paused_lanes` map keyed by lane with its queue
-reason.
+reason. Empty maps are omitted from status.
 
 A lane's optional `mount` must name an entry in `[mounts]`. New gate
 tickets submitted with `--lane` wait while that mount is in warning
