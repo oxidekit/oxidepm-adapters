@@ -1,0 +1,473 @@
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use oxidepm_adapter_explainer::{
+    build_request, explain, is_bundle_id, is_explanation_id, Budget, Builder, Bundle, BundleStore,
+    ChatClient, Config, ConfigError, Endpoint, Error, Explanation, ExplanationStore, Machine,
+    Outcome, RawItem, ScriptedProvider, Severity, SkipReason, Stats, DEFAULT_ENDPOINT,
+};
+use oxidepm_adapter_sentinel::delta::{Feedback, Item};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+const HELP: &str = "Usage: oxidepm explain COMMAND [ARGUMENTS]\n\
+    status\n\
+    bundle build --items ITEMS_JSON [--machine MACHINE_JSON]\n\
+    bundle add BUNDLE_JSON\n\
+    bundles [--after ID]\n\
+    run BUNDLE_ID\n\
+    list [--after ID]\n\
+    show EXPLANATION_ID\n\
+    verify\n";
+const LABEL: &str = "Model suggestion, unverified.";
+const MAX_BUILD_ARGS: usize = 100 * 1024;
+const PAGE_SIZE: usize = 16;
+
+pub struct Reply {
+    pub text: String,
+    pub data: Value,
+}
+
+pub struct Refusal {
+    pub code: i32,
+    pub message: String,
+}
+
+impl Refusal {
+    pub fn denied(message: impl ToString) -> Self {
+        Self {
+            code: 1,
+            message: message.to_string(),
+        }
+    }
+
+    fn usage(message: &str) -> Self {
+        Self {
+            code: 2,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Self::denied(error)
+    }
+}
+
+impl From<ConfigError> for Refusal {
+    fn from(error: ConfigError) -> Self {
+        match error {
+            ConfigError::Parse(_) => Self::denied("explainer settings are not valid TOML"),
+            error => Self::denied(error),
+        }
+    }
+}
+
+pub enum Invocation {
+    Answer(Reply),
+    Run(Run),
+}
+
+pub fn prepare(
+    state: &Path,
+    config: Config,
+    argv: &[String],
+    actor_class: &str,
+    dry_run: bool,
+) -> Result<Invocation, Refusal> {
+    let args: Vec<_> = argv.iter().map(String::as_str).collect();
+    let reply = match args.as_slice() {
+        [] | ["help" | "-h" | "--help"] => Reply {
+            text: HELP.into(),
+            data: json!({"usage": HELP}),
+        },
+        ["status"] => status(state, &config)?,
+        ["bundle", "build", "--items", items] => bundle_build(state, items, None, dry_run)?,
+        ["bundle", "build", "--items", items, "--machine", machine] => {
+            bundle_build(state, items, Some(machine), dry_run)?
+        }
+        ["bundle", "add", bundle] => bundle_add(state, bundle, dry_run)?,
+        ["bundles"] => bundles(state, None)?,
+        ["bundles", "--after", id] => bundles(state, Some(id))?,
+        ["run", id] => {
+            require_bundle_id(id)?;
+            if actor_class != "human" {
+                return Err(Refusal::denied(
+                    "only a human actor may request an explanation",
+                ));
+            }
+            if dry_run {
+                preview(state, &config, id)?
+            } else {
+                return Ok(Invocation::Run(Run {
+                    state: state.into(),
+                    config,
+                    id: (*id).into(),
+                }));
+            }
+        }
+        ["list"] => list(state, None)?,
+        ["list", "--after", id] => list(state, Some(id))?,
+        ["show", id] => show(state, id)?,
+        ["verify"] => verify(state)?,
+        _ => return Err(Refusal::usage(HELP.trim_end())),
+    };
+    Ok(Invocation::Answer(reply))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn endpoint_address(endpoint: &Endpoint) -> String {
+    format!("{}:{}", endpoint.host_name(), endpoint.addrs()[0].port())
+}
+
+fn status(state: &Path, config: &Config) -> Result<Reply, Refusal> {
+    let enabled = config.provider.enabled;
+    let mode = if enabled { "enabled" } else { "off" };
+    let endpoint = endpoint_address(&config.endpoint()?);
+    let model = &config.provider.model;
+    let usage = Budget::open(state, config.budget.clone())?.usage(now_ms())?;
+    let stats = Stats::load(state);
+    let bundles = BundleStore::open(state)?.list()?.len();
+    let explanations = ExplanationStore::open(state)?.verify()?;
+    let (daily_calls, daily_tokens) = (config.budget.daily_calls, config.budget.daily_tokens);
+    let config_path = state.join("config.toml");
+    let stats_json = json!(stats);
+    Ok(Reply {
+        text: format!(
+            "Provider: {mode}\nEndpoint: {endpoint}\nModel: {model}\n\
+             Budget ({} UTC): {} / {daily_calls} calls, {} / {daily_tokens} tokens\n\
+             Counters: {stats_json}\nBundles: {bundles}\nExplanations: {explanations}\n\n\
+             To enable the model, edit {}:\n\
+             [provider]\nenabled = true\nendpoint = \"{DEFAULT_ENDPOINT}\"\n",
+            usage.day,
+            usage.calls,
+            usage.tokens,
+            plain(&config_path.to_string_lossy()),
+        ),
+        data: json!({
+            "provider": {"enabled": enabled, "endpoint": endpoint, "model": model},
+            "budget": {"day": usage.day, "calls": usage.calls, "tokens": usage.tokens,
+                       "daily_calls": daily_calls, "daily_tokens": daily_tokens},
+            "stats": stats_json, "bundles": bundles, "explanations": explanations,
+        }),
+    })
+}
+
+#[derive(Deserialize)]
+struct SentinelItem {
+    #[serde(flatten)]
+    item: Item,
+    feedback: Option<Feedback>,
+}
+
+fn parse<T: DeserializeOwned>(input: &str, message: &str) -> Result<T, Refusal> {
+    serde_json::from_str(input).map_err(|_| Refusal::usage(message))
+}
+
+fn bundle_build(
+    state: &Path,
+    items: &str,
+    machine: Option<&str>,
+    dry_run: bool,
+) -> Result<Reply, Refusal> {
+    if items.len() + machine.map_or(0, str::len) > MAX_BUILD_ARGS {
+        return Err(Refusal::usage(
+            "bundle build accepts at most 100 KiB of JSON",
+        ));
+    }
+    let items: Vec<SentinelItem> = parse(items, "expected a JSON list of sentinel items")?;
+    let mut builder = Builder::new();
+    if let Some(machine) = machine {
+        builder.machine(parse::<Machine>(
+            machine,
+            "expected a machine readings JSON object",
+        )?);
+    }
+    for SentinelItem { item, feedback } in items {
+        builder.item(RawItem::from_sentinel(&item, None));
+        if let Some(feedback) = feedback {
+            builder.verdict(&item.id, feedback, item.last_seen);
+        }
+    }
+    save_bundle(state, &builder.build(now_ms()), dry_run)
+}
+
+fn bundle_add(state: &Path, input: &str, dry_run: bool) -> Result<Reply, Refusal> {
+    let bundle = parse(input, "expected evidence bundle JSON")?;
+    save_bundle(state, &bundle, dry_run)
+}
+
+fn save_bundle(state: &Path, bundle: &Bundle, dry_run: bool) -> Result<Reply, Refusal> {
+    if dry_run {
+        bundle.validate()?;
+    } else {
+        BundleStore::open(state)?.write(bundle)?;
+    }
+    let action = if dry_run { "Would store" } else { "Stored" };
+    let id = &bundle.bundle_id;
+    Ok(Reply {
+        text: format!("{action} evidence bundle {id}.\n"),
+        data: json!({"bundle_id": id, "dry_run": dry_run}),
+    })
+}
+
+fn require_bundle_id(id: &str) -> Result<(), Refusal> {
+    if !is_bundle_id(id) {
+        return Err(Refusal::usage("expected a bundle id"));
+    }
+    Ok(())
+}
+
+fn require_explanation_id(id: &str) -> Result<(), Refusal> {
+    if !is_explanation_id(id) {
+        return Err(Refusal::usage("expected an explanation id"));
+    }
+    Ok(())
+}
+
+fn page<'a, T>(
+    entries: &'a [T],
+    after: Option<&str>,
+    id: impl Fn(&T) -> &str,
+) -> Result<(&'a [T], Option<&'a str>), Refusal> {
+    let start = match after {
+        Some(after) => entries
+            .iter()
+            .position(|entry| id(entry) == after)
+            .map(|index| index + 1)
+            .ok_or_else(|| Refusal::denied("the cursor id is not in this list"))?,
+        None => 0,
+    };
+    let end = (start + PAGE_SIZE).min(entries.len());
+    let next = (end < entries.len()).then(|| id(&entries[end - 1]));
+    Ok((&entries[start..end], next))
+}
+
+fn next_page(text: &mut String, next: Option<&str>) {
+    if let Some(next) = next {
+        writeln!(text, "More entries available with --after {next}.").expect("write to string");
+    }
+}
+
+fn bundles(state: &Path, after: Option<&str>) -> Result<Reply, Refusal> {
+    if let Some(id) = after {
+        require_bundle_id(id)?;
+    }
+    let entries = BundleStore::open(state)?.list()?;
+    let (page, next) = page(&entries, after, String::as_str)?;
+    let mut text = String::new();
+    for id in page {
+        writeln!(text, "{id}").expect("write to string");
+    }
+    if page.is_empty() {
+        text.push_str("No evidence bundles.\n");
+    }
+    next_page(&mut text, next);
+    Ok(Reply {
+        text,
+        data: json!({"bundles": page, "next_after": next}),
+    })
+}
+
+fn preview(state: &Path, config: &Config, id: &str) -> Result<Reply, Refusal> {
+    if !config.provider.enabled {
+        return Err(Refusal::denied("explanations are off"));
+    }
+    let bundle = BundleStore::open(state)?.read(id)?;
+    let endpoint = endpoint_address(&config.endpoint()?);
+    let already_explained = ExplanationStore::open(state)?.find(id)?.is_some();
+    let bytes = if bundle.items.is_empty() || already_explained {
+        0
+    } else {
+        let request = build_request(&bundle, config.provider.max_output_tokens, config.timeout());
+        ChatClient::request_body(&config.provider.model, &request)
+            .to_string()
+            .len()
+    };
+    Ok(Reply {
+        text: format!("Would send {bytes} request body bytes to {endpoint}.\n"),
+        data: json!({"bundle_id": id, "bytes": bytes, "endpoint": endpoint, "dry_run": true}),
+    })
+}
+
+pub struct Run {
+    state: PathBuf,
+    config: Config,
+    id: String,
+}
+
+impl Run {
+    pub async fn execute(self) -> Result<Reply, Refusal> {
+        // Keep two concurrent requests from both spending on the same bundle.
+        static ACTIVE_RUN: Mutex<()> = Mutex::const_new(());
+        let _guard = ACTIVE_RUN
+            .try_lock()
+            .map_err(|_| Refusal::denied("an explanation is already in progress"))?;
+        let bundles = BundleStore::open(&self.state)?;
+        let store = ExplanationStore::open(&self.state)?;
+        let config = &self.config;
+        let now = now_ms();
+        let outcome = if config.provider.enabled {
+            let client = ChatClient::new(
+                &config.endpoint()?,
+                &config.provider.model,
+                config.timeout(),
+            )
+            .map_err(Refusal::denied)?;
+            explain(config, &client, &bundles, &store, now, &self.id).await
+        } else {
+            explain(
+                config,
+                &ScriptedProvider::new(),
+                &bundles,
+                &store,
+                now,
+                &self.id,
+            )
+            .await
+        };
+        match outcome {
+            Outcome::Stored(record) => Ok(explanation_reply(&record)),
+            Outcome::Skipped(SkipReason::AlreadyExplained, Some(id)) => show(&self.state, &id),
+            Outcome::Skipped(SkipReason::EmptyBundle, _) => Ok(Reply {
+                text: "The evidence bundle has no items.\n".into(),
+                data: json!({"bundle_id": self.id, "skipped": "empty_bundle"}),
+            }),
+            Outcome::Skipped(SkipReason::Disabled, _) => {
+                Err(Refusal::denied("explanations are off"))
+            }
+            Outcome::Skipped(SkipReason::Denied(denied), _) => Err(Refusal::denied(denied)),
+            Outcome::Skipped(SkipReason::AlreadyExplained, None) => {
+                Err(Refusal::denied("the stored explanation id is unavailable"))
+            }
+            Outcome::Rejected(rejection) => Err(Refusal::denied(rejection)),
+            Outcome::Failed(error) => Err(Refusal::denied(error)),
+        }
+    }
+}
+
+fn plain(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn format_explanation(record: &Explanation) -> String {
+    let answer = &record.answer;
+    let severity = match answer.severity {
+        Severity::Warning => "warning",
+        Severity::Critical => "critical",
+    };
+    format!(
+        "{LABEL}\nSeverity: {severity}\nConfidence: {}\nSummary: {}\nNext check: {}\n\
+         Evidence ids: {}\nExplanation: {}\n",
+        answer.confidence,
+        plain(&answer.summary),
+        plain(&answer.suggested_next_check),
+        plain(&answer.evidence_ids.join(", ")),
+        record.explanation_id,
+    )
+}
+
+fn explanation_reply(record: &Explanation) -> Reply {
+    Reply {
+        text: format_explanation(record),
+        data: json!(record),
+    }
+}
+
+fn show(state: &Path, id: &str) -> Result<Reply, Refusal> {
+    require_explanation_id(id)?;
+    let record = ExplanationStore::open(state)?
+        .list()?
+        .into_iter()
+        .find(|record| record.explanation_id == id)
+        .ok_or_else(|| Refusal::denied("the explanation id is not in the journal"))?;
+    Ok(explanation_reply(&record))
+}
+
+fn list(state: &Path, after: Option<&str>) -> Result<Reply, Refusal> {
+    if let Some(id) = after {
+        require_explanation_id(id)?;
+    }
+    let entries = ExplanationStore::open(state)?.list()?;
+    let (page, next) = page(&entries, after, |record| &record.explanation_id)?;
+    let mut text = page
+        .iter()
+        .map(format_explanation)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if page.is_empty() {
+        text = format!("{LABEL}\nNo explanations.\n");
+    }
+    next_page(&mut text, next);
+    Ok(Reply {
+        text,
+        data: json!({"explanations": page, "next_after": next}),
+    })
+}
+
+fn verify(state: &Path) -> Result<Reply, Refusal> {
+    let explanations = ExplanationStore::open(state)?.verify()?;
+    let bundles = BundleStore::open(state)?.verify()?;
+    Ok(Reply {
+        text: format!("Verified {explanations} explanations and {bundles} evidence bundles.\n"),
+        data: json!({"verified": true, "bundles": bundles, "explanations": explanations}),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use oxidepm_adapter_explainer::{Answer, Recipient, Tokens};
+
+    use super::*;
+
+    #[test]
+    fn only_humans_can_run_or_preview_explanations() {
+        let argv = ["run".into(), "b-0123456789abcdef".into()];
+        for class in ["ai", "adapter", "", "Human"] {
+            for dry_run in [false, true] {
+                let result = prepare(
+                    Path::new("unused"),
+                    Config::default(),
+                    &argv,
+                    class,
+                    dry_run,
+                );
+                assert!(matches!(result, Err(Refusal { code: 1, message }) if
+                    message == "only a human actor may request an explanation"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_terminal_removes_control_characters_from_model_fields() {
+        let record = Explanation {
+            explanation_id: "e-0123456789abcdef".into(),
+            bundle_id: "b-0123456789abcdef".into(),
+            created: 0,
+            answer: Answer {
+                severity: Severity::Warning,
+                summary: "Low\u{1b} disk\r space".into(),
+                evidence_ids: vec!["disk:\u{7f}1".into()],
+                confidence: 0.75,
+                suggested_next_check: "Check\t disk usage.".into(),
+                recipient: Recipient::Operator,
+            },
+            label: oxidepm_adapter_explainer::LABEL.into(),
+            tokens: Tokens::default(),
+        };
+        let text = format_explanation(&record);
+        assert!(text.starts_with(LABEL));
+        assert!(text.contains("Summary: Low disk space\n"));
+        assert!(text.contains("Next check: Check disk usage.\n"));
+        assert!(text.contains("Evidence ids: disk:1\n"));
+    }
+}

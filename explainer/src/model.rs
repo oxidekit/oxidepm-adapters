@@ -137,9 +137,13 @@ pub(crate) fn token_ok(text: &str, max: usize, lower: bool) -> bool {
         })
 }
 
-pub(crate) fn is_bundle_id(text: &str) -> bool {
+pub fn is_bundle_id(text: &str) -> bool {
+    is_hashed_id(text, "b-")
+}
+
+pub(crate) fn is_hashed_id(text: &str, prefix: &str) -> bool {
     text.len() == 18
-        && text.starts_with("b-")
+        && text.starts_with(prefix)
         && text[2..]
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

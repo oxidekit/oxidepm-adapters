@@ -109,7 +109,7 @@ impl Config {
         let path = state.join("config.toml");
         let file = match OpenOptions::new()
             .read(true)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
             .open(&path)
         {
             Ok(file) => file,

@@ -9,9 +9,11 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::fsutil::Lock;
 use crate::model::{hex, invalid, is_bundle_id, Bundle, Error, MAX_BUNDLE_BYTES};
 
 const MANIFEST: &str = "manifest.json";
+const LOCK: &str = "manifest.lock";
 const MAX_KEPT: usize = 128;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -55,6 +57,7 @@ impl BundleStore {
     /// retention limit are removed.
     pub fn write(&self, bundle: &Bundle) -> Result<(), Error> {
         bundle.validate()?;
+        let _lock = Lock::exclusive(&self.dir.join(LOCK))?;
         let bytes = bundle.to_bytes();
         let mut manifest = self.manifest()?;
         self.put(&format!("{}.json", bundle.bundle_id), &bytes)?;
@@ -70,20 +73,23 @@ impl BundleStore {
         manifest
             .entries
             .sort_by(|a, b| a.created.cmp(&b.created).then(a.id.cmp(&b.id)));
-        while manifest.entries.len() > MAX_KEPT {
-            let old = manifest.entries.remove(0);
+        let excess = manifest.entries.len().saturating_sub(MAX_KEPT);
+        let expired: Vec<_> = manifest.entries.drain(..excess).collect();
+        let text = serde_json::to_vec(&manifest).expect("manifest serializes");
+        self.put(MANIFEST, &text)?;
+        for old in expired {
             match fs::remove_file(self.dir.join(format!("{}.json", old.id))) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err.into()),
             }
         }
-        let text = serde_json::to_vec(&manifest).expect("manifest serializes");
-        self.put(MANIFEST, &text)
+        Ok(())
     }
 
     /// Ids in the manifest, oldest first.
     pub fn list(&self) -> Result<Vec<String>, Error> {
+        let _lock = Lock::exclusive(&self.dir.join(LOCK))?;
         Ok(self.manifest()?.entries.into_iter().map(|e| e.id).collect())
     }
 
@@ -92,12 +98,28 @@ impl BundleStore {
         if !is_bundle_id(id) {
             return Err(invalid("not a bundle id"));
         }
+        let _lock = Lock::exclusive(&self.dir.join(LOCK))?;
         let manifest = self.manifest()?;
         let entry = manifest
             .entries
             .iter()
             .find(|entry| entry.id == id)
             .ok_or_else(|| invalid("bundle is not in the manifest"))?;
+        self.read_entry(entry)
+    }
+
+    /// Check every file listed in one manifest snapshot. Returns the number of bundles.
+    pub fn verify(&self) -> Result<usize, Error> {
+        let _lock = Lock::exclusive(&self.dir.join(LOCK))?;
+        let manifest = self.manifest()?;
+        for entry in &manifest.entries {
+            self.read_entry(entry)?;
+        }
+        Ok(manifest.entries.len())
+    }
+
+    fn read_entry(&self, entry: &Entry) -> Result<Bundle, Error> {
+        let id = &entry.id;
         let bytes = self.get(&format!("{id}.json"), MAX_BUNDLE_BYTES as u64)?;
         if hex(&Sha256::digest(&bytes)) != entry.sha256 || bytes.len() as u64 != entry.bytes {
             return Err(invalid("bundle does not match its checksum"));
@@ -105,7 +127,7 @@ impl BundleStore {
         let bundle: Bundle = serde_json::from_slice(&bytes)
             .map_err(|_| invalid("bundle is not valid JSON for the schema"))?;
         bundle.validate()?;
-        if bundle.bundle_id != id {
+        if bundle.bundle_id != *id {
             return Err(invalid("bundle id does not match its file"));
         }
         Ok(bundle)
@@ -113,8 +135,18 @@ impl BundleStore {
 
     fn manifest(&self) -> Result<Manifest, Error> {
         match self.get(MANIFEST, MAX_MANIFEST_BYTES) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| invalid("manifest is not valid JSON for the schema")),
+            Ok(bytes) => {
+                let manifest: Manifest = serde_json::from_slice(&bytes)
+                    .map_err(|_| invalid("manifest is not valid JSON for the schema"))?;
+                if manifest
+                    .entries
+                    .iter()
+                    .any(|entry| !is_bundle_id(&entry.id))
+                {
+                    return Err(invalid("manifest contains an invalid bundle id"));
+                }
+                Ok(manifest)
+            }
             Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
                 Ok(Manifest::default())
             }

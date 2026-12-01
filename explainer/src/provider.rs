@@ -224,8 +224,13 @@ impl ChatClient {
 
     /// The JSON body sent for a request.
     pub fn body(&self, request: &ModelRequest) -> serde_json::Value {
+        Self::request_body(&self.model, request)
+    }
+
+    /// Build the exact request body without creating a client or connecting to the endpoint.
+    pub fn request_body(model: &str, request: &ModelRequest) -> serde_json::Value {
         serde_json::json!({
-            "model": self.model,
+            "model": model,
             "messages": [
                 {"role": "system", "content": request.system},
                 {"role": "user", "content": request.user},

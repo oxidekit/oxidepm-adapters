@@ -1,22 +1,75 @@
 //! Resident explainer entry point.
 
-use std::sync::Arc;
+mod verbs;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use oxidepm_adapter_explainer::Config;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{run_with_host, Exit, Output, Service};
+use serde_json::json;
 
-struct ExplainerService;
+struct ExplainerService {
+    state: PathBuf,
+    config: Mutex<Config>,
+}
+
+impl ExplainerService {
+    fn prepare(&self, call: &InvokeParams) -> Result<verbs::Invocation, verbs::Refusal> {
+        if call.verb != "explain" {
+            return Err(verbs::Refusal {
+                code: 2,
+                message: "unknown explainer verb".into(),
+            });
+        }
+        let config = {
+            let mut loaded = self
+                .config
+                .lock()
+                .map_err(|_| verbs::Refusal::denied("explainer settings are unavailable"))?;
+            *loaded = Config::load(&self.state)?;
+            loaded.clone()
+        };
+        verbs::prepare(
+            &self.state,
+            config,
+            &call.argv,
+            &call.actor.class,
+            call.dry_run,
+        )
+    }
+}
 
 #[async_trait]
 impl Service for ExplainerService {
     async fn event(self: Arc<Self>, _event: EventParams) {}
 
-    async fn invoke(self: Arc<Self>, _call: InvokeParams, out: Output) -> InvokeResult {
-        out.stderr("unknown explainer command\n");
-        InvokeResult {
-            exit_code: 2,
-            result: None,
+    async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
+        let reply = match tokio::task::spawn_blocking(move || self.prepare(&call)).await {
+            Ok(Ok(verbs::Invocation::Answer(reply))) => Ok(reply),
+            Ok(Ok(verbs::Invocation::Run(run))) => run.execute().await,
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(verbs::Refusal::denied(
+                "the explainer command could not finish",
+            )),
+        };
+        match reply {
+            Ok(reply) => {
+                out.stdout(reply.text);
+                InvokeResult {
+                    exit_code: 0,
+                    result: Some(reply.data),
+                }
+            }
+            Err(error) => {
+                out.stderr(format!("{}\n", error.message));
+                InvokeResult {
+                    exit_code: error.code,
+                    result: Some(json!({"error": error.message})),
+                }
+            }
         }
     }
 
@@ -25,7 +78,12 @@ impl Service for ExplainerService {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let exit = run_with_host("explainer", "0.5.0-rc.3", |_, _| ExplainerService).await;
+    let exit = run_with_host("explainer", "0.5.0-rc.3", |init, _| {
+        let state = PathBuf::from(&init.paths.state);
+        let config = Mutex::new(Config::load(&state).unwrap_or_default());
+        ExplainerService { state, config }
+    })
+    .await;
     if let Exit::Refused(reason) = exit {
         eprintln!("explainer: {reason}");
         std::process::exit(1);

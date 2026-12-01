@@ -19,14 +19,18 @@ mod store;
 pub use answer::{Answer, Recipient, Reject, MAX_ANSWER_EVIDENCE, MAX_NEXT_CHECK, MAX_SUMMARY};
 pub use budget::{estimate_tokens, utc_day, Budget, Denied, Reservation, State as BudgetState};
 pub use build::{Builder, RawItem};
-pub use config::{Budget as BudgetConfig, Config, ConfigError, Kind, Provider as ProviderConfig};
+pub use config::{
+    Budget as BudgetConfig, Config, ConfigError, Kind, Provider as ProviderConfig, DEFAULT_ENDPOINT,
+};
 pub use endpoint::{Endpoint, EndpointError};
 pub use explain::{
-    explain, Explanation, ExplanationStore, Failure, Outcome, SkipReason, Stats, Tokens, LABEL,
+    explain, is_explanation_id, Explanation, ExplanationStore, Failure, Outcome, SkipReason, Stats,
+    Tokens, LABEL,
 };
 pub use model::{
-    Bundle, Error, Facts, Item, Machine, Severity, Transition, Verdict, Verdicts, MAX_BUNDLE_BYTES,
-    MAX_EVIDENCE_IDS, MAX_FACTS, MAX_HISTORY, MAX_ITEMS, MAX_TOKEN, SCHEMA_VERSION,
+    is_bundle_id, Bundle, Error, Facts, Item, Machine, Severity, Transition, Verdict, Verdicts,
+    MAX_BUNDLE_BYTES, MAX_EVIDENCE_IDS, MAX_FACTS, MAX_HISTORY, MAX_ITEMS, MAX_TOKEN,
+    SCHEMA_VERSION,
 };
 pub use prompt::{request as build_request, user_message, SYSTEM_PROMPT};
 pub use provider::{

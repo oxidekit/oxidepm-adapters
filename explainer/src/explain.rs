@@ -18,13 +18,18 @@ use crate::answer::{Answer, Reject};
 use crate::budget::{estimate_tokens, Budget, Denied};
 use crate::config::Config;
 use crate::fsutil::{ensure_dir, read_capped, write_private, Lock};
-use crate::model::{hex, Bundle, Error};
+use crate::model::{hex, is_hashed_id, Bundle, Error};
 use crate::prompt;
 use crate::provider::{Provider, ProviderError};
 use crate::store::BundleStore;
 
 /// What every stored explanation says about itself.
 pub const LABEL: &str = "model suggestion, unverified";
+
+pub fn is_explanation_id(text: &str) -> bool {
+    is_hashed_id(text, "e-")
+}
+
 const JOURNAL: &str = "explanations.jsonl";
 const JOURNAL_LOCK: &str = "explanations.lock";
 const STATS: &str = "stats.json";
