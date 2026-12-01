@@ -2,7 +2,7 @@
 set -u
 
 usage() {
-    echo 'Usage: guard-run --project P --class C [--weight N] [--tag T]... [--label L] [--log PATH] [--lease S] [--max-wait S] [--no-fail-open] [--state-dir DIR] -- CMD ARGS...' >&2
+    echo 'Usage: guard-run --project P --class C [--weight N] [--tag T]... [--label L] [--log PATH] [--lease S] [--mutex KEY] [--retry NAME [--retry-preset FILE]] [--max-wait S] [--no-fail-open] [--state-dir DIR] -- CMD ARGS...' >&2
     exit 2
 }
 
@@ -13,19 +13,29 @@ class=
 state_dir=
 max_wait=0
 fail_open=true
+retry_policy=
+retry_preset=
+log_path=
 while (($#)); do
     case $1 in
-        --project | --class | --weight | --tag | --label | --log | --lease)
+        --project | --class | --weight | --tag | --label | --log | --lease | --retry | --mutex)
             (($# >= 2)) || usage
             case $1 in
                 --project) project=$2 ;;
                 --class) class=$2 ;;
+                --retry) [[ -n $2 ]] || usage; retry_policy=$2 ;;
+                --log) log_path=$2 ;;
                 --label)
                     # Keep CLI-wide flags literal when they occur in a label.
                     case $2 in -- | --json | --dry-run | -v*) literal=(--) ;; esac
                     ;;
             esac
             options+=("$1" "$2")
+            shift 2
+            ;;
+        --retry-preset)
+            (($# >= 2)) && [[ -n $2 && -z $retry_preset ]] || usage
+            retry_preset=$2
             shift 2
             ;;
         --max-wait)
@@ -50,13 +60,59 @@ while (($#)); do
     esac
 done
 [[ -n $project && -n $class ]] && (($#)) || usage
+[[ -z $retry_preset || -n $retry_policy ]] || usage
 state_dir=${state_dir:-${OXIDEPM_HOME:-$HOME/.oxidepm}/adapters/state/guard}
+
+exit_codes=()
+pattern_args=()
+read_preset() {
+    local line value line_number=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        line_number=$((line_number + 1))
+        case $line in
+            '' | \#*) continue ;;
+            exit=*)
+                value=${line#exit=}
+                if [[ -n $value && ${#value} -le 3 && $value != *[!0-9]* ]] &&
+                    ((10#$value >= 1 && 10#$value <= 255)); then
+                    exit_codes+=("$((10#$value))")
+                    continue
+                fi
+                ;;
+            pattern=?*)
+                pattern_args+=(-e "${line#pattern=}")
+                continue
+                ;;
+        esac
+        printf 'invalid retry preset entry on line %s\n' "$line_number" >&2
+        return 1
+    done < "$1"
+}
+
+log_dir=
+if [[ -n $retry_preset ]]; then
+    if [[ ! -f $retry_preset || ! -r $retry_preset ]]; then
+        echo 'retry preset must be a readable file' >&2
+        exit 2
+    fi
+    read_preset "$retry_preset" || exit 2
+    if [[ -z $log_path ]]; then
+        log_dir=$(
+            umask 077
+            root=${OXIDEPM_HOME:-$HOME/.oxidepm}/guard-run
+            mkdir -p -- "$root" && cd -- "$root" && mktemp -d -- "$PWD/job.XXXXXXXXXX"
+        ) || exit 2
+        log_path=$log_dir/attempt-1.log
+        options+=(--log "$log_path")
+    fi
+fi
 
 ticket=
 state=
 child=
 sleeper=
 interrupted=false
+forwarded=false
 pending_signal=
 
 cleanup() {
@@ -72,6 +128,7 @@ forward() {
     local signal=$1
     if [[ -n $child ]]; then
         interrupted=true
+        forwarded=true
         kill -s "$signal" "$child" 2>/dev/null || :
     else
         pending_signal=$signal
@@ -187,7 +244,7 @@ wait_for_ticket() {
     while :; do
         check_signal
         ticket_file_is_fresh "$file" || return 1
-        line=$(grep -m 1 "^ticket=$ticket " -- "$file" 2>/dev/null) || return 1
+        line=$(grep -Fm 1 -- "ticket=$ticket " "$file" 2>/dev/null) || return 1
         read -r _ state_field _ _ _ lease <<< "$line"
         case $state_field in
             state=running)
@@ -208,34 +265,136 @@ wait_for_ticket() {
     done
 }
 
+log_stamp() {
+    [[ -f $log_path ]] && stat -L -c '%d:%i %s %y %z' -- "$log_path" 2>/dev/null
+}
+
+is_conflict() {
+    local code=$1 before=$2 candidate after
+    local old_file old_size new_file new_size bytes=65536
+    for candidate in "${exit_codes[@]}"; do
+        [[ $code == "$candidate" ]] && return 0
+    done
+    ((${#pattern_args[@]})) || return 1
+    after=$(log_stamp) || return 1
+    if [[ -n $before ]]; then
+        [[ $before != "$after" ]] || return 1
+        read -r old_file old_size _ <<< "$before"
+        read -r new_file new_size _ <<< "$after"
+        # In an append-only log, earlier attempts cannot classify this one.
+        if [[ $old_file == "$new_file" ]] && ((new_size > old_size && new_size - old_size < bytes)); then
+            bytes=$((new_size - old_size))
+        fi
+    fi
+    tail -c "$bytes" -- "$log_path" 2>/dev/null | LC_ALL=C grep -aFq "${pattern_args[@]}"
+}
+
+release_for_retry() {
+    local code=$1 next_log=$2 reply field next_state detail next_ticket
+    local options=()
+    if [[ -n $next_log ]]; then
+        options=(--next-log "$next_log")
+    fi
+    if ! reply=$(oxidepm guard gate release "$ticket" --exit "$code" --conflict "${options[@]}"); then
+        echo 'guard could not release the conflicting attempt' >&2
+        return 1
+    fi
+    read -r field next_state detail <<< "$reply"
+    if [[ $field == "ticket=$ticket" && $next_state == state=done && $detail == outcome=retry_cap ]]; then
+        ticket=
+        return 1
+    fi
+    next_ticket=${field#ticket=}
+    if [[ $field != ticket=t* || $next_ticket == *[!a-zA-Z0-9_-]* || $next_ticket == "$ticket" ||
+        $next_state != state=queued || $detail != reason=retry_backoff ]]; then
+        echo 'guard returned an unexpected retry reply' >&2
+        return 1
+    fi
+    ticket=$next_ticket
+}
+
+wait_for_log() {
+    if ! wait "$1" && [[ -n $pending_signal ]]; then
+        wait "$1" || :
+    fi
+}
+
+run_attempt() {
+    local code stdout_fd stderr_fd stdout_tee stderr_tee
+    forwarded=false
+    # Bash ignores INT in asynchronous commands without job control. Restore it
+    # for the child and preserve its standard input.
+    if [[ -n $log_dir ]]; then
+        exec {stdout_fd}> >(exec tee -a -- "$log_path")
+        stdout_tee=$!
+        exec {stderr_fd}> >(exec {stdout_fd}>&-; exec tee -a -- "$log_path" >&2)
+        stderr_tee=$!
+        env --default-signal=INT,QUIT -- "$@" <&0 >&"$stdout_fd" 2>&"$stderr_fd" {stdout_fd}>&- {stderr_fd}>&- &
+        child=$!
+        exec {stdout_fd}>&- {stderr_fd}>&-
+    else
+        env --default-signal=INT,QUIT -- "$@" <&0 &
+        child=$!
+    fi
+    if [[ -n $pending_signal ]]; then
+        forward "$pending_signal"
+    fi
+    while :; do
+        interrupted=false
+        wait "$child"
+        code=$?
+        [[ $interrupted == true ]] || break
+    done
+    child=
+    if [[ -n $log_dir ]]; then
+        wait_for_log "$stdout_tee"
+        wait_for_log "$stderr_tee"
+    fi
+    return "$code"
+}
+
 trap cleanup EXIT
 trap 'forward INT' INT
 trap 'forward TERM' TERM
 
+granted=false
 acquire
 case $? in
     0)
-        if [[ $state == queued ]] && ! wait_for_ticket; then
+        if [[ $state == granted ]] || wait_for_ticket; then
+            granted=true
+        else
             unavailable
         fi
         ;;
     2) exit 2 ;;
     *) unavailable ;;
 esac
-check_signal
 
-# Bash ignores INT in asynchronous commands without job control. Restore it for the
-# child and preserve its standard input.
-env --default-signal=INT,QUIT -- "$@" <&0 &
-child=$!
-if [[ -n $pending_signal ]]; then
-    forward "$pending_signal"
-fi
+attempt=1
 while :; do
-    interrupted=false
-    wait "$child"
+    check_signal
+    before=
+    if [[ -n $retry_preset && -z $log_dir ]]; then
+        before=$(log_stamp) || :
+    fi
+    run_attempt "$@"
     code=$?
-    [[ $interrupted == true ]] || break
+    if ((code == 0)) || [[ $granted == false || $forwarded == true || -n $pending_signal || -z $retry_preset ]] ||
+        ! is_conflict "$code" "$before"; then
+        exit "$code"
+    fi
+    next_log=
+    attempt=$((attempt + 1))
+    if [[ -n $log_dir ]]; then
+        next_log=$log_dir/attempt-$attempt.log
+    fi
+    release_for_retry "$code" "$next_log" || exit "$code"
+    if ! wait_for_ticket; then
+        echo 'guard did not grant the next attempt' >&2
+        exit "$code"
+    fi
+    if [[ -n $next_log ]]; then
+        log_path=$next_log
+    fi
 done
-child=
-exit "$code"

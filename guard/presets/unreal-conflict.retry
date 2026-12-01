@@ -1,0 +1,5 @@
+# Each pattern is a literal, case-sensitive substring.
+pattern=A conflicting instance of UnrealBuildTool is already running.
+pattern=Another instance of UnrealBuildTool is running
+pattern=Result: ConflictingInstance
+pattern=Unable to build while Live Coding is active.

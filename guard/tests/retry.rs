@@ -1,6 +1,7 @@
 use std::fs;
+use std::process::{Command, Output};
 
-use oxidepm_runtime_testkit::{wait_for, Adapter, Env, Run};
+use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env, Run};
 use serde_json::Value;
 
 fn guard_env() -> Env {
@@ -52,6 +53,31 @@ fn records(env: &Env) -> Vec<Value> {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
+
+fn wrapper(env: &Env, preset: &str, options: &[&str], script: &str) -> Output {
+    Command::new("bash")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/guard-run"))
+        .current_dir(env.project())
+        .env_remove("OXIDEPM_ACTOR")
+        .env("HOME", &env.home)
+        .env("OXIDEPM_HOME", &env.home)
+        .env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(core_bins().cli.parent().unwrap().to_owned())
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
+            .unwrap(),
+        )
+        .args(["--project", "work", "--class", "build", "--no-fail-open"])
+        .args(["--retry", "engine", "--retry-preset", preset])
+        .args(options)
+        .args(["--", "bash", "-c", script])
+        .output()
+        .unwrap()
+}
+
+const UNREAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/presets/unreal-conflict.retry");
 
 #[test]
 fn grants_only_one_ticket_per_mutex_even_in_one_tick() {
@@ -132,4 +158,137 @@ fn resumes_backoff_after_restarting_guard() {
     assert_eq!(jobs[0]["job_id"], id);
     assert_eq!(jobs[1]["job_id"], id);
     assert_eq!(jobs[1]["attempt"], 2);
+}
+
+#[test]
+fn succeeds_after_two_conflicts_as_one_job() {
+    let env = guard_env();
+    let output = wrapper(
+        &env,
+        UNREAL,
+        &["--mutex", "engine-v1"],
+        r#"
+        attempt=1
+        if [[ -f attempt ]]; then read -r attempt < attempt; fi
+        printf '%s\n' "$((attempt + 1))" > attempt
+        if ((attempt < 3)); then
+            echo 'A conflicting instance of UnrealBuildTool is already running.' >&2
+            exit 7
+        fi
+        echo built
+        "#,
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"built\n");
+    let jobs = records(&env);
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    assert_eq!(jobs[0]["job_id"], jobs[0]["id"]);
+    for (index, job) in jobs.iter().enumerate() {
+        assert_eq!(job["job_id"], jobs[0]["job_id"]);
+        assert_eq!(job["attempt"], index + 1);
+    }
+    assert_eq!(jobs[0]["outcome"], "retry_backoff");
+    assert_eq!(jobs[1]["outcome"], "retry_backoff");
+    assert_eq!(jobs[2]["exit_code"], 0);
+    assert_eq!(jobs[2]["outcome"], "done");
+}
+
+#[test]
+fn preserves_a_failure_outside_the_log_tail() {
+    let env = guard_env();
+    let log = env.project().join("build.log");
+    let output = wrapper(
+        &env,
+        UNREAL,
+        &["--log", log.to_str().unwrap()],
+        r#"
+        {
+            echo 'A conflicting instance of UnrealBuildTool is already running.'
+            printf '%65536s\n' ''
+            echo 'Build failed'
+        } > build.log
+        exit 47
+        "#,
+    );
+    assert_eq!(output.status.code(), Some(47), "{output:?}");
+    let jobs = records(&env);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0]["outcome"], "failed");
+    assert_eq!(jobs[0]["exit_code"], 47);
+    assert_eq!(jobs[0]["log_path"], log.to_str().unwrap());
+}
+
+#[test]
+fn retry_cap_records_every_attempt_log() {
+    let env = guard_env();
+    let output = wrapper(
+        &env,
+        UNREAL,
+        &[],
+        "echo 'Result: ConflictingInstance'; exit 9",
+    );
+    assert_eq!(output.status.code(), Some(9), "{output:?}");
+    let jobs = records(&env);
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    assert_eq!(jobs[2]["outcome"], "retry_cap");
+    assert_eq!(jobs[2]["exit_code"], 9);
+    let paths = jobs[2]["attempt_log_paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 3);
+    for (job, path) in jobs.iter().zip(paths) {
+        assert_eq!(&job["log_path"], path);
+        assert_eq!(
+            fs::read_to_string(path.as_str().unwrap()).unwrap(),
+            "Result: ConflictingInstance\n"
+        );
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert_ne!(paths[1], paths[2]);
+    assert_eq!(queue(&env)["queue"], serde_json::json!([]));
+}
+
+#[test]
+fn retries_a_listed_exit_and_matches_patterns_literally() {
+    let env = guard_env();
+    let preset = env.project().join("custom.retry");
+    fs::write(&preset, "# local rules\nexit=47\npattern=mutex [held]*\n").unwrap();
+    let output = wrapper(
+        &env,
+        preset.to_str().unwrap(),
+        &[],
+        r#"
+        if [[ ! -f ran ]]; then touch ran; exit 47; fi
+        if [[ ! -f reran ]]; then touch reran; echo 'mutex [held]*'; exit 48; fi
+        echo 'mutex h'
+        echo 'Mutex [held]*'
+        exit 49
+        "#,
+    );
+    assert_eq!(output.status.code(), Some(49), "{output:?}");
+    let jobs = records(&env);
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    assert_eq!(jobs[2]["outcome"], "failed");
+}
+
+#[test]
+fn skips_an_earlier_marker_in_an_appended_log() {
+    let env = guard_env();
+    let path = env.project().join("build.log");
+    let output = wrapper(
+        &env,
+        UNREAL,
+        &["--log", path.to_str().unwrap()],
+        r#"
+        if [[ ! -f build.log ]]; then
+            echo 'Result: ConflictingInstance' >> build.log
+            exit 21
+        fi
+        echo 'build failed' >> build.log
+        exit 22
+        "#,
+    );
+    assert_eq!(output.status.code(), Some(22), "{output:?}");
+    let jobs = records(&env);
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(jobs[0]["outcome"], "retry_backoff");
+    assert_eq!(jobs[1]["outcome"], "failed");
 }

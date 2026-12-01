@@ -325,7 +325,7 @@ tickets. `gate release ID --exit CODE` finishes a lease or withdraws a
 request that is still waiting. `gate cancel ID` withdraws a waiting request.
 Put `--dry-run` before `guard` to preview an acquire or release.
 
-The wrapper sends one acquire and one release for a job with a ticket. While
+The wrapper sends one acquire for a job and one release per attempt. While
 queued it reads `gate.status.txt` every two seconds, leaving daemon request
 capacity available for other commands. The daemon limits caution and
 dangerous requests by actor for automated callers. Human calls are exempt.
@@ -347,8 +347,58 @@ when Guard grants the ticket. It frees the slots on expiry if the wrapper
 cannot release them, including after SIGKILL. Expiry leaves the command
 running. A person can extend a live lease with `gate renew ID --lease SECONDS`,
 up to 24 hours from the original grant. Guard restores queued tickets and
-live leases on restart. It records completed jobs, queue wait, wall time,
+live leases on restart. It records finished attempts, queue wait, wall time,
 exit code, and any supplied log path in `jobs.jsonl`.
+
+### Engine conflicts
+
+Set up a named retry policy in `config.toml`. These are the defaults for a
+policy. The attempt limit includes the first run and accepts 2 through 10.
+Both delay settings accept positive 32-bit unsigned seconds. Guard doubles
+the initial delay after each conflict, caps the base delay at
+`backoff_max_seconds`, then varies it up or down by up to `jitter_percent`
+(0 through 50). A job keeps the policy it acquired.
+
+```toml
+[retry.unreal]
+max_attempts = 4
+backoff_seconds = 30
+backoff_max_seconds = 300
+jitter_percent = 20
+```
+
+```sh
+./tools/guard-run --project my-project --class build --mutex unreal-main \
+  --retry unreal --retry-preset presets/unreal-conflict.retry -- ./build.sh
+```
+
+The preset is a plain data file. Copy it and edit its `pattern=TEXT` lines
+to match literal, case-sensitive substrings or add `exit=N` lines for
+specific nonzero exit codes (1 through 255). Lines beginning with `#` are
+comments. The Unreal preset contains patterns only. After a nonzero exit,
+the wrapper checks for a listed exit code or a pattern in the last 64 KiB
+of the attempt's log. With `--log`, give an absolute path to a log the command
+appends to or replaces with a new file. Appended logs are checked for new
+bytes only, and the job records share the supplied path. Without `--log`,
+the wrapper tees stdout and stderr into a
+separate file per attempt under `${OXIDEPM_HOME:-$HOME/.oxidepm}/guard-run/`.
+Keep or remove those files as needed.
+
+A conflict frees the slot while the next attempt waits with reason
+`retry_backoff`. The wrapper waits for another grant and returns the last
+command's exit status if the cap is reached or the new grant cannot be
+confirmed. For manual use, `gate release ID --exit CODE --conflict` requires
+a job with a retry policy and a nonzero exit code. The reply gives the next
+ticket ID when the job is queued again. Use `--next-log PATH` to give that
+ticket a different log path. The history retains the first ticket ID as
+`job_id`, numbers the attempts, and includes all their log paths in the
+final `retry_cap` record.
+
+`--mutex KEY` allows one live ticket per key across all pools. Keys use 1–64
+ASCII letters, digits, underscores or hyphens and cannot start with a
+hyphen. A blocked ticket reports `mutex_KEY_busy`. This is coordination for
+jobs that use the gate. Engine mutex isolation through a per-view overlay
+belongs to the separate engine-views package.
 
 ## Holds
 
