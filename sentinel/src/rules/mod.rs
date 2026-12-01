@@ -57,7 +57,14 @@ pub fn sample(label: &str, severity: Severity, value: u64, evidence_id: String) 
 }
 
 pub(crate) fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(120).collect()
+    clean_with_limit(text, 120)
+}
+
+pub(crate) fn clean_with_limit(text: &str, limit: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect()
 }
 
 pub fn status_id(now: u64, app: u32) -> String {

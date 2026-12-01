@@ -1,8 +1,13 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
 use oxidepm_adapter_sentinel::config::Config;
 use oxidepm_adapter_sentinel::delta::{
     Engine, Feedback, Key, Policy, Reading, Sample, Severity, Subject, Transition,
 };
-use oxidepm_adapter_sentinel::store::Store;
+use oxidepm_adapter_sentinel::store::{RuleStats, Store};
+use serde_json::{json, Value};
 
 const MARKED_AT: u64 = 1_001;
 const WINDOW: u64 = 86_400_000;
@@ -242,4 +247,257 @@ fn memory_is_pruned_and_capped() {
     assert!(engine.deadline(policy()).is_none());
     let state = serde_json::to_value(&engine).unwrap();
     assert!(state["memory"].as_object().unwrap().is_empty());
+}
+fn contents(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn stats_match_the_ledger_before_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let crash = key(1);
+    let log = Key {
+        kind: "log_pattern:queue-pressure".into(),
+        ..key(2)
+    };
+    store
+        .update(1_000, policy(), |engine| {
+            engine.observe(
+                crash.clone(),
+                Some(sample(Severity::Warning, 1)),
+                1_000,
+                policy(),
+            );
+            engine.observe(
+                log.clone(),
+                Some(sample(Severity::Warning, 1)),
+                1_000,
+                policy(),
+            );
+        })
+        .unwrap();
+    store
+        .update(2_000, policy(), |engine| {
+            engine.observe(
+                crash.clone(),
+                Some(sample(Severity::Critical, 1)),
+                2_000,
+                policy(),
+            );
+        })
+        .unwrap();
+    store
+        .update(3_000, policy(), |engine| {
+            engine.observe(crash, None, 3_000, policy());
+        })
+        .unwrap();
+    assert_eq!(
+        store.records().last().unwrap().alert.transition,
+        Transition::Resolved
+    );
+    assert!(store
+        .feedback(&log.id(), Feedback::Resolved, "", 4_000, policy(), false)
+        .unwrap());
+    assert!(store
+        .feedback(&log.id(), Feedback::Wrong, "", 5_000, policy(), false)
+        .unwrap());
+
+    for kind in ["crash_loop", "log_pattern:queue-pressure"] {
+        let sent = store
+            .records()
+            .iter()
+            .filter(|record| {
+                record.alert.item.key.kind == kind
+                    && matches!(
+                        record.alert.transition,
+                        Transition::New | Transition::Worsening
+                    )
+            })
+            .count() as u64;
+        let log_rule = u64::from(kind == log.kind);
+        assert_eq!(
+            store.stats()[kind],
+            RuleStats {
+                sent,
+                resolved: log_rule,
+                wrong: log_rule,
+            }
+        );
+    }
+}
+
+#[test]
+fn stats_survive_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .update(1_000, policy(), |engine| {
+            for id in 0..120 {
+                let mut reading = sample(Severity::Critical, 1);
+                reading.evidence_ids.push("x".repeat(1_200));
+                engine.observe(key(id), Some(reading), 1_000, policy());
+            }
+        })
+        .unwrap();
+    assert!(dir.path().join("sent.jsonl.1").exists());
+    assert!(store.records().len() < 120);
+    assert!(store
+        .feedback(&key(0).id(), Feedback::Wrong, "", 2_000, policy(), false)
+        .unwrap());
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    assert!(store.records().len() < 120);
+    assert_eq!(
+        store.stats()["crash_loop"],
+        RuleStats {
+            sent: 120,
+            resolved: 0,
+            wrong: 1,
+        }
+    );
+}
+
+#[test]
+fn feedback_note_is_cleaned_and_capped_at_200() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .update(1_000, policy(), |engine| {
+            engine.observe(key(1), Some(sample(Severity::Warning, 1)), 1_000, policy());
+        })
+        .unwrap();
+    let id = key(1).id();
+    let note = format!("a\n\t\u{001b}b{}", "é".repeat(250));
+    assert!(store
+        .feedback(&id, Feedback::Wrong, &note, MARKED_AT, policy(), false)
+        .unwrap());
+    let record = contents(&dir.path().join("feedback.jsonl"));
+    assert_eq!(
+        record,
+        json!({
+            "at": MARKED_AT, "item": id, "kind": "crash_loop", "subject": "worker",
+            "verdict": "wrong", "note": format!("ab{}", "é".repeat(198)),
+        })
+    );
+}
+
+#[test]
+fn dry_run_writes_no_feedback_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .update(1_000, policy(), |engine| {
+            engine.observe(key(1), Some(sample(Severity::Critical, 1)), 1_000, policy());
+        })
+        .unwrap();
+    let checkpoint = dir.path().join("items.json");
+    let ledger = dir.path().join("sent.jsonl");
+    let before = fs::read(&checkpoint).unwrap();
+    let sent = fs::read(&ledger).unwrap();
+    for verdict in [Feedback::Wrong, Feedback::Resolved] {
+        assert!(store
+            .feedback(&key(1).id(), verdict, "preview", MARKED_AT, policy(), true)
+            .unwrap());
+    }
+    assert!(!store
+        .feedback(
+            "missing",
+            Feedback::Wrong,
+            "ignored",
+            MARKED_AT,
+            policy(),
+            false
+        )
+        .unwrap());
+    assert_eq!(store.engine().items().next().unwrap().1, None);
+    assert_eq!(store.stats()["crash_loop"].wrong, 0);
+    assert_eq!(store.stats()["crash_loop"].resolved, 0);
+    assert_eq!(fs::read(&checkpoint).unwrap(), before);
+    assert_eq!(fs::read(&ledger).unwrap(), sent);
+    assert!(!dir.path().join("feedback.jsonl").exists());
+}
+
+#[test]
+fn feedback_rotates_and_keeps_private_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .update(1_000, policy(), |engine| {
+            engine.observe(key(1), Some(sample(Severity::Warning, 1)), 1_000, policy());
+        })
+        .unwrap();
+    let id = key(1).id();
+    let active = dir.path().join("feedback.jsonl");
+    let previous = dir.path().join("feedback.jsonl.1");
+    let note = "🦀".repeat(200);
+    assert!(store
+        .feedback(&id, Feedback::Wrong, &note, MARKED_AT, policy(), false)
+        .unwrap());
+    let line = fs::read(&active).unwrap();
+    let segment = line.repeat(256 * 1024 / line.len());
+    fs::write(&active, &segment).unwrap();
+
+    assert!(store
+        .feedback(&id, Feedback::Wrong, &note, MARKED_AT + 1, policy(), false)
+        .unwrap());
+    assert_eq!(contents(&active)["at"], MARKED_AT + 1);
+    assert_eq!(fs::read(&previous).unwrap(), segment);
+    for path in [active, previous] {
+        let meta = fs::metadata(path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(meta.len() <= 256 * 1024);
+    }
+    let memory = serde_json::to_value(store.engine()).unwrap();
+    assert_eq!(
+        memory["memory"][&id],
+        json!({"count": 2, "until": EXPIRES + 1})
+    );
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.stats()["crash_loop"].wrong, 2);
+}
+
+#[test]
+fn reopening_finishes_an_interrupted_feedback_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .update(1_000, policy(), |engine| {
+            engine.observe(key(1), Some(sample(Severity::Warning, 1)), 1_000, policy());
+        })
+        .unwrap();
+    let id = key(1).id();
+    let path = dir.path().join("feedback.jsonl");
+    assert!(store
+        .feedback(&id, Feedback::Wrong, "first", MARKED_AT, policy(), false)
+        .unwrap());
+    let offset = fs::metadata(&path).unwrap().len() as usize;
+    assert!(store
+        .feedback(
+            &id,
+            Feedback::Resolved,
+            "next",
+            MARKED_AT + 1,
+            policy(),
+            false
+        )
+        .unwrap());
+    drop(store);
+
+    let lines = fs::read(&path).unwrap();
+    let record: Value = serde_json::from_slice(&lines[offset..]).unwrap();
+    let checkpoint = dir.path().join("items.json");
+    let mut state = contents(&checkpoint);
+    state["pending_feedback"] = json!({"offset": offset, "record": record});
+    let interrupted = serde_json::to_vec(&state).unwrap();
+    for written in [offset, offset + 5, lines.len()] {
+        fs::write(&checkpoint, &interrupted).unwrap();
+        fs::write(&path, &lines[..written]).unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), lines);
+        assert!(contents(&checkpoint)["pending_feedback"].is_null());
+        assert_eq!(store.stats()["crash_loop"].resolved, 1);
+    }
 }

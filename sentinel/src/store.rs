@@ -1,16 +1,17 @@
-//! Private state and a two-segment JSON Lines ledger.
+//! Private state and rotating alert and feedback logs.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use oxidepm_adapter_proto::messages::LogLine;
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::delta::{Alert, Engine, Policy};
-use crate::rules::Options;
+use crate::delta::{Alert, Engine, Feedback, Policy, Transition};
+use crate::rules::{clean_with_limit, Options};
 
 const SEGMENT_BYTES: u64 = 64 * 1024;
 const CHECKPOINT: &str = "items.json";
@@ -20,6 +21,10 @@ const PREVIOUS: &str = "sent.jsonl.1";
 const EVIDENCE: &str = "log-evidence.jsonl";
 const EVIDENCE_PREVIOUS: &str = "log-evidence.jsonl.1";
 const EVIDENCE_BYTES: u64 = 256 * 1024;
+const FEEDBACK: &str = "feedback.jsonl";
+const FEEDBACK_PREVIOUS: &str = "feedback.jsonl.1";
+const FEEDBACK_BYTES: u64 = 256 * 1024;
+const NOTE_CHARS: usize = 200;
 
 #[derive(Serialize)]
 pub struct LogEvidence {
@@ -71,6 +76,23 @@ pub enum Disposition {
     WouldPublish,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RuleStats {
+    pub sent: u64,
+    pub resolved: u64,
+    pub wrong: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct FeedbackRecord {
+    at: u64,
+    item: String,
+    kind: String,
+    subject: String,
+    verdict: Feedback,
+    note: String,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Checkpoint {
     engine: Engine,
@@ -78,6 +100,20 @@ struct Checkpoint {
     options: Options,
     sequence: u64,
     pending: Vec<Record>,
+    #[serde(default)]
+    stats: BTreeMap<String, RuleStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_feedback: Option<PendingFeedback>,
+}
+
+impl Checkpoint {
+    fn finish_feedback(&mut self, dir: &Path) -> io::Result<()> {
+        if let Some(pending) = self.pending_feedback.take() {
+            pending.flush(dir)?;
+            save(dir, self)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct Store {
@@ -89,7 +125,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Self> {
-        let checkpoint: Checkpoint = match open_existing(&dir.join(CHECKPOINT), false)? {
+        let mut checkpoint: Checkpoint = match open_existing(&dir.join(CHECKPOINT), false)? {
             Some(file) => decode(file)?,
             None => Checkpoint::default(),
         };
@@ -98,6 +134,7 @@ impl Store {
             return Err(invalid("Sentinel state is older than its ledger"));
         }
         ledger.flush(dir, &checkpoint.pending)?;
+        checkpoint.finish_feedback(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             checkpoint,
@@ -114,6 +151,47 @@ impl Store {
         &self.ledger.records
     }
 
+    pub fn stats(&self) -> &BTreeMap<String, RuleStats> {
+        &self.checkpoint.stats
+    }
+
+    pub fn feedback(
+        &mut self,
+        id: &str,
+        verdict: Feedback,
+        note: &str,
+        now: u64,
+        policy: Policy,
+        dry_run: bool,
+    ) -> io::Result<bool> {
+        let Some((item, _)) = self.engine().items().find(|(item, _)| item.id == id) else {
+            return Ok(false);
+        };
+        if dry_run {
+            return Ok(true);
+        }
+        self.ensure_writable()?;
+        let feedback = FeedbackRecord {
+            at: now,
+            item: item.id.clone(),
+            kind: item.key.kind.clone(),
+            subject: item.sample.label.clone(),
+            verdict,
+            note: clean_with_limit(note, NOTE_CHARS),
+        };
+        let mut engine = self.checkpoint.engine.clone();
+        engine.feedback(id, verdict, now, policy);
+        let alerts = engine.due(now, policy);
+        self.commit(
+            engine,
+            self.checkpoint.options.clone(),
+            now,
+            alerts,
+            Some(feedback),
+        )?;
+        Ok(true)
+    }
+
     pub fn write_log_evidence<'a>(
         &self,
         evidence: impl IntoIterator<Item = &'a LogEvidence>,
@@ -123,14 +201,14 @@ impl Store {
             return Ok(());
         }
         let path = self.dir.join(EVIDENCE);
-        let (mut file, mut bytes) = open_evidence(&path)?;
+        let (mut file, mut bytes) = open_log_segment(&path, EVIDENCE_BYTES)?;
         for record in evidence {
             let mut line = serde_json::to_vec(record)?;
             line.push(b'\n');
             if bytes.saturating_add(line.len() as u64) > EVIDENCE_BYTES {
                 file.sync_data()?;
                 fs::rename(&path, self.dir.join(EVIDENCE_PREVIOUS))?;
-                (file, bytes) = open_evidence(&path)?;
+                (file, bytes) = open_log_segment(&path, EVIDENCE_BYTES)?;
             }
             file.write_all(&line)?;
             bytes += line.len() as u64;
@@ -154,20 +232,22 @@ impl Store {
         policy: Policy,
         change: impl FnOnce(&mut Engine, &mut Options) -> T,
     ) -> io::Result<T> {
-        if self.failed {
-            return Err(io::Error::other("restart Sentinel to reopen its state"));
-        }
+        self.ensure_writable()?;
         let mut engine = self.checkpoint.engine.clone();
         let mut options = self.checkpoint.options.clone();
         let result = change(&mut engine, &mut options);
         let alerts = engine.due(now, policy);
         if engine != self.checkpoint.engine || options != self.checkpoint.options {
-            if let Err(error) = self.commit(engine, options, now, alerts) {
-                self.failed = true;
-                return Err(error);
-            }
+            self.commit(engine, options, now, alerts, None)?;
         }
         Ok(result)
+    }
+
+    fn ensure_writable(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("restart Sentinel to reopen its state"));
+        }
+        Ok(())
     }
 
     fn commit(
@@ -176,14 +256,21 @@ impl Store {
         options: Options,
         now: u64,
         alerts: Vec<Alert>,
+        feedback: Option<FeedbackRecord>,
     ) -> io::Result<()> {
+        self.failed = true;
         let mut sequence = self.checkpoint.sequence;
+        let mut stats = self.checkpoint.stats.clone();
         let pending = alerts
             .into_iter()
             .map(|alert| {
                 sequence = sequence
                     .checked_add(1)
                     .ok_or_else(|| invalid("Sentinel ledger sequence exhausted"))?;
+                if matches!(alert.transition, Transition::New | Transition::Worsening) {
+                    let rule = stats.entry(alert.item.key.kind.clone()).or_default();
+                    rule.sent = rule.sent.saturating_add(1);
+                }
                 Ok(Record {
                     sequence,
                     at: now,
@@ -193,22 +280,89 @@ impl Store {
                 })
             })
             .collect::<io::Result<_>>()?;
-        let checkpoint = Checkpoint {
+        let pending_feedback = if let Some(feedback) = feedback {
+            let rule = stats.entry(feedback.kind.clone()).or_default();
+            let count = match feedback.verdict {
+                Feedback::Resolved => &mut rule.resolved,
+                Feedback::Wrong => &mut rule.wrong,
+            };
+            *count = count.saturating_add(1);
+            Some(PendingFeedback::prepare(&self.dir, feedback)?)
+        } else {
+            None
+        };
+        let mut checkpoint = Checkpoint {
             engine,
             options,
             sequence,
             pending,
+            stats,
+            pending_feedback,
         };
         // Save the baseline and records together. On reopen, append only sequences missing
         // from the ledger, including any record interrupted while its line was being written.
         save(&self.dir, &checkpoint)?;
         self.ledger.flush(&self.dir, &checkpoint.pending)?;
+        checkpoint.finish_feedback(&self.dir)?;
         self.checkpoint = checkpoint;
+        self.failed = false;
         Ok(())
     }
 }
 
-fn open_evidence(path: &Path) -> io::Result<(File, u64)> {
+#[derive(Deserialize, Serialize)]
+struct PendingFeedback {
+    offset: u64,
+    record: FeedbackRecord,
+}
+
+impl PendingFeedback {
+    fn prepare(dir: &Path, record: FeedbackRecord) -> io::Result<Self> {
+        let path = dir.join(FEEDBACK);
+        let (file, mut offset) = open_log_segment(&path, FEEDBACK_BYTES)?;
+        let bytes = feedback_line(&record)?.len() as u64;
+        if offset.saturating_add(bytes) > FEEDBACK_BYTES {
+            file.sync_data()?;
+            fs::rename(&path, dir.join(FEEDBACK_PREVIOUS))?;
+            File::open(dir)?.sync_all()?;
+            offset = 0;
+        }
+        Ok(Self { offset, record })
+    }
+
+    fn flush(&self, dir: &Path) -> io::Result<()> {
+        let (mut file, bytes) = open_private_log(&dir.join(FEEDBACK))?;
+        let line = feedback_line(&self.record)?;
+        let written = bytes
+            .checked_sub(self.offset)
+            .filter(|written| *written <= line.len() as u64 && bytes <= FEEDBACK_BYTES)
+            .ok_or_else(|| invalid("Sentinel feedback log is out of sync"))?
+            as usize;
+        let mut prefix = vec![0; written];
+        file.read_exact_at(&mut prefix, self.offset)?;
+        if prefix != line[..written] {
+            return Err(invalid(
+                "Sentinel feedback log does not match its checkpoint",
+            ));
+        }
+        // The checkpoint records the offset before the append. A restart can finish the same
+        // line whether the previous write appended none, some or all of its bytes.
+        file.write_all(&line[written..])?;
+        file.sync_data()?;
+        File::open(dir)?.sync_all()
+    }
+}
+
+fn feedback_line(record: &FeedbackRecord) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    if line.len() as u64 > FEEDBACK_BYTES {
+        return Err(invalid("Sentinel feedback record exceeds its segment size"));
+    }
+    Ok(line)
+}
+
+fn open_private_log(path: &Path) -> io::Result<(File, u64)> {
     let file = File::from(rustix::fs::open(
         path,
         OFlags::RDWR | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK,
@@ -216,11 +370,17 @@ fn open_evidence(path: &Path) -> io::Result<(File, u64)> {
     )?);
     let meta = file.metadata()?;
     if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
-        return Err(invalid("log evidence must be a private regular file"));
+        return Err(invalid(format!(
+            "{} must be a private regular file",
+            path.display()
+        )));
     }
-    let mut bytes = meta.len();
-    if bytes != 0 && bytes < EVIDENCE_BYTES {
-        use std::os::unix::fs::FileExt as _;
+    Ok((file, meta.len()))
+}
+
+fn open_log_segment(path: &Path, limit: u64) -> io::Result<(File, u64)> {
+    let (file, mut bytes) = open_private_log(path)?;
+    if bytes != 0 && bytes < limit {
         let mut last = [0];
         file.read_exact_at(&mut last, bytes - 1)?;
         if last[0] != b'\n' {
