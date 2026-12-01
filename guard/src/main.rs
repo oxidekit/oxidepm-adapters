@@ -54,6 +54,7 @@ struct LaneSample {
 
 enum Work {
     Sample,
+    RecordMounts,
     RecordLane(LaneSample),
 }
 
@@ -76,17 +77,26 @@ impl Monitor {
         };
         let mut timer = time::interval(period);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let forecast_period = Duration::from_secs(u64::from(config.interval_seconds));
+        let mut forecast_timer =
+            time::interval_at(time::Instant::now() + forecast_period, forecast_period);
+        forecast_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             let work = tokio::select! {
                 biased;
                 _ = stop.changed() => break,
                 _ = timer.tick() => Work::Sample,
+                _ = forecast_timer.tick() => Work::RecordMounts,
                 Some(sample) = self.scans.recv() => Work::RecordLane(sample),
             };
             // Mount queries and state writes may block. Keep the protocol responsive.
             match task::spawn_blocking(move || {
                 let notes = match work {
                     Work::Sample => self.sample(&mut series),
+                    Work::RecordMounts => {
+                        self.record_mounts(&mut series);
+                        Vec::new()
+                    }
                     Work::RecordLane(sample) => {
                         series.record_lane(&sample.lane, sample.at, sample.allocated_bytes);
                         Vec::new()
@@ -138,18 +148,9 @@ impl Monitor {
     fn sample(&mut self, series: &mut Series) -> Vec<String> {
         let crossings = self.evaluator.refresh(&SystemClock, &self.sampler);
         let now = Utc::now();
-        let mut status = self.evaluator.status();
-        for (mount, free_bytes, floors) in self.evaluator.fresh_disk_readings() {
-            series.record_mount(mount, now.timestamp(), free_bytes);
-            if let Some(floors) = floors {
-                let forecast = series.forecast(
-                    mount,
-                    now.timestamp(),
-                    free_bytes,
-                    floors,
-                    self.evaluator.lanes_on_mount(mount),
-                );
-                status.forecast.insert(mount.to_owned(), forecast);
+        if self.status.borrow().sampled_at.is_none() {
+            for (mount, free_bytes) in self.evaluator.fresh_disk_readings() {
+                series.record_mount(mount, now.timestamp(), free_bytes);
             }
         }
         let saved = self.store.state.lock().unwrap().save_sample(
@@ -158,14 +159,50 @@ impl Monitor {
             crossings,
             now,
         );
-        self.status.send_replace(Arc::new(Machine {
-            status,
-            sampled_at: Some(Instant::now()),
-        }));
+        self.publish(
+            series,
+            now.timestamp(),
+            Some(Instant::now()),
+            self.evaluator.fresh_disk_readings(),
+        );
         saved.unwrap_or_else(|error| {
             eprintln!("guard: could not save state.json: {error}");
             Vec::new()
         })
+    }
+
+    fn record_mounts(&self, series: &mut Series) {
+        let readings: Vec<_> = self.sampler.disk_readings().collect();
+        let now = Utc::now().timestamp();
+        for &(mount, free_bytes) in &readings {
+            series.record_mount(mount, now, free_bytes);
+        }
+        let sampled_at = self.status.borrow().sampled_at;
+        self.publish(series, now, sampled_at, readings);
+    }
+
+    fn publish<'a>(
+        &self,
+        series: &Series,
+        now: i64,
+        sampled_at: Option<Instant>,
+        readings: impl IntoIterator<Item = (&'a str, u64)>,
+    ) {
+        let mut status = self.evaluator.status();
+        for (mount, free_bytes) in readings {
+            if let Some(floors) = self.evaluator.disk_floors(mount) {
+                let forecast = series.forecast(
+                    mount,
+                    now,
+                    free_bytes,
+                    floors,
+                    self.evaluator.lanes_on_mount(mount),
+                );
+                status.forecast.insert(mount.to_owned(), forecast);
+            }
+        }
+        self.status
+            .send_replace(Arc::new(Machine { status, sampled_at }));
     }
 }
 

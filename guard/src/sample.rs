@@ -60,6 +60,12 @@ impl ProcSampler {
     pub fn new(mounts: BTreeMap<String, PathBuf>) -> Self {
         Self { mounts }
     }
+
+    pub fn disk_readings(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.mounts
+            .iter()
+            .filter_map(|(name, path)| Some((name.as_str(), disk_free_bytes(path)?)))
+    }
 }
 
 impl Sampler for ProcSampler {
@@ -90,11 +96,11 @@ impl Sampler for ProcSampler {
             };
             add_readings(&mut sample, names, readings);
         }
-        for (name, path) in &self.mounts {
-            if let Some(bytes) = disk_free_bytes(path) {
-                sample.insert(disk_metric(name), Reading::Value(MetricValue::Bytes(bytes)));
-            }
-        }
+        sample.extend(
+            self.disk_readings().map(|(name, bytes)| {
+                (disk_metric(name), Reading::Value(MetricValue::Bytes(bytes)))
+            }),
+        );
         Ok(sample)
     }
 }

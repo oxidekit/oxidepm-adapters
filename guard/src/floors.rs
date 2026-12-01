@@ -500,15 +500,18 @@ impl Evaluator {
         hard_crossings
     }
 
-    pub fn fresh_disk_readings(&self) -> impl Iterator<Item = (&str, u64, Option<DiskFloors>)> {
+    pub fn fresh_disk_readings(&self) -> impl Iterator<Item = (&str, u64)> {
         self.metrics.iter().filter_map(|(name, metric)| {
             let mount = disk_mount(name)?;
             let MetricValue::Bytes(free_bytes) = metric.snapshot.value? else {
                 return None;
             };
-            (metric.snapshot.misses == 0)
-                .then(|| (mount, free_bytes, metric.rule.and_then(Rule::disk_floors)))
+            (metric.snapshot.misses == 0).then_some((mount, free_bytes))
         })
+    }
+
+    pub fn disk_floors(&self, mount: &str) -> Option<DiskFloors> {
+        self.metrics.get(&disk_metric(mount))?.rule?.disk_floors()
     }
 
     pub fn lanes_on_mount<'a>(&'a self, mount: &'a str) -> impl Iterator<Item = &'a str> {

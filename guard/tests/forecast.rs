@@ -503,3 +503,31 @@ fn hard_floor_notes_are_spaced_per_mount_across_restart() {
     assert!(sample(30, 1100, false).is_empty());
     assert_eq!(sample(32, 900, false), event);
 }
+
+#[test]
+fn the_forecast_samples_even_between_floor_checks() {
+    use oxidepm_runtime_testkit::{wait_for, Env};
+    use serde_json::Value;
+
+    let mut env = Env::bare(&[]);
+    let state_dir = env.adapter_state_dir("guard");
+    install_guard(
+        &mut env,
+        r#"
+        sample_interval_seconds = 3600
+        [mounts]
+        scratch = '/proc/meminfo'
+        [forecast]
+        interval_seconds = 1
+        "#,
+    );
+    let path = state_dir.join("series.json");
+    assert!(
+        wait_for(25, || path.is_file()),
+        "forecast did not save ten samples"
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let points = saved["mounts"]["scratch"].as_array().unwrap();
+    assert!(points.len() >= 10);
+    assert!(points.iter().all(|point| point[1] == 0));
+}

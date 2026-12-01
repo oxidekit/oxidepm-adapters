@@ -304,6 +304,57 @@ misses set `sampler_stale` and the reason reports the value as unknown.
 A successful read clears the flag. Failed reads of configured metrics
 delay combined recovery.
 
+## Growth forecast
+
+Guard keeps recent free-space readings for each configured mount and
+allocated-byte totals from completed scans of each configured ledger lane.
+It samples mounts at startup and at the forecast interval. Lane scans
+contribute a sample when all roots are readable. Guard writes the history to
+an owner-only `series.json` in its state directory after batches of ten new
+samples and at shutdown. A damaged history is ignored.
+
+```toml
+[forecast]
+interval_seconds = 300
+window_hours = 24
+retain_days = 7
+
+[mounts]
+scratch = "/srv/build"
+
+[floors.disk_free_min_bytes]
+scratch = 21474836480
+
+[ledger.lanes.release]
+roots = ["/srv/build/release"]
+mount = "scratch"
+```
+
+The example uses the default forecast settings. The sample interval is
+1 to 3600 seconds, retention is 1 to 7 days, and the window is at least
+one hour and fits within retention. For mounts with floors, Guard takes the
+median of the free-space changes in overlapping one-hour windows. A
+shrinking trend produces estimated hours to the warning and freeze enter
+thresholds. A crossed threshold has zero hours remaining. The estimate is
+empty when history is too short or free space is flat or growing. Guard
+ranks up to three lanes assigned to that mount by bytes gained in the
+window and shows their growth rates in GiB per hour.
+
+Use `oxidepm guard ledger --forecast` for the forecast lines or add
+`--json` for the underlying estimates. `oxidepm guard explain` includes
+the same lines. `guard status` and `status.v1.json` include a `forecast`
+map keyed by mount and a `paused_lanes` map keyed by lane with its queue
+reason.
+
+A lane's optional `mount` must name an entry in `[mounts]`. New gate
+tickets submitted with `--lane` wait while that mount is in warning
+(`disk_soft_floor_MOUNT`) or freeze (`disk_hard_floor_MOUNT`). Guard uses
+the metric's existing dwell and exit thresholds when granting tickets
+again. Other gate rules still apply. The hard floor also sets
+`critical: true` on that mount's disk metric and sends a host audit note
+on entry, at most once every 30 seconds per mount. These disk holds affect
+gate tickets only. Apps started through OxidePM are unaffected.
+
 ## Slot rules
 
 Each pool has a floor (`min_slots`) and a ceiling (`max_slots`). The ceiling
