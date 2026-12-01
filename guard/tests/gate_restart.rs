@@ -51,6 +51,7 @@ fn restart_keeps_grant_order_and_leases() {
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
+        lane_hold_reason: &|_| None,
     };
     let active = gate
         .submit(
@@ -122,6 +123,7 @@ fn damaged_gate_json_starts_empty() {
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
+        lane_hold_reason: &|_| None,
     };
 
     let state_json = dir.path().join("state.json");
@@ -154,6 +156,7 @@ fn rejects_inconsistent_active_tickets_on_load() {
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
+        lane_hold_reason: &|_| None,
     };
     let mut gate = Gate::new(&config);
     gate.submit(request("a"), now(0), &env).unwrap();
@@ -193,6 +196,7 @@ fn reading_and_writing_gate_state_uses_only_the_committed_file() {
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
+        lane_hold_reason: &|_| None,
     };
     gate.submit(request("a"), now(0), &env).unwrap();
     assert!(Gate::load(dir.path(), &config)
@@ -226,6 +230,7 @@ fn a_reduced_ceiling_preserves_live_leases_and_skips_oversized_waiters() {
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
+        lane_hold_reason: &|_| None,
     };
     let large = |project| Request {
         weight: 2,
@@ -279,6 +284,7 @@ fn job_log_lines_and_rotation() {
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
+        lane_hold_reason: &|_| None,
     };
     let done = gate.submit(request("a"), now(0), &env).unwrap().id;
     let failed = gate.submit(request("b"), now(1), &env).unwrap().id;
@@ -372,6 +378,7 @@ fn replays_a_finish_across_partial_and_complete_log_writes() {
         slots: &slots,
         frozen: false,
         hold_reason: &|_| None,
+        lane_hold_reason: &|_| None,
     };
     let id = gate.submit(request("a"), now(0), &env).unwrap().id;
     gate.tick(now(1), &env);

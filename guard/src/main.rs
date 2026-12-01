@@ -128,7 +128,7 @@ async fn main() {
         let mut config = Config::load(state_dir).unwrap_or_else(|error| refuse(error));
         let state = State::read(state_dir)
             .unwrap_or_else(|error| refuse(format_args!("state.json: {error}")));
-        let ledger_config = std::mem::take(&mut config.ledger);
+        let ledger_config = &config.ledger;
         let protection = Arc::new(Protection::new(
             &config.protected_paths,
             &config.protected_names,
@@ -140,7 +140,7 @@ async fn main() {
             .collect();
         let ledger = Ledger::open_with_protection(
             state_dir,
-            &ledger_config,
+            ledger_config,
             protection.clone(),
             Instant::now(),
         );

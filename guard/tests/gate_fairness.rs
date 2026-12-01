@@ -39,6 +39,7 @@ fn env(slots: &BTreeMap<String, u32>) -> Env<'_> {
         slots,
         frozen: false,
         hold_reason: &|_| None,
+        lane_hold_reason: &|_| None,
     }
 }
 

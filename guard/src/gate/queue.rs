@@ -711,6 +711,9 @@ fn queue_reason(
     if let Some(reason) = (env.hold_reason)(ticket) {
         return Some(format!("held: {reason}"));
     }
+    if let Some(reason) = ticket.lane.as_deref().and_then(env.lane_hold_reason) {
+        return Some(reason.to_owned());
+    }
     if env.frozen {
         return Some("machine_frozen".to_owned());
     }

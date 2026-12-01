@@ -118,6 +118,7 @@ pub struct Env<'a> {
     pub project_caps: &'a ProjectCaps<'a>,
     pub frozen: bool,
     pub hold_reason: &'a dyn Fn(&Ticket) -> Option<String>,
+    pub lane_hold_reason: &'a dyn Fn(&str) -> Option<&'a str>,
 }
 
 #[derive(Debug)]

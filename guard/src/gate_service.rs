@@ -252,6 +252,8 @@ impl GateService {
                 .find(|rule| ticket.tags.contains(&rule.tag))
                 .map(|rule| rule.reason.clone())
         };
+        let lane_hold_reason =
+            |lane: &str| machine.status.paused_lanes.get(lane).map(String::as_str);
         let no_slots = BTreeMap::new();
         let env = Env {
             project_caps: &project_caps,
@@ -262,6 +264,7 @@ impl GateService {
             },
             frozen: machine.status.state == GuardLevel::Freeze,
             hold_reason: &hold_reason,
+            lane_hold_reason: &lane_hold_reason,
         };
         let mut next = live.gate.clone();
         let advance_first = command

@@ -52,6 +52,7 @@ pub struct Status {
     pub metrics: BTreeMap<String, MetricStatus>,
     pub slots: BTreeMap<String, u32>,
     pub slot_reasons: Vec<SlotChange>,
+    pub paused_lanes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -377,6 +378,7 @@ pub struct Evaluator {
     dwell: Duration,
     release_spacing: Duration,
     slots: Slots,
+    lane_mounts: BTreeMap<String, String>,
 }
 
 impl Evaluator {
@@ -413,6 +415,12 @@ impl Evaluator {
             dwell: Duration::from_secs(u64::from(config.minimum_dwell_seconds)),
             release_spacing: Duration::from_secs(u64::from(config.release_spacing_seconds)),
             slots: Slots::new(config, snapshot.slots, snapshot.state, now)?,
+            lane_mounts: config
+                .ledger
+                .lanes
+                .iter()
+                .filter_map(|(lane, settings)| Some((lane.clone(), settings.mount.clone()?)))
+                .collect(),
         })
     }
 
@@ -487,6 +495,18 @@ impl Evaluator {
                 .collect(),
             slots: self.slots.counts(),
             slot_reasons: self.slots.history(),
+            paused_lanes: self
+                .lane_mounts
+                .iter()
+                .filter_map(|(lane, mount)| {
+                    let level = match self.metrics.get(&disk_metric(mount))?.snapshot.level {
+                        Level::Warn => "soft",
+                        Level::Freeze => "hard",
+                        Level::Ok => return None,
+                    };
+                    Some((lane.clone(), format!("disk_{level}_floor_{mount}")))
+                })
+                .collect(),
         }
     }
 }

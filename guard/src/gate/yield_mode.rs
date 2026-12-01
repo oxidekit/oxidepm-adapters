@@ -323,6 +323,7 @@ mod tests {
             project_caps: &ProjectCaps::default(),
             frozen: false,
             hold_reason: &|_| None,
+            lane_hold_reason: &|_| None,
         };
         let submitted = gate
             .submit(
