@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{JudgeRules, RunResult};
+use super::{JudgeRules, ProofClass, RunResult};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +14,7 @@ pub enum Verdict {
 #[serde(rename_all = "snake_case")]
 pub enum ReasonCode {
     SuiteMismatch,
+    HumanProofClassNotJudged,
     NonzeroExit,
     TooManyFailures,
     TooManyErrors,
@@ -36,6 +37,7 @@ impl ReasonCode {
     fn text(self) -> &'static str {
         match self {
             Self::SuiteMismatch => "result suite does not match the rules",
+            Self::HumanProofClassNotJudged => "human proof claims require a person",
             Self::NonzeroExit => "runner exited with a nonzero code",
             Self::TooManyFailures => "failed test count exceeds the limit",
             Self::TooManyErrors => "test error count exceeds the limit",
@@ -71,12 +73,14 @@ pub struct Reason {
 pub struct Judgement {
     pub verdict: Verdict,
     pub reasons: Vec<Reason>,
+    pub proof_class: Option<ProofClass>,
 }
 
 impl Judgement {
-    fn stop(verdict: Verdict, code: ReasonCode) -> Self {
+    fn stop(verdict: Verdict, code: ReasonCode, proof_class: Option<ProofClass>) -> Self {
         Self {
             verdict,
+            proof_class,
             reasons: vec![Reason {
                 code,
                 text: code.text().into(),
@@ -115,11 +119,16 @@ pub fn evaluate(
     use ReasonCode::*;
     use Verdict::{Fail, Inconclusive};
 
-    let fail = |code| Judgement::stop(Fail, code);
-    let inconclusive = |code| Judgement::stop(Inconclusive, code);
+    let proof_class = (result.proof_class <= ProofClass::Container)
+        .then(|| result.proof_class.min(rules.max_proof_class));
+    let fail = |code| Judgement::stop(Fail, code, proof_class);
+    let inconclusive = |code| Judgement::stop(Inconclusive, code, proof_class);
     let counts = &result.tests;
     if result.suite != rules.suite {
         return inconclusive(SuiteMismatch);
+    }
+    if proof_class.is_none() {
+        return inconclusive(HumanProofClassNotJudged);
     }
     if result.exit_code != 0 {
         return fail(NonzeroExit);
@@ -175,6 +184,7 @@ pub fn evaluate(
     }
     Judgement {
         verdict: Verdict::Pass,
+        proof_class,
         reasons: Vec::new(),
     }
 }

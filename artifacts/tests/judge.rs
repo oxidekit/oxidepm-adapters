@@ -373,3 +373,52 @@ fn manifest_entries_must_exist_and_match() {
         assert_reason(evaluate(&result, &rules, None, &mut facts), verdict, reason);
     }
 }
+
+#[test]
+fn caps_machine_proof_classes_without_upgrading_them() {
+    use oxidepm_adapter_artifacts::judge::ProofClass::*;
+
+    let classes = [
+        BotProven,
+        Compiled,
+        Unit,
+        Integration,
+        Container,
+        PlayerSeen,
+        OwnerSeen,
+    ];
+    let mut result = run_input();
+    let mut rules = rules_input();
+    for (claim_index, claim) in classes[..5].iter().enumerate() {
+        result.proof_class = *claim;
+        for (cap_index, cap) in classes.iter().enumerate() {
+            rules.max_proof_class = *cap;
+            let judgement = evaluate(&result, &rules, None, &mut Facts::default());
+            assert_eq!(judgement.verdict, Verdict::Pass);
+            assert_eq!(
+                judgement.proof_class,
+                Some(classes[claim_index.min(cap_index)]),
+                "{claim:?} capped at {cap:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn human_proof_claims_are_inconclusive() {
+    use oxidepm_adapter_artifacts::judge::ProofClass::*;
+
+    let mut result = run_input();
+    let mut rules = rules_input();
+    rules.max_proof_class = OwnerSeen;
+    for claim in [PlayerSeen, OwnerSeen] {
+        result.proof_class = claim;
+        let judgement = evaluate(&result, &rules, None, &mut Facts::default());
+        assert_eq!(judgement.proof_class, None);
+        assert_reason(
+            judgement,
+            Verdict::Inconclusive,
+            ReasonCode::HumanProofClassNotJudged,
+        );
+    }
+}
