@@ -1,5 +1,8 @@
 use oxidepm_adapter_artifacts::judge::JudgeRules;
 use oxidepm_adapter_artifacts::judge::RunResult;
+use oxidepm_adapter_artifacts::judge::{
+    evaluate, FileFacts, FileProblem, Judgement, ManifestCheck, ReasonCode, Verdict,
+};
 use serde_json::{json, Value};
 
 const RESULT: &[u8] = include_bytes!("fixtures/judge/run-result.json");
@@ -130,5 +133,243 @@ fn rejects_invalid_rules() {
             JudgeRules::parse(format!("{base}{extra}").as_bytes()).is_err(),
             "{extra}"
         );
+    }
+}
+
+struct Facts {
+    results: Result<i128, FileProblem>,
+    manifest: ManifestCheck,
+}
+
+impl Default for Facts {
+    fn default() -> Self {
+        Self {
+            results: Ok(1000),
+            manifest: ManifestCheck::Matches,
+        }
+    }
+}
+
+impl FileFacts for Facts {
+    fn results_mtime(&mut self, path: &str) -> Result<i128, FileProblem> {
+        assert_eq!(path, "out/results.xml");
+        self.results
+    }
+
+    fn manifest_entries(&mut self, paths: &[String]) -> ManifestCheck {
+        assert_eq!(paths, ["out/evidence.txt"]);
+        self.manifest
+    }
+}
+
+fn run_input() -> RunResult {
+    RunResult::parse(RESULT).unwrap()
+}
+
+fn rules_input() -> JudgeRules {
+    JudgeRules::parse(RULES).unwrap()
+}
+
+fn assert_reason(judgement: Judgement, verdict: Verdict, reason: ReasonCode) {
+    assert_eq!(judgement.verdict, verdict, "{judgement:?}");
+    assert_eq!(judgement.reasons.len(), 1, "{judgement:?}");
+    assert_eq!(judgement.reasons[0].code, reason, "{judgement:?}");
+}
+
+#[test]
+fn zero_exit_with_failed_tests_fails() {
+    let mut result = run_input();
+    result.tests.passed -= 3;
+    result.tests.failed = 3;
+    let rules = rules_input();
+    assert_reason(
+        evaluate(&result, &rules, None, &mut Facts::default()),
+        Verdict::Fail,
+        ReasonCode::TooManyFailures,
+    );
+}
+
+#[test]
+fn exit_code_and_error_limit_are_checked_before_file_facts() {
+    let mut result = run_input();
+    result.exit_code = 7;
+    result.tests.passed -= 1;
+    result.tests.errors = 1;
+    let mut rules = rules_input();
+    let mut facts = Facts {
+        results: Err(FileProblem::Missing),
+        ..Facts::default()
+    };
+    assert_reason(
+        evaluate(&result, &rules, None, &mut facts),
+        Verdict::Fail,
+        ReasonCode::NonzeroExit,
+    );
+    result.exit_code = 0;
+    assert_reason(
+        evaluate(&result, &rules, None, &mut facts),
+        Verdict::Fail,
+        ReasonCode::TooManyErrors,
+    );
+    rules.max_errors = 1;
+    assert_reason(
+        evaluate(&result, &rules, None, &mut facts),
+        Verdict::Inconclusive,
+        ReasonCode::MissingResultsFile,
+    );
+    result.suite = "another.suite".into();
+    result.exit_code = 7;
+    assert_reason(
+        evaluate(&result, &rules, None, &mut facts),
+        Verdict::Inconclusive,
+        ReasonCode::SuiteMismatch,
+    );
+}
+
+#[test]
+fn required_results_are_inconclusive_when_missing_and_fail_when_stale() {
+    let mut result = run_input();
+    let mut rules = rules_input();
+    let mut facts = Facts {
+        results: Err(FileProblem::Missing),
+        ..Facts::default()
+    };
+    assert_reason(
+        evaluate(&result, &rules, None, &mut facts),
+        Verdict::Inconclusive,
+        ReasonCode::MissingResultsFile,
+    );
+    result.results_file = None;
+    rules.results_file_required = false;
+    assert_reason(
+        evaluate(&result, &rules, None, &mut facts),
+        Verdict::Inconclusive,
+        ReasonCode::MissingResultsFile,
+    );
+    result.results_file = Some("out/results.xml".into());
+    facts.results = Ok(999);
+    let judgement = evaluate(&result, &rules, None, &mut facts);
+    assert_eq!(judgement.reasons[0].text, "stale results");
+    assert_reason(judgement, Verdict::Fail, ReasonCode::StaleResults);
+    facts.results = Ok(1000);
+    assert_eq!(
+        evaluate(&result, &rules, None, &mut facts).verdict,
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn zero_tests_and_counts_below_the_minimum_fail() {
+    let mut result = run_input();
+    result.tests.total = 79;
+    result.tests.passed = 79;
+    let mut rules = rules_input();
+    assert_reason(
+        evaluate(&result, &rules, None, &mut Facts::default()),
+        Verdict::Fail,
+        ReasonCode::BelowMinimumTotal,
+    );
+    rules.min_total = None;
+    result.tests.total = 0;
+    result.tests.passed = 0;
+    assert_reason(
+        evaluate(&result, &rules, None, &mut Facts::default()),
+        Verdict::Fail,
+        ReasonCode::ZeroTests,
+    );
+}
+
+#[test]
+fn the_drop_percentage_uses_an_inclusive_boundary_without_rounding() {
+    let mut result = run_input();
+    let mut rules = rules_input();
+    rules.min_total = None;
+    rules.allow_drop_percent = 20;
+    result.tests.total = 80;
+    result.tests.passed = 80;
+    let mut facts = Facts::default();
+    assert_eq!(
+        evaluate(&result, &rules, Some(100), &mut facts).verdict,
+        Verdict::Pass
+    );
+    assert_reason(
+        evaluate(&result, &rules, Some(101), &mut facts),
+        Verdict::Fail,
+        ReasonCode::DroppedTests,
+    );
+    rules.no_drop_below_last_pass = false;
+    assert_eq!(
+        evaluate(&result, &rules, Some(u64::MAX), &mut facts).verdict,
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn reported_survivors_fail_and_a_missing_required_count_is_inconclusive() {
+    let mut result = run_input();
+    let mut rules = rules_input();
+    result.survivors = Some(2);
+    let mut facts = Facts::default();
+    assert_reason(
+        evaluate(&result, &rules, None, &mut facts),
+        Verdict::Fail,
+        ReasonCode::SurvivorsReported,
+    );
+    rules.no_survivors = false;
+    assert_reason(
+        evaluate(&result, &rules, None, &mut facts),
+        Verdict::Fail,
+        ReasonCode::SurvivorsReported,
+    );
+    rules.no_survivors = true;
+    result.survivors = None;
+    let judgement = evaluate(&result, &rules, None, &mut facts);
+    assert_eq!(judgement.reasons[0].text, "survivor count not given");
+    assert_reason(
+        judgement,
+        Verdict::Inconclusive,
+        ReasonCode::SurvivorCountNotGiven,
+    );
+    rules.no_survivors = false;
+    assert_eq!(
+        evaluate(&result, &rules, None, &mut facts).verdict,
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn manifest_entries_must_exist_and_match() {
+    let result = run_input();
+    let mut rules = rules_input();
+    rules.required_manifest_entries = vec!["out/evidence.txt".into()];
+    let mut facts = Facts::default();
+    assert_eq!(
+        evaluate(&result, &rules, None, &mut facts).verdict,
+        Verdict::Pass
+    );
+    for (manifest, verdict, reason) in [
+        (
+            ManifestCheck::Missing,
+            Verdict::Fail,
+            ReasonCode::ManifestEntryMissing,
+        ),
+        (
+            ManifestCheck::Mismatch,
+            Verdict::Fail,
+            ReasonCode::ManifestEntryMismatch,
+        ),
+        (
+            ManifestCheck::RootRequired,
+            Verdict::Inconclusive,
+            ReasonCode::ManifestRootRequired,
+        ),
+        (
+            ManifestCheck::Unavailable,
+            Verdict::Inconclusive,
+            ReasonCode::ManifestUnavailable,
+        ),
+    ] {
+        facts.manifest = manifest;
+        assert_reason(evaluate(&result, &rules, None, &mut facts), verdict, reason);
     }
 }
