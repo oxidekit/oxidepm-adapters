@@ -113,3 +113,14 @@ impl Report {
         rows(self, states, ledger.reclaim_age_days(), now)
     }
 }
+
+impl crate::config::LedgerConfig {
+    pub(super) fn reclaim_minimum_days(&self, state: super::plan::CleanState) -> u32 {
+        match state {
+            super::plan::CleanState::Orphan | super::plan::CleanState::Finished => {
+                self.reclaim_age_days()
+            }
+            _ => 0,
+        }
+    }
+}

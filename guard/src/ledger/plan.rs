@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -273,7 +273,7 @@ impl Plan {
         format!("{:x}", Sha256::digest(bytes))
     }
 
-    /// Atomically save a plan in a private directory and retain its five most recent saves.
+    /// Atomically save a plan in a private directory and retain the five newest plans.
     pub fn save(&self, state_dir: &Path) -> io::Result<()> {
         let name = plan_filename(&self.plan_id)?;
         let dir = open_plans(state_dir, true)?;
@@ -290,7 +290,7 @@ impl Plan {
             fchmod(&fd, PRIVATE_FILE)?;
             let mut file = File::from(fd);
             serde_json::to_writer(&mut file, self)?;
-            file.flush()?;
+            file.set_modified(self.created_at.into())?;
             file.sync_all()?;
             match renameat_with(&dir, &temporary, &dir, &name, RenameFlags::NOREPLACE) {
                 Ok(()) => Ok(()),
@@ -461,6 +461,16 @@ pub(super) fn open_directory(
         parent,
         path,
         access | DIRECTORY,
+        Mode::empty(),
+        SAFE_RESOLVE | ResolveFlags::NO_XDEV,
+    )
+}
+
+pub(super) fn open_entry(parent: impl AsFd, name: &Path) -> rustix::io::Result<OwnedFd> {
+    openat2(
+        parent,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
         SAFE_RESOLVE | ResolveFlags::NO_XDEV,
     )

@@ -39,24 +39,25 @@ pub struct Protection {
 
 impl Protection {
     pub fn new(paths: &[PathBuf], names: &[String]) -> Self {
-        let mut protection = Self {
-            names: names.iter().map(OsString::from).collect(),
-            ..Self::default()
-        };
-        for path in paths {
-            protection.paths.insert(path.clone());
-            if let Some(resolved) = resolved_prefix(path) {
+        let mut protection = Self::default();
+        protection.refresh(paths, names);
+        protection
+    }
+
+    /// Preserve previously observed identities and resolve the paths again against current disk state.
+    pub(super) fn refresh(&mut self, paths: &[PathBuf], names: &[String]) {
+        self.paths.extend(paths.iter().cloned());
+        self.names.extend(names.iter().map(OsString::from));
+        for path in self.paths.clone() {
+            if let Some(resolved) = resolved_prefix(&path) {
                 if let Ok(metadata) = fs::metadata(&resolved) {
                     if metadata.is_dir() {
-                        protection
-                            .directories
-                            .insert((metadata.dev(), metadata.ino()));
+                        self.directories.insert((metadata.dev(), metadata.ino()));
                     }
                 }
-                protection.paths.insert(resolved);
+                self.paths.insert(resolved);
             }
         }
-        protection
     }
 
     /// Match a path whose ancestors are already being walked, using the entry's own identity.
@@ -74,7 +75,7 @@ impl Protection {
             .any(|configured| configured.starts_with(path))
     }
 
-    fn entry_match(&self, path: &Path, file_id: Option<FileId>) -> Option<Match> {
+    pub(super) fn entry_match(&self, path: &Path, file_id: Option<FileId>) -> Option<Match> {
         if file_id.is_some_and(|id| self.directories.contains(&id)) {
             Some(Match::Directory)
         } else if !self.paths.is_empty() && path.ancestors().any(|p| self.paths.contains(p)) {

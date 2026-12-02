@@ -6,6 +6,7 @@
 
 pub mod btrfs_du;
 pub mod cache;
+pub mod clean;
 pub mod forecast;
 pub mod lane_states;
 pub mod leftovers;

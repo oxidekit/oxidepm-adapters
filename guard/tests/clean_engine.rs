@@ -1,10 +1,11 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use oxidepm_adapter_guard::config::{Config, LedgerConfig};
+use oxidepm_adapter_guard::ledger::clean::{CleanReport, Cleaner, Hooks, Outcome};
 use oxidepm_adapter_guard::ledger::lane_states::{LaneRecord, LaneState, LaneStates};
 use oxidepm_adapter_guard::ledger::plan::{CleanConfig, Plan};
 use oxidepm_adapter_guard::ledger::protect::Protection;
@@ -258,4 +259,356 @@ fn saved_plans_are_private_and_keep_the_five_newest() {
         assert!(Plan::load(&fixture.state_dir, id).is_ok());
     }
     assert!(Plan::load(&fixture.state_dir, "../record").is_err());
+}
+
+impl Fixture {
+    fn configure(&self, protected_paths: &[PathBuf], protected_names: &[&str]) {
+        use std::fmt::Write;
+        let mut text = format!(
+            "protected_paths = {}\nprotected_names = {}\n[ledger.clean]\nallowed_parents = {}\nmin_age_days = {}\nallowed_states = {}\n",
+            serde_json::to_string(protected_paths).unwrap(),
+            serde_json::to_string(protected_names).unwrap(),
+            serde_json::to_string(&self.policy.allowed_parents).unwrap(),
+            self.policy.min_age_days,
+            serde_json::to_string(&self.policy.allowed_states).unwrap(),
+        );
+        for (name, lane) in &self.report.lanes {
+            assert!(!lane.orphan);
+            writeln!(
+                text,
+                "[ledger.lanes.{name}]\nroots = {}",
+                serde_json::to_string(&lane.roots).unwrap()
+            )
+            .unwrap();
+        }
+        fs::write(self.state_dir.join("config.toml"), text).unwrap();
+        self.states.save(&self.state_dir).unwrap();
+    }
+
+    fn apply(&self, plan: &Plan, protection: &Protection, hooks: &impl Hooks) -> CleanReport {
+        assert!(self.state_dir.starts_with(self.temp.path()));
+        assert!(plan
+            .items
+            .iter()
+            .all(|item| item.path().starts_with(self.temp.path())));
+        Cleaner::new(&self.state_dir, &self.owner_home).execute(plan, protection, hooks)
+    }
+}
+
+struct BeforeItem<F>(F);
+
+impl<F: Fn(&Path)> Hooks for BeforeItem<F> {
+    fn before_item(&self, path: &Path) {
+        (self.0)(path);
+    }
+}
+
+fn only_item(report: &CleanReport) -> &oxidepm_adapter_guard::ledger::clean::ItemReport {
+    assert!(report.refused.is_none(), "{report:?}");
+    assert_eq!(report.items.len(), 1, "{report:?}");
+    &report.items[0]
+}
+
+#[test]
+fn a_new_protected_content_directory_refuses_the_whole_plan() {
+    let mut fixture = Fixture::new();
+    let first = fixture.lane("first");
+    let second = fixture.lane("second");
+    fixture.configure(&[], &["evidence"]);
+    let plan = fixture.plan();
+    assert_eq!(plan.items.len(), 2);
+    fs::create_dir_all(second.join("nested/evidence")).unwrap();
+    fs::write(second.join("nested/evidence/record"), b"keep").unwrap();
+    let before = [checksum(&first), checksum(&second)];
+    let report = fixture.apply(&plan, &Protection::default(), &());
+    assert!(report.refused.unwrap().contains("protected content"));
+    assert_eq!(before, [checksum(&first), checksum(&second)]);
+}
+
+#[test]
+fn a_new_protected_path_in_config_refuses_the_whole_plan() {
+    let mut fixture = Fixture::new();
+    let first = fixture.lane("first");
+    let second = fixture.lane("second");
+    fixture.configure(&[], &[]);
+    let plan = fixture.plan();
+    assert_eq!(plan.items.len(), 2);
+    fixture.configure(&[second.join("nested/build")], &[]);
+    let before = [checksum(&first), checksum(&second)];
+    let report = fixture.apply(&plan, &Protection::default(), &());
+    assert!(report.refused.unwrap().contains("protected"));
+    assert_eq!(before, [checksum(&first), checksum(&second)]);
+}
+
+#[test]
+fn an_active_lane_refuses_the_whole_plan() {
+    let mut fixture = Fixture::new();
+    let first = fixture.lane("first");
+    let second = fixture.lane("second");
+    fixture.configure(&[], &[]);
+    let plan = fixture.plan();
+    assert_eq!(plan.items.len(), 2);
+    fixture.states.lanes.get_mut("second").unwrap().state = LaneState::Active;
+    fixture.states.save(&fixture.state_dir).unwrap();
+    let before = [checksum(&first), checksum(&second)];
+    let report = fixture.apply(&plan, &Protection::default(), &());
+    assert!(report.refused.unwrap().contains("state policy"));
+    assert_eq!(before, [checksum(&first), checksum(&second)]);
+}
+
+#[test]
+fn an_updated_lane_state_is_checked_before_the_first_removal() {
+    let mut fixture = Fixture::new();
+    let first = fixture.lane("first");
+    let second = fixture.lane("second");
+    fixture.configure(&[], &[]);
+    let mut plan = fixture.plan();
+    plan.items.sort_by(|a, b| a.lane.cmp(&b.lane));
+    assert_eq!(plan.items.len(), 2);
+    let before = [checksum(&first), checksum(&second)];
+    let hooks = BeforeItem(|path: &Path| {
+        assert_eq!(path, first);
+        let mut states = LaneStates::load(&fixture.state_dir).unwrap();
+        states.lanes.get_mut("second").unwrap().state = LaneState::Active;
+        states.save(&fixture.state_dir).unwrap();
+    });
+    let report = fixture.apply(&plan, &Protection::default(), &hooks);
+    assert!(report.refused.unwrap().contains("state policy"));
+    assert_eq!(before, [checksum(&first), checksum(&second)]);
+}
+
+#[test]
+fn a_symlink_replacement_is_refused() {
+    let mut fixture = Fixture::new();
+    let root = fixture.lane("build");
+    fixture.configure(&[], &[]);
+    let plan = fixture.plan();
+    let other = fixture.temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("record"), b"keep").unwrap();
+    let saved = fixture.temp.path().join("saved");
+    let before = checksum(&other);
+    let hooks = BeforeItem(|path: &Path| {
+        assert_eq!(path, root);
+        fs::rename(path, &saved).unwrap();
+        symlink(&other, path).unwrap();
+    });
+    let report = fixture.apply(&plan, &Protection::default(), &hooks);
+    assert_eq!(only_item(&report).outcome, Outcome::Refused);
+    assert!(root.is_symlink());
+    assert_eq!(fs::read(saved.join("nested/build")).unwrap(), b"build data");
+    assert_eq!(before, checksum(&other));
+}
+
+#[test]
+fn a_directory_replacement_is_refused() {
+    let mut fixture = Fixture::new();
+    let root = fixture.lane("build");
+    fixture.configure(&[], &[]);
+    let plan = fixture.plan();
+    let saved = fixture.temp.path().join("saved");
+    let hooks = BeforeItem(|path: &Path| {
+        assert_eq!(path, root);
+        fs::rename(path, &saved).unwrap();
+        fs::create_dir(path).unwrap();
+        fs::write(path.join("record"), b"keep").unwrap();
+    });
+    let report = fixture.apply(&plan, &Protection::default(), &hooks);
+    assert_eq!(only_item(&report).outcome, Outcome::Refused);
+    assert_eq!(fs::read(root.join("record")).unwrap(), b"keep");
+    assert_eq!(fs::read(saved.join("nested/build")).unwrap(), b"build data");
+}
+
+#[test]
+fn a_symlinked_parent_replacement_is_refused() {
+    let mut fixture = Fixture::new();
+    let root = fixture.lane("build");
+    fixture.configure(&[], &[]);
+    let plan = fixture.plan();
+    let moved = fixture.temp.path().join("moved");
+    let hooks = BeforeItem(|path: &Path| {
+        assert_eq!(path, root);
+        fs::rename(&fixture.parent, &moved).unwrap();
+        symlink(&moved, &fixture.parent).unwrap();
+    });
+    let report = fixture.apply(&plan, &Protection::default(), &hooks);
+    assert_eq!(only_item(&report).outcome, Outcome::Refused);
+    assert_eq!(
+        fs::read(moved.join("build/nested/build")).unwrap(),
+        b"build data"
+    );
+}
+
+#[test]
+fn cleanup_unlinks_symlinks_and_measures_space() {
+    let mut fixture = Fixture::new();
+    let root = fixture.lane("build");
+    let outside = fixture.temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("record"), b"keep").unwrap();
+    let before = checksum(&outside);
+    symlink(&outside, root.join("nested/link")).unwrap();
+    symlink("missing", root.join("dangling")).unwrap();
+    fixture.configure(&[], &[]);
+    let mut plan = fixture.plan();
+    plan.items[0].expected_bytes = u64::MAX;
+    plan.total_expected_bytes = u64::MAX;
+    let report = fixture.apply(&plan, &Protection::default(), &());
+    let item = only_item(&report);
+    assert_eq!(item.outcome, Outcome::Removed, "{item:?}");
+    assert!(item.failures.is_empty());
+    assert_eq!(
+        item.freed_bytes,
+        Some(
+            item.free_after
+                .unwrap()
+                .saturating_sub(item.free_before.unwrap())
+        )
+    );
+    assert!(item.reclaimed_less_than_expected);
+    assert!(!root.exists());
+    assert_eq!(before, checksum(&outside));
+}
+
+#[test]
+fn a_protected_name_seen_during_removal_stops_the_item() {
+    let mut fixture = Fixture::new();
+    let root = fixture.lane("build");
+    fixture.configure(&[], &["evidence"]);
+    let plan = fixture.plan();
+    let protected = root.join("nested/evidence");
+    let hooks = BeforeItem(|path: &Path| {
+        assert_eq!(path, root);
+        fs::create_dir(&protected).unwrap();
+        fs::write(protected.join("record"), b"keep").unwrap();
+    });
+    let report = fixture.apply(&plan, &Protection::default(), &hooks);
+    let item = only_item(&report);
+    assert_eq!(item.outcome, Outcome::StoppedProtected);
+    assert_eq!(item.failures[0].path, protected);
+    assert_eq!(item.failures[0].error, "stopped: protected content");
+    assert_eq!(fs::read(protected.join("record")).unwrap(), b"keep");
+}
+
+#[test]
+fn a_moved_protected_directory_keeps_its_protection() {
+    let mut fixture = Fixture::new();
+    let root = fixture.lane("build");
+    fixture.configure(&[], &[]);
+    let plan = fixture.plan();
+    let source = fixture.temp.path().join("records");
+    let destination = root.join("nested/relocated");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("record"), b"keep").unwrap();
+    let protection = Protection::new(std::slice::from_ref(&source), &[]);
+    let hooks = BeforeItem(|path: &Path| {
+        assert_eq!(path, root);
+        fs::rename(&source, &destination).unwrap();
+    });
+    let report = fixture.apply(&plan, &protection, &hooks);
+    let item = only_item(&report);
+    assert_eq!(item.outcome, Outcome::StoppedProtected);
+    assert_eq!(item.failures[0].path, destination);
+    assert_eq!(fs::read(destination.join("record")).unwrap(), b"keep");
+}
+
+#[test]
+fn a_permission_error_stops_work_in_its_parent() {
+    // DAC permissions are used for this fixture on unprivileged hosts.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("directory permission fixture requires an unprivileged user");
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let denied = fixture.lane("denied");
+    let same_parent = fixture.lane("same");
+    let separate = fixture.lane("separate");
+    let other_parent = fixture.temp.path().join("other/parent");
+    fs::create_dir_all(&other_parent).unwrap();
+    let moved = other_parent.join("separate");
+    fs::rename(separate, &moved).unwrap();
+    fixture.report.lanes.insert("separate".into(), scan(&moved));
+    fixture.policy.allowed_parents.insert(other_parent);
+    fixture.configure(&[], &[]);
+    let mut plan = fixture.plan();
+    plan.items.sort_by(|a, b| a.lane.cmp(&b.lane));
+    assert_eq!(plan.items.len(), 3);
+    let hooks = BeforeItem(|path: &Path| {
+        if path == denied {
+            fs::set_permissions(path.join("nested"), fs::Permissions::from_mode(0o500)).unwrap();
+        }
+    });
+    let report = fixture.apply(&plan, &Protection::default(), &hooks);
+    fs::set_permissions(denied.join("nested"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(report.refused.is_none(), "{report:?}");
+    assert_eq!(report.items[0].outcome, Outcome::NotPermittedByGrant);
+    assert_eq!(
+        serde_json::to_value(&report.items[0]).unwrap()["outcome"],
+        "not permitted by the grant"
+    );
+    assert_eq!(
+        report.items[0].failures[0].path,
+        denied.join("nested/build")
+    );
+    assert_eq!(report.items[1].outcome, Outcome::ParentBlocked);
+    assert_eq!(report.items[2].outcome, Outcome::Removed);
+    assert!(denied.join("nested/build").exists());
+    assert!(same_parent.join("nested/build").exists());
+    assert!(!moved.exists());
+}
+
+#[test]
+fn cleanup_does_not_cross_a_nested_bind_mount() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct Mount(CString);
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            // SAFETY: the fixture owns the mount at this NUL-terminated path.
+            assert_eq!(
+                unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) },
+                0
+            );
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    let root = fixture.lane("build");
+    let source = fixture.temp.path().join("source");
+    let target = root.join("mounted");
+    assert!(source.starts_with(fixture.temp.path()) && target.starts_with(fixture.temp.path()));
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("record"), b"keep").unwrap();
+    fixture.configure(&[], &[]);
+    let plan = fixture.plan();
+    let source_name = CString::new(source.as_os_str().as_bytes()).unwrap();
+    let target_name = CString::new(target.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the source and target are NUL-terminated paths in the fixture.
+    let status = unsafe {
+        libc::mount(
+            source_name.as_ptr(),
+            target_name.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if status != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            eprintln!("bind mount needs mount privileges: {error}");
+            return;
+        }
+        panic!("bind mount failed: {error}");
+    }
+    let _mount = Mount(target_name);
+    let report = fixture.apply(&plan, &Protection::default(), &());
+    let item = only_item(&report);
+    assert_eq!(item.outcome, Outcome::Incomplete, "{item:?}");
+    assert_eq!(item.skipped_mounts, [target]);
+    assert!(item.failures.iter().any(|failure| failure.path == root));
+    assert!(!root.join("nested").exists());
+    assert_eq!(fs::read(source.join("record")).unwrap(), b"keep");
 }
