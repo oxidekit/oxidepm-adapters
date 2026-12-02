@@ -5,14 +5,16 @@ use std::path::Path;
 use oxidepm_adapter_ledger::decisions::{no_decision, number_arg, DecisionStatus, DecisionView};
 use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceLink};
 use oxidepm_adapter_ledger::export;
+use oxidepm_adapter_ledger::feeders::{self, Live};
 use oxidepm_adapter_ledger::lint::removed_decisions;
 use oxidepm_adapter_ledger::paging::page;
 use oxidepm_adapter_ledger::roads::RoadRequest;
 use oxidepm_adapter_ledger::stage::StageApprovals;
 use oxidepm_adapter_ledger::stale;
-use oxidepm_adapter_ledger::{Change, Operation, RowState, Store};
+use oxidepm_adapter_ledger::{Change, Operation, Row, RowState, Store};
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams};
 use oxidepm_adapter_sdk::Host;
+use serde::Serialize;
 use serde_json::{json, Value};
 
 const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
@@ -118,7 +120,9 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
                 actor,
             )
         }
-        ("show", [] | ["--after", _]) => show(&store, name, rest.get(1).copied().unwrap_or("")),
+        ("show", [] | ["--after", _]) => {
+            show(state, &store, name, rest.get(1).copied().unwrap_or(""))
+        }
         ("history", [] | ["--after", _]) => {
             let after = rest
                 .get(1)
@@ -466,12 +470,33 @@ fn update(
     ))
 }
 
-fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
+#[derive(Serialize)]
+struct ShowRow<'a> {
+    #[serde(flatten)]
+    row: &'a Row,
+    live: Option<&'a Live>,
+}
+
+fn show(state: &Path, store: &Store, name: &str, after: &str) -> io::Result<Reply> {
     let ledger = store.read()?;
     let snapshot = &ledger.snapshot;
     let progress = snapshot.percent();
     let (rows, more) = page(snapshot.rows.values().filter(|row| row.id.as_str() > after))?;
-    let next_after = more.then(|| rows.last().expect("nonempty page").id.as_str());
+    let now = stale::now_ms();
+    let live = tokio::runtime::Handle::current().block_on(feeders::refresh(
+        state,
+        store,
+        rows.iter().copied(),
+        now,
+    ));
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|row| ShowRow {
+            live: live.get(row.id.as_str()),
+            row,
+        })
+        .collect();
+    let next_after = more.then(|| rows.last().expect("nonempty page").row.id.as_str());
     let mut text = format!(
         "{name}: {progress}% complete (road {})\n",
         snapshot.road_version
@@ -491,9 +516,8 @@ fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
         )
         .expect("write to string");
     }
-    let now = stale::now_ms();
     let mut stale_rows = Vec::new();
-    for row in &rows {
+    for ShowRow { row, live } in &rows {
         use RowState::{Done, Open, Running};
         let state = match row.state {
             Open => "open",
@@ -518,6 +542,9 @@ fn show(store: &Store, name: &str, after: &str) -> io::Result<Reply> {
             row.id, row.steps
         )
         .expect("write to string");
+        if let Some(live) = live {
+            writeln!(text, "  {}", live.value).expect("write to string");
+        }
         for evidence in &row.evidence {
             match evidence {
                 Evidence::Legacy(link) => {

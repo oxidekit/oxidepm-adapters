@@ -22,11 +22,13 @@ struct Fixture {
     dir: TempDir,
     next_id: u64,
     notes: Vec<String>,
+    stdout: String,
 }
 
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let (socket, peer) = UnixStream::pair().unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(15)))
@@ -43,6 +45,7 @@ impl Fixture {
             dir,
             next_id: 2,
             notes: Vec::new(),
+            stdout: String::new(),
         };
         let init = json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -87,6 +90,7 @@ impl Fixture {
     }
 
     fn invoke_as(&mut self, class: &str, dry_run: bool, argv: &[&str]) -> Value {
+        self.stdout.clear();
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({
@@ -102,7 +106,12 @@ impl Fixture {
                         .push(frame["params"]["text"].as_str().unwrap().into());
                     self.send(json!({"jsonrpc": "2.0", "id": frame["id"], "result": {}}));
                 }
-                Some("invoke.output") => {}
+                Some("invoke.output") => {
+                    if frame["params"]["stream"] == "stdout" {
+                        self.stdout
+                            .push_str(frame["params"]["text"].as_str().unwrap());
+                    }
+                }
                 _ => {
                     assert_eq!(frame["id"], id, "{frame}");
                     return frame["result"].clone();
@@ -230,4 +239,154 @@ fn limits_feeder_definitions_and_previews_changes() {
     fixture.invoke(&["feeder", "set", "release", "feed-0", FILE_SPEC]);
     let listed = fixture.invoke(&["feeder", "list", "release"]);
     assert_eq!(listed["feeders"].as_object().unwrap().len(), 32);
+}
+
+fn write_feed(state: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let dir = state.join("feeds");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let staged = dir.join(".staged");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    let path = dir.join(name);
+    fs::rename(&staged, &path).unwrap();
+    path
+}
+
+fn file_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.row("build", "progress");
+    fixture.invoke(&["feeder", "set", "release", "progress", FILE_SPEC]);
+    fixture
+}
+
+fn assert_stale(show: &Value, reason: &str) {
+    let live = &show["rows"][0]["live"];
+    assert_eq!(live["stale"], true, "{show}");
+    assert_eq!(live["reason"], reason);
+    assert_eq!(live["done"], Value::Null);
+    assert_eq!(live["total"], Value::Null);
+    assert!(live["at"].is_u64());
+}
+
+#[test]
+fn displays_updated_file_counts_without_moving_the_row() {
+    let mut fixture = file_fixture();
+    let before = fixture.store().read().unwrap().snapshot;
+    let original = fixture.invoke(&["show", "release"]);
+    assert_stale(&original, "missing");
+    for done in [1, 3] {
+        write_feed(
+            fixture.state(),
+            "build.json",
+            json!({"done": done, "total": 5}).to_string().as_bytes(),
+        );
+        let show = fixture.invoke(&["show", "release"]);
+        assert_eq!(show["rows"][0]["live"]["done"], done);
+        assert_eq!(show["rows"][0]["live"]["total"], 5);
+        assert_eq!(show["rows"][0]["live"]["stale"], false);
+        assert_eq!(show["rows"][0]["live"]["reason"], Value::Null);
+        assert!(show["rows"][0]["live"]["at"].is_u64());
+        assert!(
+            fixture.stdout.contains(&format!("live {done}/5")),
+            "{}",
+            fixture.stdout
+        );
+        for key in ["steps", "state"] {
+            assert_eq!(show["rows"][0][key], original["rows"][0][key]);
+        }
+        assert_eq!(show["percent"], original["percent"]);
+        let after = fixture.store().read().unwrap().snapshot;
+        assert_eq!(after.history_sha256, before.history_sha256);
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
+fn reports_invalid_feed_contents_as_stale() {
+    let mut fixture = file_fixture();
+    let too_large = format!(
+        r#"{{"done":0,"total":1,"padding":"{}"}}"#,
+        "x".repeat(100 * 1024)
+    );
+    let too_deep = format!(
+        r#"{{"done":0,"total":1,"padding":{}0{}}}"#,
+        "[".repeat(150),
+        "]".repeat(150)
+    );
+    for data in [
+        r#"{"done":2,"total":1}"#,
+        r#"{"done":"1","total":"2"}"#,
+        r#"{"done":2,"total":1000000001}"#,
+        r#"{"done":2,"total":18446744073709551616}"#,
+        r#"{"nested":{"done":1,"total":2}}"#,
+        &too_deep,
+        &too_large,
+    ] {
+        write_feed(fixture.state(), "build.json", data.as_bytes());
+        assert_stale(&fixture.invoke(&["show", "release"]), "bad_shape");
+        assert!(
+            fixture.stdout.contains("live stale (bad_shape)"),
+            "{}",
+            fixture.stdout
+        );
+    }
+}
+
+#[test]
+fn refuses_a_symlink_and_a_group_readable_feed() {
+    let mut fixture = file_fixture();
+    let target = write_feed(fixture.state(), "target.json", br#"{"done":1,"total":2}"#);
+    let link = target.with_file_name("build.json");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_stale(&fixture.invoke(&["show", "release"]), "unreadable");
+
+    let path = write_feed(fixture.state(), "build.json", br#"{"done":1,"total":2}"#);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    assert_stale(&fixture.invoke(&["show", "release"]), "unreadable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(
+        fixture.invoke(&["show", "release"])["rows"][0]["live"]["done"],
+        1
+    );
+}
+
+#[test]
+fn reports_an_unknown_feeder_as_stale() {
+    let mut fixture = Fixture::new();
+    fixture.row("build", "unknown");
+    assert_stale(&fixture.invoke(&["show", "release"]), "unknown_feeder");
+}
+
+#[test]
+fn refreshes_at_most_sixteen_distinct_feeders_per_page() {
+    let mut fixture = Fixture::new();
+    write_feed(fixture.state(), "build.json", br#"{"done":1,"total":2}"#);
+    for n in 0..17 {
+        let id = format!("work-{n:02}");
+        fixture.row(&id, &id);
+        fixture.invoke(&["feeder", "set", "release", &id, FILE_SPEC]);
+    }
+    fixture.row("work-17", "work-00");
+    let show = fixture.invoke(&["show", "release"]);
+    let rows = show["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 18);
+    assert!(rows[..16].iter().all(|row| row["live"]["done"] == 1));
+    assert_eq!(rows[16]["live"], Value::Null);
+    assert_eq!(rows[17]["live"]["done"], 1);
+
+    let next = fixture.invoke(&["show", "release", "--after", "work-15"]);
+    assert_eq!(next["rows"][0]["id"], "work-16");
+    assert_eq!(next["rows"][0]["live"]["done"], 1);
 }
