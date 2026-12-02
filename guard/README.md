@@ -684,6 +684,76 @@ Only people can add or lift Guard hold rules. The daemon refuses AI calls
 to adapter verbs when the adapter has admission access. Allowing an AI to
 set holds for its own tag requires a future daemon path.
 
+## Usage thresholds
+
+Guard accepts percentages from a person or from a script running as a person.
+Guard reads no credentials and makes no vendor calls. It never mixes accounts
+and never routes work.
+
+```toml
+[usage.writers]
+notify_levels = [50, 75, 90]
+stop_writers_level = 95.5
+stop_writers_tag = "build"
+critical_level = 97
+margin_points = 3
+stale_after_minutes = 30
+reset_hour_utc = 0
+
+[usage.checks]
+notify_levels = [75, 90]
+```
+
+Use a separate label for each meter. Labels have 1 to 64 letters, digits,
+underscores, or hyphens and cannot start with a hyphen. Readings and percentage
+settings accept 0 through 100 with up to one decimal place. Notification levels
+and the stop-writers level are optional. A stop-writers level requires a valid
+Guard tag. Critical defaults to 97, the margin to 3 percentage points, and
+staleness to 30 minutes.
+
+This feeder takes two percentages from its caller and batches them in one
+call. Run it every five minutes with the latest readings.
+
+```sh
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    printf 'usage: %s WRITERS_PERCENT CHECKS_PERCENT\n' "$0" >&2
+    exit 2
+fi
+
+# Submit both readings together.
+exec oxidepm guard usage set "writers=$1" "checks=$2"
+```
+
+Guard stamps each batch when it receives it. A threshold fires on the first
+reading at or above it. It re-arms when a reading falls strictly below the
+threshold minus the margin. The optional UTC reset hour (0 through 23)
+also re-arms thresholds once per day for the next reading. A reset leaves
+an active hold in place.
+
+Notification and critical crossings each add an event and send a daemon
+audit note. The stop-writers threshold adds a system-owned launch hold for
+its tag. A fresh reading at or above the threshold renews that hold for twice
+the stale interval. Readings in the margin below the threshold keep the
+existing deadline. A reading below the margin lifts the meter's rule. When a
+reading becomes stale, Guard records a `meter_stale` event and lifts that
+meter's rule. Other rules on the same tag continue to apply. Guard reconciles
+automatic rules from the meter readings, so an eligible rule can reappear
+after `guard hold lift`.
+
+`oxidepm guard usage show` prints the readings and levels. Add `--json` for
+the meter fields keyed by label under `usage.meters` and the last 64 events.
+The same data is available as `usage` in
+`guard status` and `status.v1.json`. An unfed meter shows `meter_stale` with
+no reading. Use `oxidepm --dry-run guard usage set writers=98` to preview
+crossings and hold changes.
+
+Guard saves the last readings, threshold state, and events in `usage.json`
+in its private state directory. A restart preserves crossings that have
+already fired.
+
 ## Reading slot counts without a command
 
 Programs that cannot call an adapter verb can read a snapshot file instead.
