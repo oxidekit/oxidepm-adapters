@@ -1,0 +1,3 @@
+//! Shared helpers for verbs that require approval or operate on confined paths.
+
+pub mod plan;
