@@ -25,7 +25,14 @@ pub fn valid_campaign(name: &str) -> bool {
 /// Holds the right to run a campaign. The lock is released when this is dropped or the process
 /// ends, so a stopped adapter never leaves a campaign blocked.
 pub struct CampaignLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for CampaignLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can briefly share the descriptor until its exec closes it.
+        let _ = self.file.unlock();
+    }
 }
 
 pub fn lock_campaign(store: &Store, campaign: &str) -> io::Result<Option<CampaignLock>> {
@@ -37,13 +44,29 @@ pub fn lock_campaign(store: &Store, campaign: &str) -> io::Result<Option<Campaig
     // SAFETY: flock on a descriptor this function owns.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
-        return Ok(Some(CampaignLock { _file: file }));
+        return Ok(Some(CampaignLock { file }));
     }
     let error = io::Error::last_os_error();
     if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
         Ok(None)
     } else {
         Err(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn campaign_unlocks_when_the_guard_ends_with_a_shared_descriptor() {
+        let state = tempfile::tempdir().unwrap();
+        let store = Store::open(state.path()).unwrap();
+        let lock = lock_campaign(&store, "checks.step").unwrap().unwrap();
+        let _inherited = lock.file.try_clone().unwrap();
+        assert!(lock_campaign(&store, "checks.step").unwrap().is_none());
+        drop(lock);
+        assert!(lock_campaign(&store, "checks.step").unwrap().is_some());
     }
 }
 
