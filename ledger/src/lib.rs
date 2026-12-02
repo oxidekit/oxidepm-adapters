@@ -4,6 +4,7 @@ pub mod decisions;
 mod deps;
 pub mod evidence;
 pub mod export;
+pub mod feeders;
 pub mod files;
 pub mod journal;
 pub mod lint;

@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     show NAME [--after ID]\n\
     export NAME --format json|md|bar|chat [--after ID] [--colour emoji] [--stage S]\n\
+    feeder set NAME FEEDER_ID SPEC_JSON\n\
+    feeder remove NAME FEEDER_ID\n\
+    feeder list NAME\n\
     stale [NAME] [--after LEDGER/ROW]\n\
     stage request NAME STAGE\n\
     stage sign-off NAME STAGE APPROVAL_ID\n\
@@ -65,6 +68,9 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
     }
     if let ["stale", rest @ ..] = args.as_slice() {
         return stale_rows(state, rest);
+    }
+    if let ["feeder", rest @ ..] = args.as_slice() {
+        return feeder(state, host, rest, dry_run, actor);
     }
     if let ["road", rest @ ..] = args.as_slice() {
         return road(state, rest, dry_run, actor);
@@ -135,6 +141,50 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
         ("lint", ["--decisions", rest @ ..]) => lint(&store, name, rest),
         _ => Err(usage()),
     }
+}
+
+fn feeder(
+    state: &Path,
+    host: &Host,
+    args: &[&str],
+    dry_run: bool,
+    actor: &ActorView,
+) -> io::Result<Reply> {
+    let (name, id, spec, action, note) = match args {
+        ["set", name, id, input] => (
+            name,
+            id,
+            Some(parse_json(input, "feeder")?),
+            "set",
+            "Ledger feeder set",
+        ),
+        ["remove", name, id] => (name, id, None, "remove", "Ledger feeder removed"),
+        ["list", name] => {
+            let feeders = Store::open(state, name)?.feeders()?;
+            let mut text = format!("{name}: feeders\n");
+            for (id, spec) in &feeders {
+                writeln!(text, "{id}  {}", spec.kind()).expect("write to string");
+            }
+            return Ok(Reply::ok(text, json!({"name": name, "feeders": feeders})));
+        }
+        _ => return Err(usage()),
+    };
+    Store::open(state, name)?.change_feeder(id, spec, dry_run, actor)?;
+    if !dry_run {
+        // The change is already committed. A dropped audit note does not undo it.
+        let _ = tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), host.audit_note(note)).await
+        });
+    }
+    let text = if dry_run {
+        format!("{name}: would {action} feeder {id}.\n")
+    } else {
+        format!("{name}: {note} ({id}).\n")
+    };
+    Ok(Reply::ok(
+        text,
+        json!({"name": name, "id": id, "dry_run": dry_run}),
+    ))
 }
 
 fn export_ledger(store: &Store, args: &[&str]) -> io::Result<Reply> {
