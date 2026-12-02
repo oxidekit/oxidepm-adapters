@@ -20,6 +20,10 @@ fn result_fixture_matches_the_closed_schema() {
     let fixture = result_fixture();
     check_schema_fields(&schema, &fixture);
     assert_eq!(schema["properties"]["schema"]["const"], 1);
+    assert_eq!(
+        schema["properties"]["proof_class"]["enum"],
+        json!(["bot-proven", "compiled", "unit", "integration", "container"])
+    );
     assert_eq!(RunResult::parse(RESULT).unwrap().tests.total, 120);
 }
 

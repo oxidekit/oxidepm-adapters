@@ -92,9 +92,7 @@
         "compiled",
         "unit",
         "integration",
-        "container",
-        "player-seen",
-        "owner-seen"
+        "container"
       ]
     },
     "notes": {
