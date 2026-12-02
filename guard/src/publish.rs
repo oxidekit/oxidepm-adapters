@@ -340,6 +340,10 @@ impl Publisher {
 
 /// What [`read`] found.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep returning the decoded status snapshot by value"
+)]
 pub enum Reading {
     /// Written within three sample intervals.
     Fresh(PublicStatus),
