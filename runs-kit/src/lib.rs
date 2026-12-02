@@ -3,3 +3,4 @@
 pub mod approval;
 pub mod confine;
 pub mod plan;
+pub mod safe_rm;
