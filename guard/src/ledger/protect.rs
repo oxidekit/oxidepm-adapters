@@ -45,7 +45,7 @@ impl Protection {
     }
 
     /// Preserve previously observed identities and resolve the paths again against current disk state.
-    pub(super) fn refresh(&mut self, paths: &[PathBuf], names: &[String]) {
+    pub fn refresh(&mut self, paths: &[PathBuf], names: &[String]) {
         self.paths.extend(paths.iter().cloned());
         self.names.extend(names.iter().map(OsString::from));
         for path in self.paths.clone() {

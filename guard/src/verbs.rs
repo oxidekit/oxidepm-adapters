@@ -141,6 +141,9 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                     Err(error) => error,
                 }
             }
+            ("guard", ["ledger", "clean", args @ ..]) => {
+                return guard.dispatch_cleanup(args, &call.actor, call.dry_run, out).await;
+            }
             ("guard", ["ledger", args @ ..]) => match guard.ledger_command(args, &call.actor, call.dry_run).await {
                 Ok((text, result)) => {
                     out.stdout(text);
@@ -196,7 +199,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
     refuse(out, message)
 }
 
-fn refuse(out: Output, message: String) -> InvokeResult {
+pub(crate) fn refuse(out: Output, message: String) -> InvokeResult {
     out.stderr(format!("{message}\n"));
     InvokeResult {
         exit_code: 2,
@@ -487,7 +490,12 @@ impl Guard {
         dry_run: bool,
     ) -> Result<(String, Value), String> {
         match args {
-            ["--help" | "help"] => Ok((format!("{LEDGER_USAGE}\n{FORECAST_USAGE}\n"), Value::Null)),
+            ["--help" | "help"] => Ok((
+                format!(
+                    "{LEDGER_USAGE}\n{FORECAST_USAGE}\n       oxidepm guard ledger clean --help\n"
+                ),
+                Value::Null,
+            )),
             ["--forecast"] | ["--forecast", "--json"] | ["--json", "--forecast"] => {
                 let status = self.status.borrow();
                 let forecasts = &status.status.forecast;
@@ -793,7 +801,7 @@ impl Guard {
         }
     }
 
-    async fn wait_for_writer(&self) -> Result<Arc<File>, String> {
+    pub(crate) async fn wait_for_writer(&self) -> Result<Arc<File>, String> {
         let mut writer = self.writer.clone();
         time::timeout(Duration::from_secs(2), async {
             writer

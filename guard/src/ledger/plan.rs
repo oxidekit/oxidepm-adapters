@@ -113,7 +113,8 @@ impl CleanConfig {
         Ok(())
     }
 
-    pub(super) fn for_ledger<'a>(
+    /// Read and validate the configured cleanup policy.
+    pub fn for_ledger<'a>(
         ledger: &'a LedgerConfig,
         owner_home: &Path,
     ) -> Result<&'a Self, ConfigError> {
@@ -137,6 +138,8 @@ pub struct Plan {
     pub items: Vec<PlanItem>,
     pub total_expected_bytes: u64,
     pub skipped: Vec<SkippedLane>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +189,7 @@ impl Plan {
             items: Vec::new(),
             total_expected_bytes: 0,
             skipped: Vec::new(),
+            job_id: None,
         };
         for row in report.reclaim_rows(states, ledger, now) {
             let candidate = (|| {
@@ -254,7 +258,7 @@ impl Plan {
         Ok(plan)
     }
 
-    /// Hash compact JSON with a fixed field order. The identifier and creation time are metadata.
+    /// Hash compact JSON with a fixed field order. Identifiers and creation time are metadata.
     pub fn digest(&self) -> String {
         #[derive(Serialize)]
         struct Content<'a> {
@@ -278,9 +282,40 @@ impl Plan {
         let name = plan_filename(&self.plan_id)?;
         let dir = open_plans(state_dir, true)?;
         retry_on_intr(|| flock(&dir, FlockOperation::LockExclusive))?;
+        match self.write_plan(&dir, &name, RenameFlags::NOREPLACE) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && read_plan(&dir, &self.plan_id)? == *self => {}
+            Err(error) => return Err(error),
+        }
+        rotate(&dir, &name)?;
+        fsync(&dir)?;
+        Ok(())
+    }
+
+    /// Record the one job allowed to execute the saved plan, before any deletion.
+    pub fn mark_started(&self, state_dir: &Path) -> io::Result<String> {
+        let name = plan_filename(&self.plan_id)?;
+        let dir = open_plans(state_dir, false)?;
+        retry_on_intr(|| flock(&dir, FlockOperation::LockExclusive))?;
+        if self.job_id.is_some() || read_plan(&dir, &self.plan_id)? != *self {
+            return Err(io::Error::other(
+                "cleanup plan changed or already has a job",
+            ));
+        }
+        let mut started = self.clone();
+        let job_id = new_id()?;
+        started.job_id = Some(job_id.clone());
+        started.write_plan(&dir, &name, RenameFlags::empty())?;
+        fsync(&dir)?;
+        Ok(job_id)
+    }
+
+    fn write_plan(&self, dir: &OwnedFd, name: &str, flags: RenameFlags) -> io::Result<()> {
         let temporary = format!(".{}.tmp", new_id()?);
         let fd = openat2(
-            &dir,
+            dir,
             &temporary,
             OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::CREATE | OFlags::EXCL,
             PRIVATE_FILE,
@@ -292,22 +327,13 @@ impl Plan {
             serde_json::to_writer(&mut file, self)?;
             file.set_modified(self.created_at.into())?;
             file.sync_all()?;
-            match renameat_with(&dir, &temporary, &dir, &name, RenameFlags::NOREPLACE) {
-                Ok(()) => Ok(()),
-                Err(Errno::EXIST) if read_plan(&dir, &self.plan_id)? == *self => {
-                    unlinkat(&dir, &temporary, AtFlags::empty())?;
-                    Ok(())
-                }
-                Err(error) => Err(error.into()),
-            }
+            renameat_with(dir, &temporary, dir, name, flags)?;
+            Ok(())
         })();
         if write.is_err() {
-            let _ = unlinkat(&dir, &temporary, AtFlags::empty());
+            let _ = unlinkat(dir, &temporary, AtFlags::empty());
         }
-        write?;
-        rotate(&dir, &name)?;
-        fsync(&dir)?;
-        Ok(())
+        write
     }
 
     /// Read a plan by its identifier from the private plan directory.

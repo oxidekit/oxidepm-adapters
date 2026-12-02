@@ -1,4 +1,5 @@
 mod admission;
+mod cleanup;
 mod gate_service;
 mod usage_service;
 mod verbs;
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 use admission::{Admission, HoldStatus, Store};
 use async_trait::async_trait;
 use chrono::Utc;
+use cleanup::Cleanup;
 use gate_service::{GateService, Machine};
 use oxidepm_adapter_guard::approvals::ApprovalLink;
 use oxidepm_adapter_guard::config::{Config, ForecastConfig};
@@ -237,6 +239,8 @@ struct Guard {
     gate: Arc<GateService>,
     gate_timer: JoinHandle<()>,
     approval: ApprovalLink,
+    cleanup_host: Host,
+    cleanup: Cleanup,
     override_commands: AsyncMutex<()>,
     store: Store,
     writer: watch::Receiver<Option<Arc<File>>>,
@@ -271,6 +275,7 @@ impl Service for Guard {
     }
 
     async fn shutdown(self: Arc<Self>) {
+        self.cleanup.stop();
         self.ledger_stop.lock().unwrap().take();
         self.gate_timer.abort();
         self.admission.abort();
@@ -404,7 +409,9 @@ async fn main() {
             space,
             gate: gate.clone(),
             gate_timer,
-            approval: ApprovalLink::new(host),
+            approval: ApprovalLink::new(host.clone()),
+            cleanup_host: host,
+            cleanup: Cleanup::default(),
             override_commands: AsyncMutex::new(()),
             ledger: ledger_status,
             ledger_roots,

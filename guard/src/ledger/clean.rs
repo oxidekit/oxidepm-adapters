@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{CStr, OsStr};
 use std::fs;
+use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -11,9 +12,10 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use rustix::fs::{fstat, fstatfs, statat, unlinkat, AtFlags, Dir, FileType, OFlags, Stat};
 use rustix::io::Errno;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::cache::path_value;
+use super::clean_audit::Audit;
 use super::lane_states::LaneStates;
 use super::plan::{
     contains_home, identity, is_entry_name, mount_root, open_absolute, open_directory, open_entry,
@@ -22,22 +24,36 @@ use super::plan::{
 use super::protect::{FileId, Protection};
 use crate::config::Config;
 
-/// Fixture hook called after preflight and before opening an item for deletion.
-/// Pass `&()` in normal use.
+/// Observes or interrupts an in-flight cleanup.
 pub trait Hooks {
     fn before_item(&self, _path: &Path) {}
+
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
 
 impl Hooks for () {}
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CleanReport {
     /// A plan-wide refusal ends execution immediately.
     pub refused: Option<String>,
     pub items: Vec<ItemReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+impl CleanReport {
+    fn for_plan(plan: &Plan) -> Self {
+        Self {
+            items: plan.items.iter().map(ItemReport::new).collect(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     NotAttempted,
@@ -51,7 +67,7 @@ pub enum Outcome {
     StoppedProtected,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ItemReport {
     pub lane: String,
     #[serde(with = "path_value")]
@@ -67,7 +83,7 @@ pub struct ItemReport {
     pub skipped_mounts: Vec<PathBuf>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct EntryFailure {
     #[serde(with = "path_value")]
     pub path: PathBuf,
@@ -137,10 +153,61 @@ impl<'a> Cleaner<'a> {
     /// Inspect every item before deleting anything. Open and check each item again just
     /// before removal. The caller is responsible for authorizing the exact plan digest.
     pub fn execute(&self, plan: &Plan, protection: &Protection, hooks: &impl Hooks) -> CleanReport {
-        let mut report = CleanReport {
-            items: plan.items.iter().map(ItemReport::new).collect(),
-            ..CleanReport::default()
+        let mut report = CleanReport::for_plan(plan);
+        self.execute_items(plan, protection, hooks, &mut report, &mut |_| Ok(()));
+        report
+    }
+
+    /// Record each item's outcome before moving on to the next.
+    /// The caller must authorize the plan and hold the state directory's writer lock.
+    pub fn execute_audited(
+        &self,
+        plan: &Plan,
+        protection: &Protection,
+        hooks: &impl Hooks,
+        mut progress: impl FnMut(usize),
+    ) -> CleanReport {
+        let mut report = CleanReport::for_plan(plan);
+        let mut audit = match Audit::open(self.state_dir, &plan.plan_id) {
+            Ok(audit) => audit,
+            Err(error) => {
+                report.audit_error = Some(error.to_string());
+                return report;
+            }
         };
+        let mut recorded = 0;
+        let mut record = |item: &ItemReport| {
+            audit.append(item)?;
+            recorded += 1;
+            progress(recorded);
+            Ok(())
+        };
+        self.execute_items(plan, protection, hooks, &mut report, &mut record);
+        if report.audit_error.is_none() {
+            for item in &report.items[recorded..] {
+                match audit.append(item) {
+                    Ok(()) => {
+                        recorded += 1;
+                        progress(recorded);
+                    }
+                    Err(error) => {
+                        report.audit_error = Some(error.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        report
+    }
+
+    fn execute_items(
+        &self,
+        plan: &Plan,
+        protection: &Protection,
+        hooks: &impl Hooks,
+        report: &mut CleanReport,
+        record: &mut impl FnMut(&ItemReport) -> io::Result<()>,
+    ) {
         let prepare = || {
             self.validate_plan(plan)?;
             Snapshot::load(self, protection)
@@ -149,30 +216,37 @@ impl<'a> Cleaner<'a> {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 report.refused = Some(error);
-                return report;
+                return;
             }
         };
         let mut prepared = Vec::with_capacity(plan.items.len());
         let mut blocked = BTreeSet::new();
         for (item, result) in plan.items.iter().zip(&mut report.items) {
+            if hooks.cancelled() {
+                report.refused = Some("cleanup was interrupted".into());
+                return;
+            }
             let rules = match initial.rules(item, &plan.policy) {
                 Ok(rules) => rules,
                 Err(error) => {
                     report.refused = Some(error);
-                    return report;
+                    return;
                 }
             };
             let inspected = OpenItem::open(item, None, &rules).and_then(|opened| {
                 let parent_id = opened.parent_id;
-                opened.walk(item, &rules, result, WalkMode::Inspect)?;
+                opened.walk(item, &rules, result, WalkMode::Inspect, hooks)?;
                 Ok(parent_id)
             });
             let parent_id = match inspected {
                 Ok(id) => Some(id),
-                Err(problem @ (Problem::Protected(_) | Problem::Recent(_))) => {
+                Err(
+                    problem
+                    @ (Problem::Protected(_) | Problem::Recent(_) | Problem::Interrupted(_)),
+                ) => {
                     let (path, error) = problem.describe();
                     report.refused = Some(format!("{path:?}: {error}"));
-                    return report;
+                    return;
                 }
                 Err(problem) => {
                     result.stop(problem, Outcome::Refused);
@@ -187,41 +261,51 @@ impl<'a> Cleaner<'a> {
 
         let candidates = plan.items.iter().zip(&mut report.items).zip(prepared);
         for (index, ((item, result), parent_id)) in candidates.enumerate() {
-            let Some(parent_id) = parent_id else { continue };
-            if blocked.contains(&item.parent) {
-                result.outcome = Outcome::ParentBlocked;
-                continue;
+            if hooks.cancelled() {
+                report.refused = Some("cleanup was interrupted".into());
+                break;
             }
-            hooks.before_item(&result.path);
-            let current = match Snapshot::load(self, protection) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    report.refused = Some(error);
-                    break;
-                }
-            };
-            if current.config != initial.config || current.states.lanes != initial.states.lanes {
-                let updated = plan.items[index..]
-                    .iter()
-                    .try_for_each(|pending| current.rules(pending, &plan.policy).map(|_| ()));
-                if let Err(error) = updated {
-                    report.refused = Some(error);
-                    break;
+            if let Some(parent_id) = parent_id {
+                if blocked.contains(&item.parent) {
+                    result.outcome = Outcome::ParentBlocked;
+                } else {
+                    hooks.before_item(&result.path);
+                    let current = match Snapshot::load(self, protection) {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            report.refused = Some(error);
+                            break;
+                        }
+                    };
+                    if current.config != initial.config
+                        || current.states.lanes != initial.states.lanes
+                    {
+                        let updated = plan.items[index..].iter().try_for_each(|pending| {
+                            current.rules(pending, &plan.policy).map(|_| ())
+                        });
+                        if let Err(error) = updated {
+                            report.refused = Some(error);
+                            break;
+                        }
+                    }
+                    let rules = match current.rules(item, &plan.policy) {
+                        Ok(rules) => rules,
+                        Err(error) => {
+                            report.refused = Some(error);
+                            break;
+                        }
+                    };
+                    remove_item(item, parent_id, &rules, result, hooks);
+                    if result.outcome == Outcome::NotPermittedByGrant {
+                        blocked.insert(item.parent.clone());
+                    }
                 }
             }
-            let rules = match current.rules(item, &plan.policy) {
-                Ok(rules) => rules,
-                Err(error) => {
-                    report.refused = Some(error);
-                    break;
-                }
-            };
-            remove_item(item, parent_id, &rules, result);
-            if result.outcome == Outcome::NotPermittedByGrant {
-                blocked.insert(item.parent.clone());
+            if let Err(error) = record(result) {
+                report.audit_error = Some(error.to_string());
+                break;
             }
         }
-        report
     }
 
     fn validate_plan(&self, plan: &Plan) -> Result<(), String> {
@@ -413,6 +497,7 @@ impl OpenItem {
         rules: &Rules,
         result: &mut ItemReport,
         mode: WalkMode,
+        hooks: &dyn Hooks,
     ) -> Result<(), Problem> {
         let walker = Walk {
             item,
@@ -420,6 +505,7 @@ impl OpenItem {
             parent_id: self.parent_id,
             result,
             mode,
+            hooks,
         };
         walker.run(self.root, &self.root_stat)
     }
@@ -428,6 +514,7 @@ impl OpenItem {
 enum Problem {
     Protected(PathBuf),
     Recent(PathBuf),
+    Interrupted(PathBuf),
     Filesystem(PathBuf, Errno),
 }
 
@@ -439,6 +526,7 @@ impl Problem {
                 path,
                 "entry is too recent for the cleanup policy".to_owned(),
             ),
+            Self::Interrupted(path) => (path, "cleanup was interrupted".into()),
             Self::Filesystem(path, error) => (path, error.to_string()),
         }
     }
@@ -458,7 +546,13 @@ fn free_bytes(fd: &OwnedFd) -> rustix::io::Result<u64> {
     Ok(info.f_bavail.saturating_mul(block_size as u64))
 }
 
-fn remove_item(item: &PlanItem, parent_id: FileId, rules: &Rules, result: &mut ItemReport) {
+fn remove_item(
+    item: &PlanItem,
+    parent_id: FileId,
+    rules: &Rules,
+    result: &mut ItemReport,
+    hooks: &dyn Hooks,
+) {
     let opened = match OpenItem::open(item, Some(parent_id), rules) {
         Ok(opened) => opened,
         Err(problem) => {
@@ -479,6 +573,7 @@ fn remove_item(item: &PlanItem, parent_id: FileId, rules: &Rules, result: &mut I
         parent_id,
         result,
         mode: WalkMode::Remove,
+        hooks,
     };
     let walked = walker.run(opened.root, &opened.root_stat);
     result.measure_after(&opened.parent);
@@ -503,6 +598,7 @@ struct Walk<'a> {
     parent_id: FileId,
     result: &'a mut ItemReport,
     mode: WalkMode,
+    hooks: &'a dyn Hooks,
 }
 
 struct Frame {
@@ -527,6 +623,9 @@ impl Walk<'_> {
             .map_err(|error| Problem::Filesystem(self.item.path(), error))?;
         let mut stack = vec![root_frame];
         while let Some(frame) = stack.last_mut() {
+            if self.hooks.cancelled() {
+                return Err(Problem::Interrupted(self.item.path()));
+            }
             let entry = match frame.entries.read() {
                 Some(Ok(entry)) => entry,
                 Some(Err(error)) => {
