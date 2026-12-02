@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+pub mod inbox;
 pub mod schema;
 
 use std::collections::HashSet;
@@ -230,7 +231,11 @@ impl Env {
     /// A daemon in a new home, nothing installed.
     pub fn bare(daemon_env: &[(&str, &str)]) -> Env {
         let bins = core_bins();
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = match std::env::var_os("OXIDEPM_UI_WEB_TEST_HOME_DIR") {
+            Some(parent) => tempfile::tempdir_in(parent),
+            None => tempfile::tempdir(),
+        }
+        .expect("tempdir");
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let stderr = std::fs::File::create(home.join("daemon-test.stderr")).unwrap();

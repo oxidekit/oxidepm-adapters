@@ -1,6 +1,7 @@
 # Web view API
 
-The web adapter serves these read routes. Send the configured access key in
+The web adapter serves these read routes and accepts confirmed owner answers.
+Send the configured access key in
 `X-API-Key` and use a `Host` accepted by the listener. This can be the bound
 address and port, `localhost` with that port for a loopback listener, or an
 entry in `allowed_hosts`. For a browser on a separate origin, configure the
@@ -72,10 +73,12 @@ Questions are sorted with open rows first, then newest `asked_at` first
 within each group. Ties use append order with the latest record first.
 
 An answered choice includes the cleaned `answer`, `answered_by` and
-`answered_at`. An answered approval includes only the answer's actor and
-time. Every approval supplies the terminal command in `decide_with`,
-using its own ID in `oxidepm approvals approve <id>`. Decide approvals
-in a terminal.
+`answered_at`. For approvals, any existing answer actor and timestamp are file metadata.
+Every approval supplies terminal instructions in the display text
+`decide_with`, using its own ID in `oxidepm approvals approve <id>`.
+The inbox includes the booleans `allow_text`, `can_answer`, and
+`can_accept_default` on every row. Both capabilities are false for
+approvals, answered questions, and repeated IDs.
 
 Question IDs use up to 128 ASCII characters. They start with a letter or
 digit and may also contain `.`, `_`, `:` and `-`. Question text is
@@ -85,6 +88,105 @@ The recommended default is null unless its cleaned text matches a
 displayed option. Displayed answers are limited to 500 characters. The
 question and item projections remove controls, ANSI sequences, and
 bidirectional formatting characters from text.
+
+### Who can answer
+
+Keep the web access key with the owner. Each inbox POST requires the actual
+`X-API-Key` header, an allowed Host, and an absent or configured Origin.
+If present, `X-OXD-Actor` must be a single `human:<label>` claim. A label is
+1 to 32 ASCII letters, digits, dots, underscores, or hyphens. The adapter
+records `human:web` for every answer. An HTTP actor header is a claim. A
+same-UID process with access to the web key can mint a confirmation. Keep
+the key and adapter state out of agents' reach. Inbox writes are available only through these HTTP routes.
+
+Mint a confirmation for each authenticated page load, or before submitting
+if no live token remains. Keep it in memory and send it as
+`X-OXD-Confirm` on the submission. The service holds at most 64 live
+confirmations and discards the oldest when full. Each token expires
+after 300 seconds and is consumed before the server processes its
+submission. Key rotation or a service restart invalidates outstanding
+confirmations. These routes send `Cache-Control: no-store`. Keep keys and
+confirmations out of URLs, cookies, and logs.
+
+```http
+POST /api/confirm
+Host: 127.0.0.1:9615
+X-API-Key: <web-key>
+```
+
+```json
+{"confirm":"4cdad50ac7224367286b231a94fd5a83","expires_in":300}
+```
+
+For an open choice, submit a listed option exactly as displayed. When the
+source sets `allow_text: true`, the adapter also accepts up to 500 Unicode
+characters of nonblank text, removes display controls, and trims whitespace.
+An empty list can support text-only answers. The adapter accepts options
+when the original list has at most eight distinct, nonblank entries that
+fit the 120-character limit and survive display cleanup unchanged.
+Unsuitable lists remain visible with answer controls disabled.
+
+```http
+POST /api/questions/build-17/answer
+Host: 127.0.0.1:9615
+X-API-Key: <web-key>
+X-OXD-Confirm: 4cdad50ac7224367286b231a94fd5a83
+Content-Type: application/json
+
+{"answer":"release"}
+```
+
+Send an empty body to `POST /api/questions/<id>/accept-default` with the
+same headers and a fresh token. This works only at or after the choice's
+recorded deadline, when the original recommendation exactly matches a
+selectable option. Expiry alone leaves the question unanswered. Both
+submission routes return the same HTTP 200 envelope.
+
+```json
+{"success":true,"data":{"id":"build-17","status":"answered","answered_by":"human:web","answered_at":"2026-12-02T12:00:00Z"},"error":null}
+```
+
+Use the response's `can_answer` and `can_accept_default` fields to enable
+controls and use `allow_text` with `can_answer` for a text field. Refresh
+the inbox when a deadline is reached. URL-encode the question ID and show
+the API error message as text. Keep one submission in flight and reload
+`GET /api/questions` after success, a
+failed request, or an uncertain result. Obtain a fresh confirmation before
+retrying. Decide approval questions in a terminal with `oxidepm approvals`.
+The core approval inbox is authoritative for approval status.
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| 400 | `E_INVALID_QUESTION_ID`, `E_INVALID_ANSWER`, `E_INVALID_BODY` | Invalid ID, malformed or disallowed answer, or unexpected or unreadable body. |
+| 401 | `E_KEY_REQUIRED` | A valid `X-API-Key` header is required. |
+| 403 | `E_HOST_REFUSED`, `E_ORIGIN_REFUSED`, `E_ACTOR_REFUSED` | The request failed the corresponding header check. |
+| 403 | `E_CONFIRM_REQUIRED` | Confirmation is missing, invalid, repeated, expired, or already used. |
+| 404 | `E_QUESTION_NOT_FOUND` | No matching question in the current 200-line window. |
+| 409 | `E_QUESTION_AMBIGUOUS`, `E_QUESTION_OPTIONS_INVALID` | The ID is repeated or the option list is unsuitable. |
+| 409 | `E_APPROVAL_TERMINAL` | Use oxidepm approvals in a terminal to decide this request. |
+| 409 | `E_ALREADY_ANSWERED`, `E_QUESTION_EXPIRED`, `E_DEFAULT_UNAVAILABLE` | The question has an answer, the manual deadline passed, or the default cannot be accepted. |
+| 413 | `E_REQUEST_TOO_LARGE` | The body exceeds 8 KiB. |
+| 503 | `E_INBOX_UNAVAILABLE` | The question source is missing or unreadable, or the answer log is unreadable, unsafe, busy, or has an unfinished last line. An absent answer log is treated as empty. |
+| 503 | `E_AUDIT_UNAVAILABLE`, `E_CONFIRM_UNAVAILABLE`, `E_BUSY` | Authorization could not be recorded, a token could not be issued, or the service is busy. |
+| 504 | `E_TIMEOUT` | The request took too long. Read the inbox before retrying. |
+| 507 | `E_INBOX_FULL` | The new line would exceed the answer log's 32 MiB limit. |
+
+The adapter appends and syncs one [answer record](../schemas/answer-record.schema.json)
+per question in `$STATE/sources/answers.jsonl`. Here `$STATE` is
+`$OXIDEPM_HOME/adapters/state/ui-web`. Records use kind `option`,
+`text`, or `default`. The first valid answer wins across the whole log.
+The writer locks the answer file while checking and appending. The file
+is created with mode `0600` and is append-only. Repair an unfinished last
+line before retrying. Publishers append to `questions.jsonl` and use
+stable IDs that they never reuse.
+
+The private `$STATE/audit.jsonl` records the fixed route, UTC time,
+outcome, and reason code for inbox POSTs, including guard refusals.
+The adapter syncs the local authorization before appending and records
+the append result afterward. The file is mode `0600` and rotates at
+1 MiB to `audit.jsonl.1`. Repair an unfinished audit line to resume
+writing. The daemon receives a bounded, best-effort
+note and may drop or rate-limit it. Use the local audit for details.
 
 ## Source files
 
@@ -98,10 +200,10 @@ The default OxidePM home is `~/.oxidepm`.
 | `agents.json` | Fleet or a compatible slot and reset publisher | [Agents source](../schemas/agents.schema.json) |
 | `items.json` | `feed-sentinel.sh`, with optional explanations from a local explainer | [Sentinel items source](../schemas/items-source.schema.json) |
 | `questions.jsonl` | Agents, Ledger, or Fleet | [Question record](../schemas/question-record.schema.json), one object per line. Published status is ignored. |
-| `answers.jsonl` | The inbox answer writer | [Answer record](../schemas/answer-record.schema.json), one object per line. The read routes leave this file untouched. |
+| `answers.jsonl` | The web adapter | [Answer record](../schemas/answer-record.schema.json), one object per line. The read routes leave this file untouched. |
 
 Source files must be regular files owned by the adapter user, without
-group or world write permission. Symbolic links are rejected. Use mode
+group or world write permission. Symbolic links are rejected. Inbox writes also reject hard links. Use mode
 `0700` for source directories and `0600` for files. Publish complete JSON
 files with an atomic rename inside the source directory and append each
 JSONL record as one line.

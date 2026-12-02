@@ -2,57 +2,20 @@
 
 mod support;
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
+use support::inbox::*;
 use support::*;
 
 const ITEMS: &str = "/api/items";
-const QUESTIONS: &str = "/api/questions";
-const NEW: &str = "2099-01-01T12:00:00Z";
-const OLD: &str = "2001-01-01T12:00:00Z";
 const APPROVAL: &str = "apr_0123456789abcdef0123456789abcdef";
 
 fn start() -> (Env, u16) {
-    let port = free_port();
-    let env = Env::new(
-        port,
+    start_web(
         "[sources.items]\nstale_after_secs = 10\n[sources.questions]\nstale_after_secs = 10\n",
-    );
-    assert!(
-        wait_for(20, || listening(port)),
-        "the adapter does not listen: {}\n{}",
-        env.adapter_stderr(),
-        env.daemon_stderr()
-    );
-    (env, port)
-}
-
-fn write_source(env: &Env, name: &str, bytes: impl AsRef<[u8]>) -> fs::File {
-    let dir = env.state_dir().join("sources");
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(name);
-    fs::write(&path, bytes).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::File::open(path).unwrap()
-}
-
-fn write_lines(env: &Env, name: &str, rows: &[Value]) -> fs::File {
-    let mut contents = String::new();
-    for row in rows {
-        contents.push_str(&row.to_string());
-        contents.push('\n');
-    }
-    write_source(env, name, contents)
-}
-
-fn get(port: u16, route: &str) -> Value {
-    let reply = api(port, "GET", route, "");
-    assert_eq!(reply.status, 200, "{route}: {}", reply.body);
-    reply.json()
+    )
 }
 
 fn item() -> Value {
@@ -61,25 +24,6 @@ fn item() -> Value {
         "subject": 17, "label": "worker", "value": 512, "detail": "private detail",
         "feedback": null, "evidence_ids": ["sample-1"], "first_seen": 1000, "last_seen": 2000
     })
-}
-
-fn question(id: &str, at: &str) -> Value {
-    json!({
-        "id": id, "text": "Which build?", "options": ["debug", "release"],
-        "recommended_default": "debug", "timeout_secs": 60, "kind": "choice",
-        "status": "answered", "asked_by": "build runner", "asked_at": at
-    })
-}
-
-fn answer(id: &str) -> Value {
-    json!({
-        "id": id, "answer": "debug", "kind": "option", "actor": "human:web", "at": NEW
-    })
-}
-
-fn check_contract(schema: &str, reply: &Value) {
-    let schema = serde_json::from_str(schema).unwrap();
-    schema::check(&schema, reply).unwrap();
 }
 
 #[test]

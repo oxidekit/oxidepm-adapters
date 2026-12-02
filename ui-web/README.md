@@ -2,7 +2,7 @@
 
 The web adapter exposes process status and lifecycle controls over HTTP and streams lifecycle events over WebSocket. The listener checks the Host and Origin headers. Supply its configured access key with the `X-API-Key` header for authenticated HTTP routes.
 
-See the [view API reference](docs/VIEW-API.md) for the read routes, source formats, and limits.
+See the [view API reference](docs/VIEW-API.md) for routes, source formats, and limits. Owners can submit confirmed answers to choice questions. Core approvals are decided in a terminal. [Who can answer](docs/VIEW-API.md#who-can-answer)
 
 ## Lanes
 

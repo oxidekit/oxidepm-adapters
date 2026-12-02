@@ -1,13 +1,11 @@
-//! The REST routes and the WebSocket. Every handler turns the call into the request the CLI would
-//! send, hands it to the daemon (`host.request`, as the actor `adapter:ui-web` with the grant the
-//! person gave) and turns the answer into JSON. The daemon decides what is allowed; this adapter
-//! decides who may ask (the key, `Host`, `Origin`) and a few things the daemon cannot know.
+//! The REST routes and the WebSocket. Daemon requests run as `adapter:ui-web` under its grant.
+//! The web guard checks who may ask, and the question inbox stores owner answers locally.
 //!
 //! What it does not do: serve `/metrics` (that is the exporter adapter), create apps unless it was
 //! given the `admin` level, or delete everything without `confirm`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -31,13 +29,17 @@ use tokio::sync::{watch, Semaphore};
 
 use crate::agents::{AgentData, Hold};
 use crate::config::LanesConfig;
+use crate::confirm::Confirmations;
 use crate::daemon::{Daemon, Fail, Limiter};
 use crate::guard::{self, Refusal, Rules, WS_PROTOCOL};
 use crate::hub::Hub;
+use crate::inbox_audit::Audit;
 use crate::items::Items;
 use crate::lanes::Document;
 use crate::questions::Inbox;
 use crate::sources::{Source, SourceFile, SourceResponse, Sources, Unavailable};
+
+mod inbox;
 
 /// The adapter's name, as an app lists it under `adapters`.
 pub const ADAPTER: &str = "ui-web";
@@ -159,10 +161,12 @@ type CachedApps = (Instant, Result<Arc<Value>, ApiError>);
 pub struct Shared {
     pub daemon: Arc<dyn Daemon>,
     key: watch::Sender<String>,
+    confirmations: Mutex<Confirmations>,
+    inbox_audit: Arc<Audit>,
     pub rules: Rules,
     pub grant: Grant,
     pub hub: Hub,
-    limiter: Limiter,
+    limiter: Arc<Limiter>,
     status: tokio::sync::Mutex<Option<CachedApps>>,
     status_snapshot: tokio::sync::Mutex<Option<CachedApps>>,
     sources: Sources,
@@ -182,13 +186,17 @@ impl Shared {
         sources: Sources,
         lanes_config: LanesConfig,
     ) -> Arc<Shared> {
+        let limiter = Arc::new(Limiter::standard());
+        let inbox_audit = Arc::new(Audit::new(sources.clone(), daemon.clone(), limiter.clone()));
         Arc::new(Shared {
             daemon,
             key: watch::channel(key).0,
+            confirmations: Mutex::new(Confirmations::default()),
+            inbox_audit,
             rules,
             grant,
             hub,
-            limiter: Limiter::standard(),
+            limiter,
             status: tokio::sync::Mutex::new(None),
             status_snapshot: tokio::sync::Mutex::new(None),
             sources,
@@ -199,8 +207,10 @@ impl Shared {
         })
     }
 
-    /// Replace the key and invalidate event streams authenticated with the previous key.
+    /// Replace the key and invalidate event streams and confirmations from the previous key.
     pub fn set_key(&self, key: String) {
+        let mut confirmations = self.confirmations.lock().unwrap_or_else(|p| p.into_inner());
+        confirmations.rotate();
         self.key.send_replace(key);
     }
 
@@ -312,8 +322,8 @@ impl Shared {
 
     async fn scan_source<T: Send + 'static>(
         &self,
-        load: impl FnOnce(&Sources) -> Result<Option<SourceFile<T>>, Unavailable> + Send + 'static,
-    ) -> Result<Option<SourceFile<T>>, Unavailable> {
+        load: impl FnOnce(&Sources) -> Result<T, Unavailable> + Send + 'static,
+    ) -> Result<T, Unavailable> {
         let sources = self.sources.clone();
         let scan = self.source_scan.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -338,6 +348,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/agents", get(agents))
         .route("/api/items", get(items))
         .route("/api/questions", get(questions))
+        .merge(inbox::routes())
         .route("/api/processes", get(list).post(start))
         .route("/api/processes/:selector", get(show).delete(delete))
         .route("/api/processes/:selector/stop", post(stop))
@@ -374,6 +385,7 @@ async fn guard_layer(State(sh): State<Arc<Shared>>, mut request: Request, next: 
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let path = request.uri().path().to_string();
+    let inbox_route = inbox::route(&request);
 
     // a preflight carries no key (the browser never sends credentials in it): answer it for the
     // configured origin and for nobody else
@@ -403,37 +415,51 @@ async fn guard_layer(State(sh): State<Arc<Shared>>, mut request: Request, next: 
         };
     }
 
-    let mut key = sh.key.subscribe();
-    let decision = guard::check(
-        &sh.rules,
-        request.method(),
-        headers,
-        &key.borrow_and_update(),
-        path != "/api/health",
-    );
-    if let Err(refusal) = decision {
-        return match refusal {
-            Refusal::Host => refused(
-                StatusCode::FORBIDDEN,
-                "this address does not answer to that Host header",
-            ),
-            Refusal::Origin => refused(
-                StatusCode::FORBIDDEN,
-                "cross-origin requests are not allowed",
-            ),
-            Refusal::Key => refused(StatusCode::UNAUTHORIZED, "a valid X-API-Key is required"),
-        };
-    }
-
-    if path == "/ws" {
-        request.extensions_mut().insert(StreamAuthorization(key));
+    if let Some(route) = inbox_route {
+        match inbox::authorize(&sh, route, headers) {
+            Ok(auth) => {
+                request.extensions_mut().insert(auth);
+            }
+            Err(failure) => return inbox::refused(&sh, route, failure).await,
+        }
+    } else {
+        let mut key = sh.key.subscribe();
+        let decision = guard::check(
+            &sh.rules,
+            request.method(),
+            headers,
+            &key.borrow_and_update(),
+            path != "/api/health",
+        );
+        if let Err(refusal) = decision {
+            return match refusal {
+                Refusal::Host => refused(
+                    StatusCode::FORBIDDEN,
+                    "this address does not answer to that Host header",
+                ),
+                Refusal::Origin => refused(
+                    StatusCode::FORBIDDEN,
+                    "cross-origin requests are not allowed",
+                ),
+                Refusal::Key => refused(StatusCode::UNAUTHORIZED, "a valid X-API-Key is required"),
+            };
+        }
+        if path == "/ws" {
+            request.extensions_mut().insert(StreamAuthorization(key));
+        }
     }
     let Ok(_permit) = sh.in_flight.clone().try_acquire_owned() else {
+        if let Some(route) = inbox_route {
+            return inbox::refused(&sh, route, inbox::BUSY).await;
+        }
         return refused(StatusCode::SERVICE_UNAVAILABLE, "too many requests at once");
     };
     let mut response = match tokio::time::timeout(REQUEST_LIMIT, next.run(request)).await {
         Ok(response) => response,
-        Err(_) => refused(StatusCode::GATEWAY_TIMEOUT, "the request took too long"),
+        Err(_) => match inbox_route {
+            Some(route) => inbox::refused(&sh, route, inbox::TIMEOUT).await,
+            None => refused(StatusCode::GATEWAY_TIMEOUT, "the request took too long"),
+        },
     };
     if let Some(o) = origin.filter(|o| sh.rules.is_configured_origin(o)) {
         cors_headers(&mut response, &o);

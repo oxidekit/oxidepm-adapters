@@ -7,6 +7,7 @@
     "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$" },
     "text": { "type": "string" },
     "options": { "type": "array", "items": { "type": "string" } },
+    "allow_text": { "type": "boolean", "default": false },
     "recommended_default": { "type": ["string", "null"] },
     "timeout_secs": { "type": ["integer", "null"], "minimum": 0 },
     "kind": { "enum": ["choice", "approval"] },

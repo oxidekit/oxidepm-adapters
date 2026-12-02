@@ -158,6 +158,32 @@ pub fn check(
     key: &str,
     key_needed: bool,
 ) -> Result<(), Refusal> {
+    check_peer(rules, method, headers)?;
+    if key_needed {
+        match key_of(headers) {
+            Some(given) if same(given.as_bytes(), key.as_bytes()) => {}
+            _ => return Err(Refusal::Key),
+        }
+    }
+    Ok(())
+}
+
+/// Inbox POSTs use the same peer rules and require their own HTTP key header.
+pub fn check_inbox(rules: &Rules, headers: &HeaderMap, key: &str) -> Result<(), Refusal> {
+    check_peer(rules, &Method::POST, headers)?;
+    match single_header(headers, "x-api-key") {
+        Some(given) if same(given.as_bytes(), key.as_bytes()) => Ok(()),
+        _ => Err(Refusal::Key),
+    }
+}
+
+pub fn single_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn check_peer(rules: &Rules, method: &Method, headers: &HeaderMap) -> Result<(), Refusal> {
     let host = headers.get(HOST).and_then(|v| v.to_str().ok());
     if !rules.host_ok(host) {
         return Err(Refusal::Host);
@@ -168,12 +194,6 @@ pub fn check(
             .map(|v| v.to_str().unwrap_or("\u{0}invalid"));
         if !rules.origin_ok(origin) {
             return Err(Refusal::Origin);
-        }
-    }
-    if key_needed {
-        match key_of(headers) {
-            Some(given) if same(given.as_bytes(), key.as_bytes()) => {}
-            _ => return Err(Refusal::Key),
         }
     }
     Ok(())

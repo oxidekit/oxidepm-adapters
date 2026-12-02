@@ -28,6 +28,8 @@ pub enum Fail {
 pub trait Daemon: Send + Sync {
     /// Send `request` (the object the CLI would send) and return the response object.
     async fn call(&self, request: Value) -> Result<Value, Fail>;
+
+    async fn audit_note(&self, _text: String) {}
 }
 
 /// The daemon behind `host.request`.
@@ -37,6 +39,10 @@ pub struct HostDaemon {
 
 #[async_trait]
 impl Daemon for HostDaemon {
+    async fn audit_note(&self, text: String) {
+        let _ = self.host.audit_note(text).await;
+    }
+
     async fn call(&self, request: Value) -> Result<Value, Fail> {
         match tokio::time::timeout(REQUEST_TIMEOUT, self.host.request(request)).await {
             Err(_) => Err(Fail::Timeout),

@@ -4,13 +4,13 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use rustix::fd::OwnedFd;
-use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::fs::{self, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,7 +21,7 @@ const MAX_FILES: usize = 256;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_DEPTH: usize = 8;
 const QUESTION_TAIL_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_ANSWER_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_ANSWER_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 32 * 1024;
 pub const MAX_TEXT_BYTES: usize = 2 * 1024;
 const DENIED_KEYS: &[&str] = &[
@@ -35,10 +35,12 @@ const DENIED_KEYS: &[&str] = &[
     "credential",
     "private_key",
 ];
-const OPEN: OFlags = OFlags::RDONLY
-    .union(OFlags::NOFOLLOW)
+pub const SAFE_OPEN: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
     .union(OFlags::NONBLOCK);
+const OPEN: OFlags = SAFE_OPEN.union(OFlags::RDONLY);
+const ANSWERS: &str = "answers.jsonl";
+const OPEN_ANSWERS: OFlags = SAFE_OPEN.union(OFlags::RDWR).union(OFlags::APPEND);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +132,10 @@ pub struct JsonLog {
 }
 
 impl JsonLog {
+    pub fn size_bytes(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
     pub fn lines(&self) -> impl DoubleEndedIterator<Item = Option<Value>> + '_ {
         let complete = self.bytes[self.start..]
             .split_inclusive(|&byte| byte == b'\n')
@@ -178,7 +184,20 @@ impl Sources {
     }
 
     pub fn answer_log(&self) -> Result<Option<JsonLog>, Unavailable> {
-        self.read_log("answers.jsonl", MAX_ANSWER_BYTES, false)
+        self.read_log(ANSWERS, MAX_ANSWER_BYTES, false)
+    }
+
+    pub fn checked_state(&self) -> rustix::io::Result<OwnedFd> {
+        let state = self.open_state()?;
+        check_directory(&state)?;
+        Ok(state)
+    }
+
+    pub fn inbox_files(&self) -> Result<InboxFiles, Unavailable> {
+        let state = self.checked_state().map_err(|_| Unavailable)?;
+        let dir = open_sources_at(&state).map_err(|_| Unavailable)?;
+        check_directory(&dir).map_err(|_| Unavailable)?;
+        Ok(InboxFiles { dir })
     }
 
     pub fn stale_since(&self, source: Source, modified: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -191,41 +210,9 @@ impl Sources {
         let Some(fd) = self.open_file(name)? else {
             return Ok(None);
         };
-        let stat = fs::fstat(&fd).map_err(|_| Unavailable)?;
-        let modified = regular_file_modified(&stat).ok_or(Unavailable)?;
-        let size: u64 = stat.st_size.try_into().map_err(|_| Unavailable)?;
-        if size > limit && !tail {
-            return Err(Unavailable);
-        }
         let mut file = File::from(fd);
-        // Read one byte before the tail to tell a record boundary from a partial line.
-        let offset = size.saturating_sub(limit + 1);
-        if offset > 0 {
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|_| Unavailable)?;
-        }
-        let mut bytes = Vec::new();
-        file.take(size - offset)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Unavailable)?;
-        if bytes.len() as u64 != size - offset {
-            return Err(Unavailable);
-        }
-        let truncated = size > limit;
-        let start = if truncated {
-            bytes
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .map_or(bytes.len(), |i| i + 1)
-        } else {
-            0
-        };
-        Ok(Some(JsonLog {
-            partial_line: truncated && bytes.first() != Some(&b'\n'),
-            bytes,
-            start,
-            modified,
-        }))
+        let stat = fs::fstat(&file).map_err(|_| Unavailable)?;
+        read_log(&mut file, &stat, limit, tail).map(Some)
     }
 
     fn open_file(&self, name: &str) -> Result<Option<OwnedFd>, Unavailable> {
@@ -305,10 +292,148 @@ impl Sources {
     }
 
     fn open_sources(&self) -> rustix::io::Result<OwnedFd> {
-        let flags = OPEN | OFlags::DIRECTORY;
-        let state = fs::open(&self.state, flags, Mode::empty())?;
-        fs::openat(&state, "sources", flags, Mode::empty())
+        open_sources_at(&self.open_state()?)
     }
+
+    fn open_state(&self) -> rustix::io::Result<OwnedFd> {
+        fs::open(&self.state, OPEN | OFlags::DIRECTORY, Mode::empty())
+    }
+}
+
+fn open_sources_at(state: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    fs::openat(state, "sources", OPEN | OFlags::DIRECTORY, Mode::empty())
+}
+
+fn check_directory(dir: &OwnedFd) -> rustix::io::Result<()> {
+    let stat = fs::fstat(dir)?;
+    if owned_and_writable_by_owner_only(&stat) {
+        Ok(())
+    } else {
+        Err(Errno::ACCESS)
+    }
+}
+
+fn owned_and_writable_by_owner_only(stat: &Stat) -> bool {
+    stat.st_uid == rustix::process::geteuid().as_raw() && stat.st_mode & 0o022 == 0
+}
+
+pub fn single_regular(stat: &Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+        && owned_and_writable_by_owner_only(stat)
+        && stat.st_nlink == 1
+}
+
+fn check_regular(file: &File) -> Result<Stat, Unavailable> {
+    let stat = fs::fstat(file).map_err(|_| Unavailable)?;
+    single_regular(&stat).then_some(stat).ok_or(Unavailable)
+}
+
+fn read_log(file: &mut File, stat: &Stat, limit: u64, tail: bool) -> Result<JsonLog, Unavailable> {
+    let modified = regular_file_modified(stat).ok_or(Unavailable)?;
+    let size: u64 = stat.st_size.try_into().map_err(|_| Unavailable)?;
+    if size > limit && !tail {
+        return Err(Unavailable);
+    }
+    // Read one byte before the tail to tell a record boundary from a partial line.
+    let offset = size.saturating_sub(limit + 1);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| Unavailable)?;
+    }
+    let len = size - offset;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(len)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Unavailable)?;
+    if bytes.len() as u64 != len {
+        return Err(Unavailable);
+    }
+    let truncated = size > limit;
+    let start = if truncated {
+        bytes
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(bytes.len(), |i| i + 1)
+    } else {
+        0
+    };
+    Ok(JsonLog {
+        partial_line: truncated && bytes.first() != Some(&b'\n'),
+        bytes,
+        start,
+        modified,
+    })
+}
+
+/// Directory checked for writes. The question and answer opens use this same descriptor.
+pub struct InboxFiles {
+    dir: OwnedFd,
+}
+
+pub struct LockedAnswers(File);
+
+#[derive(Debug)]
+pub enum AnswerStorage {
+    Unavailable,
+    Full,
+}
+
+impl InboxFiles {
+    pub fn questions(&self) -> Result<JsonLog, Unavailable> {
+        let mut file = File::from(
+            fs::openat(&self.dir, Source::Questions.filename(), OPEN, Mode::empty())
+                .map_err(|_| Unavailable)?,
+        );
+        let stat = check_regular(&file)?;
+        read_log(&mut file, &stat, QUESTION_TAIL_BYTES, true)
+    }
+
+    pub fn open_answers(&self) -> Result<Option<LockedAnswers>, Unavailable> {
+        match fs::openat(&self.dir, ANSWERS, OPEN_ANSWERS, Mode::empty()) {
+            Ok(fd) => lock_answers(fd).map(Some),
+            Err(Errno::NOENT) => Ok(None),
+            Err(_) => Err(Unavailable),
+        }
+    }
+
+    pub fn open_or_create_answers(&self) -> Result<LockedAnswers, Unavailable> {
+        let fd = fs::openat(
+            &self.dir,
+            ANSWERS,
+            OPEN_ANSWERS | OFlags::CREATE,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| Unavailable)?;
+        lock_answers(fd)
+    }
+
+    pub fn append_answer(&self, mut file: LockedAnswers, line: &[u8]) -> Result<(), Unavailable> {
+        file.0.write_all(line).map_err(|_| Unavailable)?;
+        file.0.sync_all().map_err(|_| Unavailable)?;
+        fs::fsync(&self.dir).map_err(|_| Unavailable)
+    }
+}
+
+impl LockedAnswers {
+    pub fn read(&mut self) -> Result<JsonLog, AnswerStorage> {
+        let stat = check_regular(&self.0).map_err(|_| AnswerStorage::Unavailable)?;
+        if stat.st_size > MAX_ANSWER_BYTES as i64 {
+            return Err(AnswerStorage::Full);
+        }
+        let log = read_log(&mut self.0, &stat, MAX_ANSWER_BYTES, false)
+            .map_err(|_| AnswerStorage::Unavailable)?;
+        if log.bytes.last().is_some_and(|byte| *byte != b'\n') {
+            return Err(AnswerStorage::Unavailable);
+        }
+        Ok(log)
+    }
+}
+
+fn lock_answers(fd: OwnedFd) -> Result<LockedAnswers, Unavailable> {
+    let file = File::from(fd);
+    check_regular(&file)?;
+    fs::flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| Unavailable)?;
+    Ok(LockedAnswers(file))
 }
 
 impl Iterator for JsonFiles {
@@ -348,8 +473,7 @@ fn valid_file(stat: &Stat) -> Option<DateTime<Utc>> {
 
 fn regular_file_modified(stat: &Stat) -> Option<DateTime<Utc>> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || stat.st_uid != rustix::process::geteuid().as_raw()
-        || stat.st_mode & 0o022 != 0
+        || !owned_and_writable_by_owner_only(stat)
     {
         return None;
     }

@@ -1,4 +1,4 @@
-//! Read the question and answer logs into the public inbox.
+//! Project the question and answer logs and record owner answers.
 
 use std::collections::{HashMap, HashSet};
 
@@ -6,7 +6,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::sources::{clean_display, Source, SourceFile, Sources, Unavailable};
+use crate::sources::{
+    clean_display, AnswerStorage, JsonLog, LockedAnswers, Source, SourceFile, Sources, Unavailable,
+    MAX_ANSWER_BYTES,
+};
 
 const MAX_QUESTIONS: usize = 200;
 const MAX_ID_BYTES: usize = 128;
@@ -15,6 +18,7 @@ const MAX_OPTIONS: usize = 8;
 const MAX_OPTION_CHARS: usize = 120;
 const MAX_ACTOR_CHARS: usize = 64;
 const MAX_ANSWER_CHARS: usize = 500;
+const WEB_ACTOR: &str = "human:web";
 
 #[derive(Default, Serialize)]
 pub struct Inbox {
@@ -27,6 +31,8 @@ struct QuestionRecord {
     id: String,
     text: String,
     options: Vec<String>,
+    #[serde(default)]
+    allow_text: bool,
     recommended_default: Option<String>,
     timeout_secs: Option<u64>,
     kind: Kind,
@@ -41,17 +47,16 @@ enum Kind {
     Approval,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct AnswerRecord {
     id: String,
     answer: String,
-    #[serde(rename = "kind")]
-    _kind: AnswerKind,
+    kind: AnswerKind,
     actor: String,
     at: DateTime<Utc>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum AnswerKind {
     Option,
@@ -72,6 +77,9 @@ struct Question {
     id: String,
     text: String,
     options: Vec<String>,
+    allow_text: bool,
+    can_answer: bool,
+    can_accept_default: bool,
     recommended_default: Option<String>,
     timeout_secs: Option<u64>,
     kind: Kind,
@@ -94,22 +102,26 @@ impl Inbox {
             return Ok(None);
         };
         let mut skipped = 0;
-        let records: Vec<_> = log
-            .lines()
-            .rev()
-            .take(MAX_QUESTIONS)
+        let records: Vec<_> = question_rows(&log)
             .filter_map(|line| {
-                let row = parse_line::<QuestionRecord>(line).filter(|row| valid_id(&row.id));
-                skipped += usize::from(row.is_none());
-                row
+                skipped += usize::from(line.is_none());
+                line
             })
             .collect();
+        let modified = log.modified;
+        drop(log);
 
+        let mut ids = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        for row in &records {
+            if !ids.insert(row.id.as_str()) {
+                ambiguous.insert(row.id.as_str());
+            }
+        }
         let mut answers = HashMap::new();
         if let Some(log) = sources.answer_log()? {
-            let ids: HashSet<_> = records.iter().map(|row| row.id.as_str()).collect();
             for line in log.lines() {
-                match parse_line::<AnswerRecord>(line).filter(|row| valid_id(&row.id)) {
+                match answer_row(line) {
                     Some(row) if ids.contains(row.id.as_str()) => {
                         answers.entry(row.id.clone()).or_insert(row);
                     }
@@ -121,25 +133,36 @@ impl Inbox {
 
         let now = Utc::now();
         let mut questions: Vec<_> = records
-            .into_iter()
+            .iter()
             .map(|row| {
                 let answer = answers.get(&row.id);
-                Question::new(row, answer, now)
+                Question::new(row, answer, ambiguous.contains(row.id.as_str()), now)
             })
             .collect();
         questions.sort_by_key(|row| (row.status != Status::Open, std::cmp::Reverse(row.asked_at)));
         Ok(Some(SourceFile {
             data: Self { questions, skipped },
-            stale_since: sources.stale_since(Source::Questions, log.modified),
+            stale_since: sources.stale_since(Source::Questions, modified),
         }))
     }
+}
+
+fn question_rows(log: &JsonLog) -> impl Iterator<Item = Option<QuestionRecord>> + '_ {
+    log.lines()
+        .rev()
+        .take(MAX_QUESTIONS)
+        .map(|line| parse_line::<QuestionRecord>(line).filter(|row| valid_id(&row.id)))
+}
+
+fn answer_row(line: Option<Value>) -> Option<AnswerRecord> {
+    parse_line::<AnswerRecord>(line).filter(|row| valid_id(&row.id))
 }
 
 fn parse_line<T: serde::de::DeserializeOwned>(line: Option<Value>) -> Option<T> {
     serde_json::from_value(line?).ok()
 }
 
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     id.len() <= MAX_ID_BYTES
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
@@ -147,19 +170,88 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 
-impl Question {
-    fn new(row: QuestionRecord, answer: Option<&AnswerRecord>, now: DateTime<Utc>) -> Self {
-        let age = (now - row.asked_at).num_seconds();
-        let expired = row
+impl QuestionRecord {
+    fn status(&self, answered: bool, now: DateTime<Utc>) -> Status {
+        let age = (now - self.asked_at).num_seconds();
+        let expired = self
             .timeout_secs
-            .is_some_and(|timeout| now >= row.asked_at && age as u64 >= timeout);
-        let status = if answer.is_some() {
+            .is_some_and(|timeout| now >= self.asked_at && age as u64 >= timeout);
+        if answered {
             Status::Answered
         } else if expired {
             Status::Expired
         } else {
             Status::Open
-        };
+        }
+    }
+
+    fn selectable_options(&self) -> bool {
+        self.options.len() <= MAX_OPTIONS
+            && self.options.iter().enumerate().all(|(index, option)| {
+                !option.trim().is_empty()
+                    && *option == clean_display(option, MAX_OPTION_CHARS)
+                    && !self.options[..index].contains(option)
+            })
+    }
+
+    /// Call after validating the option list. Match the published value exactly.
+    fn selectable_default(&self) -> Option<&str> {
+        self.recommended_default
+            .as_ref()
+            .filter(|option| self.options.contains(option))
+            .map(String::as_str)
+    }
+
+    fn select_answer(
+        &self,
+        input: Submission,
+        now: DateTime<Utc>,
+    ) -> Result<(String, AnswerKind), WriteError> {
+        let status = self.status(false, now);
+        match input {
+            Submission::Manual(answer) => {
+                if status == Status::Expired {
+                    return Err(WriteError::Expired);
+                }
+                if !self.selectable_options() {
+                    return Err(WriteError::InvalidOptions);
+                }
+                if answer.trim().is_empty() || answer.chars().count() > MAX_ANSWER_CHARS {
+                    return Err(WriteError::InvalidAnswer);
+                }
+                if self.options.contains(&answer) {
+                    return Ok((answer, AnswerKind::Option));
+                }
+                if self.allow_text {
+                    let cleaned = clean_display(&answer, MAX_ANSWER_CHARS);
+                    let cleaned = cleaned.trim();
+                    if !cleaned.is_empty() {
+                        return Ok((cleaned.to_string(), AnswerKind::Text));
+                    }
+                }
+                Err(WriteError::InvalidAnswer)
+            }
+            Submission::Default => {
+                if status != Status::Expired || !self.selectable_options() {
+                    return Err(WriteError::DefaultUnavailable);
+                }
+                self.selectable_default()
+                    .map(|option| (option.to_string(), AnswerKind::Default))
+                    .ok_or(WriteError::DefaultUnavailable)
+            }
+        }
+    }
+}
+
+impl Question {
+    fn new(
+        row: &QuestionRecord,
+        answer: Option<&AnswerRecord>,
+        ambiguous: bool,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let status = row.status(answer.is_some(), now);
+        let selectable = matches!(row.kind, Kind::Choice) && !ambiguous && row.selectable_options();
         let decide_with = matches!(row.kind, Kind::Approval)
             .then(|| format!("oxidepm approvals approve {}", row.id));
         let options: Vec<_> = row
@@ -175,9 +267,16 @@ impl Question {
             .filter(|default| options.contains(default));
 
         Self {
-            id: row.id,
+            id: row.id.clone(),
             text: clean_display(&row.text, MAX_QUESTION_CHARS),
             options,
+            allow_text: row.allow_text,
+            can_answer: selectable
+                && status == Status::Open
+                && (row.allow_text || !row.options.is_empty()),
+            can_accept_default: selectable
+                && status == Status::Expired
+                && row.selectable_default().is_some(),
             recommended_default,
             timeout_secs: row.timeout_secs,
             kind: row.kind,
@@ -191,5 +290,172 @@ impl Question {
             answered_at: answer.map(|answer| answer.at),
             decide_with,
         }
+    }
+}
+
+pub enum Submission {
+    Manual(String),
+    Default,
+}
+
+#[derive(Clone, Copy)]
+pub enum WriteError {
+    NotFound,
+    Ambiguous,
+    Approval,
+    AlreadyAnswered,
+    Expired,
+    InvalidOptions,
+    InvalidAnswer,
+    DefaultUnavailable,
+    Unavailable,
+    Full,
+    AuditUnavailable,
+    AppendFailed,
+}
+
+impl From<Unavailable> for WriteError {
+    fn from(_: Unavailable) -> Self {
+        Self::Unavailable
+    }
+}
+
+impl From<AnswerStorage> for WriteError {
+    fn from(error: AnswerStorage) -> Self {
+        match error {
+            AnswerStorage::Unavailable => Self::Unavailable,
+            AnswerStorage::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct WrittenAnswer {
+    id: String,
+    status: Status,
+    answered_by: &'static str,
+    answered_at: DateTime<Utc>,
+}
+
+pub fn submit(
+    sources: &Sources,
+    id: String,
+    input: Submission,
+    authorize: impl FnOnce() -> bool,
+) -> Result<WrittenAnswer, WriteError> {
+    let files = sources.inbox_files()?;
+    let row = {
+        let log = files.questions()?;
+        let mut matching = question_rows(&log).flatten().filter(|row| row.id == id);
+        let row = matching.next().ok_or(WriteError::NotFound)?;
+        if matching.next().is_some() {
+            return Err(WriteError::Ambiguous);
+        }
+        row
+    };
+    if matches!(row.kind, Kind::Approval) {
+        return Err(WriteError::Approval);
+    }
+
+    let mut file = files.open_answers()?;
+    let previous_bytes = if let Some(file) = &mut file {
+        unanswered_size(file, &id)?
+    } else {
+        0
+    };
+    let at = Utc::now();
+    let (answer, kind) = row.select_answer(input, at)?;
+    let record = AnswerRecord {
+        id,
+        answer,
+        kind,
+        actor: WEB_ACTOR.to_string(),
+        at,
+    };
+    let mut line = serde_json::to_vec(&record).map_err(|_| WriteError::Unavailable)?;
+    line.push(b'\n');
+    check_capacity(previous_bytes, &line)?;
+    if !authorize() {
+        return Err(WriteError::AuditUnavailable);
+    }
+    let file = match file {
+        Some(file) => file,
+        None => {
+            // Another writer may have created the file since the first open.
+            let mut file = files.open_or_create_answers()?;
+            check_capacity(unanswered_size(&mut file, &record.id)?, &line)?;
+            file
+        }
+    };
+    files
+        .append_answer(file, &line)
+        .map_err(|_| WriteError::AppendFailed)?;
+    Ok(WrittenAnswer {
+        id: record.id,
+        status: Status::Answered,
+        answered_by: WEB_ACTOR,
+        answered_at: at,
+    })
+}
+
+fn unanswered_size(file: &mut LockedAnswers, id: &str) -> Result<u64, WriteError> {
+    let log = file.read()?;
+    if log.lines().filter_map(answer_row).any(|row| row.id == id) {
+        return Err(WriteError::AlreadyAnswered);
+    }
+    Ok(log.size_bytes())
+}
+
+fn check_capacity(previous_bytes: u64, line: &[u8]) -> Result<(), WriteError> {
+    if previous_bytes + line.len() as u64 > MAX_ANSWER_BYTES {
+        Err(WriteError::Full)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn an_answer_written_during_authorization_is_preserved() {
+        let state = tempfile::tempdir().unwrap();
+        let source_dir = state.path().join("sources");
+        fs::create_dir(&source_dir).unwrap();
+        fs::write(
+            source_dir.join("questions.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "id": "build", "kind": "choice", "text": "Which build?",
+                    "options": ["debug", "release"], "asked_by": "runner",
+                    "asked_at": "2001-01-01T12:00:00Z"
+                })
+            ),
+        )
+        .unwrap();
+        let answers = source_dir.join("answers.jsonl");
+        let prior = format!(
+            "{}\n",
+            json!({
+                "id": "build", "answer": "debug", "kind": "option",
+                "actor": "human:web", "at": "2001-01-01T12:00:01Z"
+            })
+        );
+        let sources = Sources::new(state.path().into(), Default::default());
+        let result = submit(
+            &sources,
+            "build".into(),
+            Submission::Manual("release".into()),
+            || {
+                fs::write(&answers, &prior).unwrap();
+                true
+            },
+        );
+        assert!(matches!(result, Err(WriteError::AlreadyAnswered)));
+        assert_eq!(fs::read_to_string(answers).unwrap(), prior);
     }
 }

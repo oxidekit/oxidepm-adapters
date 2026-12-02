@@ -19,11 +19,14 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["id", "text", "options", "recommended_default", "timeout_secs", "kind", "status", "asked_by", "asked_at"],
+            "required": ["id", "text", "options", "allow_text", "can_answer", "can_accept_default", "recommended_default", "timeout_secs", "kind", "status", "asked_by", "asked_at"],
             "properties": {
               "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$" },
               "text": { "type": "string", "maxLength": 1000 },
               "options": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 120 } },
+              "allow_text": { "type": "boolean" },
+              "can_answer": { "type": "boolean" },
+              "can_accept_default": { "type": "boolean" },
               "recommended_default": { "type": ["string", "null"], "maxLength": 120 },
               "timeout_secs": { "type": ["integer", "null"], "minimum": 0 },
               "kind": { "enum": ["choice", "approval"] },
