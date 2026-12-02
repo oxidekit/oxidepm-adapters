@@ -353,20 +353,20 @@ fn prepare_daily(
     let mut items = None;
     let mut sent = None;
     let mut since = None;
-    let mut flags = args.chunks_exact(2);
-    for flag in &mut flags {
-        let target = match flag[0] {
+    let (flags, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(Refusal::usage(HELP.trim_end()));
+    }
+    for &[name, value] in flags {
+        let target = match name {
             "--items" => &mut items,
             "--sent" => &mut sent,
             "--since" => &mut since,
             _ => return Err(Refusal::usage(HELP.trim_end())),
         };
-        if target.replace(flag[1]).is_some() {
+        if target.replace(value).is_some() {
             return Err(Refusal::usage("daily options may only be given once"));
         }
-    }
-    if !flags.remainder().is_empty() {
-        return Err(Refusal::usage(HELP.trim_end()));
     }
     let items = items.ok_or_else(|| Refusal::usage("daily needs --items ITEMS_JSON"))?;
     let since = daily::hours(since.unwrap_or("24h"))
