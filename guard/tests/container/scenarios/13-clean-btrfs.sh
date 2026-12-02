@@ -108,8 +108,9 @@ approval=$(approve_cleanup "$plan")
 } > "$state/config.next"
 mv -- "$state/config.next" "$state/config.toml"
 result=$(apply_cleanup "$(jq -er .plan_id <<< "$plan")" "$approval")
-assert_json 'cleanup must refuse a newly protected path' "$result" '
-    .report.refused | contains("protected content")
+assert_json 'cleanup must refuse a newly protected path' "$result" --arg path "$lanes/protected" '
+    .report.refused == (($path | @json) + " is protected")
+    and [.report.items[].outcome] == ["not_attempted"]
 '
 [[ $(< "$lanes/protected/output") == 'protected output' ]] ||
     fail 'cleanup changed the protected file'

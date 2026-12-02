@@ -51,8 +51,13 @@ mv -- "$state/config.next" "$state/config.toml"
 while read -r lane id approval; do
     guard_result 0 ledger lane-state "$lane=merged" >/dev/null
     result=$(apply_cleanup "$id" "$approval")
-    assert_json "cleanup must refuse the protected fixture ($lane)" "$result" '
-        .report.refused | contains("protected content")
+    assert_json "cleanup must refuse the protected fixture ($lane)" "$result" --arg lane "$lane" '
+        ([.report.items[].outcome] == ["not_attempted"])
+        and if $lane == "path" then
+            .report.refused | endswith("is protected")
+        else
+            .report.refused | endswith("stopped: protected content")
+        end
     '
     sha256sum --check protected.sha256
 done < approvals

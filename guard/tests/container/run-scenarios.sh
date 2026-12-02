@@ -48,6 +48,7 @@ for scenario in /proof/scenarios/[0-9][0-9]-*.sh; do
     scenario_pid=
     if ((code == 0)); then
         sed 's/^/    /' "$PROOF_WORK/scenario.log" >&2
+        printf '\n' >&2
         printf 'PASS %s\n' "$name"
     else
         reason="scenario exited $code"
@@ -62,6 +63,7 @@ for scenario in /proof/scenarios/[0-9][0-9]-*.sh; do
             if [[ -s $log ]]; then
                 printf '    %s\n' "${log#"$PROOF_WORK"/}" >&2
                 sed 's/^/    /' "$log" >&2
+                printf '\n' >&2
             fi
         done
         printf 'FAIL %s: %s\n' "$name" "$reason"
