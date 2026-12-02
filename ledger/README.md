@@ -10,6 +10,7 @@ be enforced.
 | Command | Result |
 | --- | --- |
 | `oxidepm ledger show NAME [--after ID]` | Overall percent and active rows ordered by ID, including completed rows on the current road. |
+| `oxidepm ledger report NAME [--since D] [--format md\|json]` | Show recent road, row, stage and decision activity with optional operator inputs. |
 | `oxidepm ledger stale [NAME] [--after LEDGER/ROW]` | List stale rows across ledgers or in the named ledger. |
 | `oxidepm ledger stage request NAME STAGE` | Request a human approval for sign-off on the current rows of a stage. |
 | `oxidepm ledger stage sign-off NAME STAGE APPROVAL_ID` | Consume the approved request and append the sign-off to history. |
@@ -308,6 +309,62 @@ In `show` JSON, `live` contains `done`, `total`, `at` (Unix milliseconds),
 the time of the status reply for readings with counts. A reading without
 counts uses the refresh time and null counts. Rows without a feeder or
 beyond the refresh limit have null `live`.
+
+## Morning report
+
+Run `oxidepm ledger report NAME` for Markdown or add `--format json` for
+structured data. The window defaults to 24 hours. Use `--since 6h` or
+`--since 3d` to change it. The range is 1 hour through 30 days.
+
+- **Road** shows current progress, progress immediately before the window
+  opens, and each redraw or undo in the window with its before and after
+  percentages and reason.
+- **Moved rows** lists changes to steps or state in journal order with their
+  public evidence kinds. Only short, allowed commit and decision references
+  appear. Progress-bearing rows added or removed through row commands also
+  appear.
+- **Stage closes** lists stage names and times from sign-offs.
+- **Decisions** shows the number and first 200 characters of each decision
+  added or superseded during the window.
+- **Stale rows** uses the same movement clock and stale thresholds as
+  `ledger stale`.
+- **Sentinel**, **Artifacts**, and **Questions** use the operator's files
+  described below. Stale rows and these inputs still appear on a quiet day.
+
+New row, road, stage and decision events have UTC timestamps. The adapter
+stores each timestamp in a companion record named for the journal entry's
+checksum. The row and decision journals keep their original format. Ledger
+uses the clocks stored for older moves and redraws, and uses journal order
+when dated entries can place an undated event. Events placed by order can
+have an unknown exact time. If an undated change could be on either side of
+the window's start, opening progress is unknown and the report gives the
+reason. Time fields in the report JSON use Unix milliseconds.
+
+Put the optional files under `feeds/report/` in the Ledger state directory.
+Use plain files owned by the daemon user, with mode 0600 or stricter. Each
+file holds up to 64 KiB of UTF-8 JSON. A missing file is shown as
+`not provided`. A modification time outside the window is shown as
+`stale_input`. A file that fails the permission, size or format checks is
+shown as `invalid_input`.
+
+| File | Content |
+| --- | --- |
+| `sentinel-items.json` | The result of `oxidepm --json sentinel items`. Ledger counts warning and critical items and open, resolved and wrong items. It shows up to 10 IDs made of ASCII letters, digits, dots, underscores, colons or hyphens, with at most 64 characters each. |
+| `artifacts.json` | Nonnegative counts, for example `{"added":2,"quarantined":1,"verify_mismatches":0}`. |
+| `questions.json` | Open questions and their defaults, for example `{"open":[{"id":"release.1","text":"Keep the package check?","default":"yes"}]}`. All three fields are text. |
+
+The report labels these sections as operator-supplied and limits question
+fields to 120 visible characters. Markdown escapes text for display. Long
+lists show how many entries were omitted. The adapter keeps the report local
+to the invoking command. A person's script can optionally pass the result to
+an explainer to produce a separate summary.
+
+See [the morning report script](../examples/ledger/morning-report.sh) for
+an example that refreshes the files and prints the report. Run it from the
+bound artifact root with the Ledger state directory, ledger name, artifact
+root name and a private questions JSON file. It counts manifest rows created
+in the last 24 hours, files currently in quarantine, and mismatches in a
+complete verification run.
 
 ## Exports
 
