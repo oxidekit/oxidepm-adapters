@@ -18,7 +18,7 @@ mod store;
 
 pub use answer::{Answer, Recipient, Reject, MAX_ANSWER_EVIDENCE, MAX_NEXT_CHECK, MAX_SUMMARY};
 pub use budget::{estimate_tokens, utc_day, Budget, Denied, Reservation, State as BudgetState};
-pub use build::{Builder, RawItem};
+pub use build::{bundle_token, Builder, RawItem};
 pub use config::{
     Budget as BudgetConfig, Config, ConfigError, Kind, Provider as ProviderConfig, DEFAULT_ENDPOINT,
 };

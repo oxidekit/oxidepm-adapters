@@ -5,9 +5,9 @@ use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_explainer::{
-    build_request, explain, is_bundle_id, is_explanation_id, Budget, Builder, Bundle, BundleStore,
-    ChatClient, Config, ConfigError, Endpoint, Error, Explanation, ExplanationStore, Machine,
-    Outcome, RawItem, ScriptedProvider, Severity, SkipReason, Stats, DEFAULT_ENDPOINT,
+    build_request, bundle_token, explain, is_bundle_id, is_explanation_id, Budget, Builder, Bundle,
+    BundleStore, ChatClient, Config, ConfigError, Endpoint, Error, Explanation, ExplanationStore,
+    Machine, Outcome, RawItem, ScriptedProvider, Severity, SkipReason, Stats, DEFAULT_ENDPOINT,
 };
 use oxidepm_adapter_sentinel::delta::{Feedback, Item};
 use serde::{de::DeserializeOwned, Deserialize};
@@ -28,6 +28,7 @@ const HELP: &str = "Usage: oxidepm explain COMMAND [ARGUMENTS]\n\
 const LABEL: &str = "Model suggestion, unverified.";
 const MAX_BUILD_ARGS: usize = 100 * 1024;
 const PAGE_SIZE: usize = 16;
+const LOOKUP_LIMIT: usize = 128;
 
 pub struct Reply {
     pub text: String,
@@ -129,6 +130,7 @@ pub fn prepare(
                 });
             }
         }
+        ["for", id] => for_item(state, id)?,
         ["list"] => list(state, None)?,
         ["list", "--after", id] => list(state, Some(id))?,
         ["show", id] => show(state, id)?,
@@ -540,17 +542,67 @@ fn show(state: &Path, id: &str) -> Result<Reply, Refusal> {
     Ok(explanation_reply(&record))
 }
 
+fn for_item(state: &Path, id: &str) -> Result<Reply, Refusal> {
+    require_item_id(id)?;
+    let token = bundle_token(id);
+    let bundles = BundleStore::open(state)?;
+    let recent: HashSet<_> = bundles
+        .list()?
+        .into_iter()
+        .rev()
+        .take(LOOKUP_LIMIT)
+        .collect();
+    let mut entries = ExplanationStore::open(state)?.list()?;
+    entries.sort_by_key(|record| record.created);
+    for record in entries
+        .iter()
+        .rev()
+        .filter(|record| recent.contains(&record.bundle_id))
+    {
+        if let Some(bundle) = bundles.read_if_kept(&record.bundle_id)? {
+            if bundle.items.iter().any(|item| item.id == token) {
+                let mut reply = explanation_reply(record);
+                reply.data["found"] = json!(true);
+                return Ok(reply);
+            }
+        }
+    }
+    Ok(Reply {
+        text: format!("{LABEL}\nNo stored explanation for this item.\n"),
+        data: json!({"found": false}),
+    })
+}
+
 fn list(state: &Path, after: Option<&str>) -> Result<Reply, Refusal> {
     if let Some(id) = after {
         require_explanation_id(id)?;
     }
     let entries = ExplanationStore::open(state)?.list()?;
     let (page, next) = page(&entries, after, |record| &record.explanation_id)?;
-    let mut text = page
-        .iter()
-        .map(format_explanation)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let bundles = BundleStore::open(state)?;
+    let mut text = String::new();
+    for record in page {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format_explanation(record));
+        if let Some(bundle) = bundles.read_if_kept(&record.bundle_id)? {
+            let ids = bundle
+                .items
+                .iter()
+                .take(3)
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>();
+            let rest = bundle.items.len().saturating_sub(ids.len());
+            write!(text, "Items: {}", ids.join(", ")).expect("write to string");
+            if rest > 0 {
+                write!(text, " +{rest}").expect("write to string");
+            }
+            text.push('\n');
+        } else {
+            text.push_str("Items: bundle no longer retained\n");
+        }
+    }
     if page.is_empty() {
         text = format!("{LABEL}\nNo explanations.\n");
     }

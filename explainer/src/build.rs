@@ -170,14 +170,22 @@ fn digest_label(text: &str) -> String {
     format!("h-{}", hex(&Sha256::digest(text.as_bytes())[..8]))
 }
 
-/// A token as is when it fits the character set and length, otherwise a stable hashed label.
-fn label(text: &str, scrubbed: &mut u32) -> String {
+/// The bundle token for a sentinel id or label.
+pub fn bundle_token(text: &str) -> String {
     if token_ok(text, MAX_TOKEN, false) {
         text.to_owned()
     } else {
-        *scrubbed += 1;
         digest_label(text)
     }
+}
+
+/// A token as is when it fits the character set and length, otherwise a stable hashed label.
+fn label(text: &str, scrubbed: &mut u32) -> String {
+    let token = bundle_token(text);
+    if token != text {
+        *scrubbed += 1;
+    }
+    token
 }
 
 fn scrub_map<V, T>(

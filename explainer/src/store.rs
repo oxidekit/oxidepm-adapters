@@ -124,17 +124,23 @@ impl BundleStore {
 
     /// Read a bundle by id. The file must match the manifest checksum and pass validation.
     pub fn read(&self, id: &str) -> Result<Bundle, Error> {
+        self.read_if_kept(id)?
+            .ok_or_else(|| invalid("bundle is not in the manifest"))
+    }
+
+    /// Like read, but a bundle that is no longer retained is absent.
+    pub fn read_if_kept(&self, id: &str) -> Result<Option<Bundle>, Error> {
         if !is_bundle_id(id) {
             return Err(invalid("not a bundle id"));
         }
         let _lock = Lock::exclusive(&self.dir.join(LOCK))?;
         let manifest = self.manifest()?;
-        let entry = manifest
+        manifest
             .entries
             .iter()
             .find(|entry| entry.id == id)
-            .ok_or_else(|| invalid("bundle is not in the manifest"))?;
-        self.read_entry(entry)
+            .map(|entry| self.read_entry(entry))
+            .transpose()
     }
 
     /// Check every file listed in one manifest snapshot. Returns the number of bundles.
