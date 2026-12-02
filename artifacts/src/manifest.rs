@@ -3,6 +3,7 @@
 mod add;
 mod hash_file;
 mod inspect;
+mod retention;
 mod roots;
 mod rows;
 mod store;
@@ -30,7 +31,10 @@ const HELP: &str = "Usage: oxidepm artifacts COMMAND\n\
     show --root NAME PATH\n\
     remove --root NAME PATH\n\
     head --root NAME\n\
-    verify --root NAME [--lane L] [--after PATH] [--budget-secs N]\n";
+    verify --root NAME [--lane L] [--after PATH] [--budget-secs N]\n\
+    retention set CLASS --min-age-days N [--keep-last K] [--kind K] --root NAME\n\
+    retention list --root NAME\n\
+    retention remove CLASS --root NAME\n";
 
 pub fn execute(
     state: &Path,
@@ -76,6 +80,10 @@ pub fn execute(
         ["verify", rest @ ..] => {
             let args = Arguments::parse(rest, &["--lane", "--after", "--budget-secs"], &[])?;
             verify::execute(CommandContext::new(state, cwd, args, dry_run)?)
+        }
+        ["retention", rest @ ..] => {
+            let args = Arguments::parse(rest, &["--min-age-days", "--keep-last", "--kind"], &[])?;
+            retention::execute(CommandContext::new(state, cwd, args, dry_run)?, actor)
         }
         _ => Err(usage(HELP)),
     }
