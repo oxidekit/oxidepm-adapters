@@ -20,13 +20,14 @@ use crate::skeleton::{
 use crate::summary::{write_summary, Summary, SummaryRow};
 use crate::STOPPING;
 
+#[derive(Debug)]
 pub struct Reply {
     pub text: String,
     pub exit_code: i32,
     pub data: Value,
 }
 
-fn usage(text: &str) -> io::Error {
+pub(crate) fn usage(text: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, text.to_string())
 }
 
@@ -38,6 +39,7 @@ pub fn execute(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     match call.verb.as_str() {
         "runs" => runs(state, call),
         "runs-exec" => exec(state, call),
+        "runs-campaign" => crate::campaign::invoke(state, call),
         _ => Err(usage("unknown verb")),
     }
 }
@@ -351,7 +353,7 @@ fn line_rule(flag: &str, pattern: &str) -> io::Result<PassRule> {
     PassRule::new(pattern).map_err(|error| usage(&format!("{flag} pattern: {error}")))
 }
 
-fn log_name(run: &Identity) -> String {
+pub(crate) fn log_name(run: &Identity) -> String {
     format!("runs/logs/{}.log", run.run_id)
 }
 
@@ -366,7 +368,7 @@ struct Exec {
     export: Option<ResultExport>,
 }
 
-fn log_sha256(path: &Path) -> io::Result<String> {
+pub(crate) fn log_sha256(path: &Path) -> io::Result<String> {
     let log = open_private(path, OpenOptions::new().read(true))?;
     let len = log.metadata()?.len();
     let mut hash = Sha256::new();

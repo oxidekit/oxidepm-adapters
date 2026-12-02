@@ -163,3 +163,20 @@ fn runs_fold_to_their_last_record_latest_first() {
     assert_eq!(store.runs(Some("fuzz")).unwrap().len(), 1);
     assert_eq!(store.history("a").unwrap().len(), 2);
 }
+
+#[test]
+fn open_stores_append_to_the_same_chain() {
+    let state = tempfile::tempdir().unwrap();
+    let first = Store::open(state.path()).unwrap();
+    let second = Store::open(state.path()).unwrap();
+    first
+        .append(&identity("a", "one"), State::Running, Value::Null)
+        .unwrap();
+    second
+        .append(&identity("b", "two"), State::Passed, Value::Null)
+        .unwrap();
+    first
+        .append(&identity("a", "one"), State::Passed, Value::Null)
+        .unwrap();
+    assert_eq!(second.verify().unwrap(), 3);
+}

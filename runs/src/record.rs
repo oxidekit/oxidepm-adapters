@@ -110,6 +110,7 @@ fn line_hash(line: &str) -> String {
 }
 
 struct Tail {
+    len: u64,
     seq: u64,
     hash: String,
 }
@@ -126,25 +127,16 @@ impl Store {
     pub fn open(state: &Path) -> io::Result<Store> {
         let dir = state.join("runs");
         private_dir(&dir)?;
-        let store = Store {
-            dir,
-            tail: Mutex::new(Tail {
-                seq: 0,
-                hash: "0".repeat(64),
-            }),
-        };
         let mut opts = OpenOptions::new();
         opts.read(true).append(true).create(true);
-        open_private(&store.file(), &mut opts)?;
-        let lines = store.read_lines()?;
-        if let Some(last) = lines.last() {
-            let record: Record =
-                serde_json::from_str(last).map_err(|e| invalid(format!("last record: {e}")))?;
-            *store.tail.lock().unwrap() = Tail {
-                seq: record.seq,
-                hash: line_hash(last),
-            };
-        }
+        let file = open_private(&dir.join(FILE), &mut opts)?;
+        file.lock_shared()?;
+        let len = file.metadata()?.len();
+        let tail = Self::read_tail(&dir.join(FILE), len)?;
+        let store = Store {
+            dir,
+            tail: Mutex::new(tail),
+        };
         Ok(store)
     }
 
@@ -156,13 +148,35 @@ impl Store {
         self.dir.join(FILE)
     }
 
+    fn read_tail(path: &Path, len: u64) -> io::Result<Tail> {
+        let lines = Self::read_file_lines(path)?;
+        let Some(last) = lines.last() else {
+            return Ok(Tail {
+                len,
+                seq: 0,
+                hash: "0".repeat(64),
+            });
+        };
+        let record: Record =
+            serde_json::from_str(last).map_err(|e| invalid(format!("last record: {e}")))?;
+        Ok(Tail {
+            len,
+            seq: record.seq,
+            hash: line_hash(last),
+        })
+    }
+
+    fn read_lines(&self) -> io::Result<Vec<String>> {
+        Self::read_file_lines(&self.file())
+    }
+
     /// The complete lines of the file. A last line without its newline is a write that a crash
     /// cut short; it is left out here and closed off by the next append.
-    fn read_lines(&self) -> io::Result<Vec<String>> {
+    fn read_file_lines(path: &Path) -> io::Result<Vec<String>> {
         let mut opts = OpenOptions::new();
         opts.read(true);
         let mut text = String::new();
-        open_private(&self.file(), &mut opts)?.read_to_string(&mut text)?;
+        open_private(path, &mut opts)?.read_to_string(&mut text)?;
         let complete = match text.rfind('\n') {
             Some(at) => &text[..=at],
             None => "",
@@ -173,6 +187,15 @@ impl Store {
     /// Append one record. Returns it as written.
     pub fn append(&self, run: &Identity, state: State, detail: Value) -> io::Result<Record> {
         let mut tail = self.tail.lock().unwrap();
+        let mut opts = OpenOptions::new();
+        opts.read(true).append(true);
+        let mut file = open_private(&self.file(), &mut opts)?;
+        file.lock()?;
+        let len = file.seek(SeekFrom::End(0))?;
+        // A different invocation can append while this run is supervising its program.
+        if len != tail.len {
+            *tail = Self::read_tail(&self.file(), len)?;
+        }
         let record = Record {
             seq: tail.seq + 1,
             prev: tail.hash.clone(),
@@ -185,10 +208,6 @@ impl Store {
         if line.len() > MAX_LINE {
             return Err(invalid("a record is longer than 16 KiB"));
         }
-        let mut opts = OpenOptions::new();
-        opts.read(true).append(true);
-        let mut file = open_private(&self.file(), &mut opts)?;
-        let len = file.seek(SeekFrom::End(0))?;
         let mut bytes = Vec::with_capacity(line.len() + 2);
         if len > 0 {
             file.seek(SeekFrom::Start(len - 1))?;
@@ -202,6 +221,7 @@ impl Store {
         bytes.push(b'\n');
         file.write_all(&bytes)?;
         file.sync_all()?;
+        tail.len = len + bytes.len() as u64;
         tail.seq = record.seq;
         tail.hash = line_hash(&line);
         Ok(record)
