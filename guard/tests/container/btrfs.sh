@@ -2,8 +2,16 @@
 set -euo pipefail
 umask 077
 
+record_loop() {
+    local entry="$loop $image"
+    if ! grep -Fxq -- "$entry" /proof-work/loops; then
+        printf '%s\n' "$entry" >> /proof-work/loops
+    fi
+}
+
 btrfs_cleanup() {
     local status=$? index failed=0
+    trap '' INT TERM
     if [[ -n ${check_pid:-} ]]; then
         kill -TERM "$check_pid" 2>/dev/null || :
         wait "$check_pid" || :
@@ -13,8 +21,16 @@ btrfs_cleanup() {
             umount -- "${mounts[index]}" || failed=1
         fi
     done
-    if [[ -n $loop ]]; then
+    if [[ -z $loop && -f $image ]]; then
+        # An interrupted attach may have completed before losetup wrote its reply.
+        loop=$(losetup --associated "$image" --list --noheadings --output NAME) || failed=1
+    fi
+    if [[ $loop =~ ^/dev/loop[0-9]+$ ]]; then
+        record_loop || failed=1
         losetup -d "$loop" || failed=1
+    elif [[ -n $loop ]]; then
+        echo 'Could not identify a single loop device for the proof image.' >&2
+        failed=1
     fi
     if ((failed)); then
         status=1
@@ -49,7 +65,7 @@ btrfs_fixture() {
         mknod "$candidate" b "${device%:*}" "${device#*:}"
     fi
     loop=$(losetup --find --show "$image")
-    printf '%s %s\n' "$loop" "$image" >> /proof-work/loops
+    record_loop
     mount -t btrfs -o nodiscard "$loop" "$mount"
     chown proof:proof "$mount"
 }
