@@ -1,4 +1,4 @@
-//! The REST routes and the WebSocket. Daemon requests run as `adapter:ui-web` under its grant.
+//! The dashboard, REST routes, and WebSocket. Daemon requests run as `adapter:ui-web` under its grant.
 //! The web guard checks who may ask, and the question inbox stores owner answers locally.
 //!
 //! What it does not do: serve `/metrics` (that is the exporter adapter), create apps unless it was
@@ -341,6 +341,30 @@ impl Shared {
 
 pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
+        .route(
+            "/",
+            get(|| async {
+                dashboard_asset(
+                    "text/html; charset=utf-8",
+                    include_str!("assets/index.html"),
+                )
+            }),
+        )
+        .route(
+            "/assets/app.js",
+            get(|| async {
+                dashboard_asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("assets/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/assets/app.css",
+            get(|| async {
+                dashboard_asset("text/css; charset=utf-8", include_str!("assets/app.css"))
+            }),
+        )
         .route("/api/health", get(health))
         .route("/api/ping", get(ping))
         .route("/api/lanes", get(lanes))
@@ -361,6 +385,29 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(shared.clone(), guard_layer))
         .with_state(shared)
+}
+
+fn is_public(method: &Method, path: &str) -> bool {
+    method == Method::GET
+        && matches!(
+            path,
+            "/api/health" | "/" | "/assets/app.js" | "/assets/app.css"
+        )
+}
+
+fn dashboard_asset(content_type: &'static str, body: &'static str) -> Response {
+    const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    (
+        [
+            ("content-type", content_type),
+            ("content-security-policy", CSP),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+            ("cross-origin-opener-policy", "same-origin"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 fn refused(status: StatusCode, message: &str) -> Response {
@@ -429,7 +476,7 @@ async fn guard_layer(State(sh): State<Arc<Shared>>, mut request: Request, next: 
             request.method(),
             headers,
             &key.borrow_and_update(),
-            path != "/api/health",
+            !is_public(request.method(), &path),
         );
         if let Err(refusal) = decision {
             return match refusal {

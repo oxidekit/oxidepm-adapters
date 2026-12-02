@@ -4,6 +4,45 @@ The web adapter exposes process status and lifecycle controls over HTTP and stre
 
 See the [view API reference](docs/VIEW-API.md) for routes, source formats, and limits. Owners can submit confirmed answers to choice questions. Core approvals are decided in a terminal. [Who can answer](docs/VIEW-API.md#who-can-answer)
 
+## Dashboard
+
+With the web adapter enabled, open `http://127.0.0.1:9615/` in a browser,
+using the configured listening address and port if they differ.
+`oxidepm web` prints a newly generated key once, and the adapter keeps
+it in its private `config.toml`. Paste the key and select **Connect**.
+On loopback you can also open
+`http://127.0.0.1:9615/#key=<key>`. The browser keeps the fragment out of
+HTTP requests and server access logs. The page removes it from the
+address bar and stores the key in the tab's `sessionStorage` when
+available. Use **Forget key** to clear it and disconnect. The page also
+clears the key if an API request returns HTTP 401.
+
+The dashboard sends the key with each data request in `X-API-Key` and
+offers it as an authentication subprotocol on the WebSocket. Using an
+explicit key instead of a cookie keeps the browser from supplying an
+ambient credential to requests initiated by another site.
+
+An accepted Host can load the static HTML, script, stylesheet, and
+`/api/health` with GET and without the key. The shell contains the
+interface and route names. App and feeder data, event streams, and writes
+all require authentication. The adapter checks Host first. On writes
+and WebSocket upgrades it accepts an absent Origin, the configured
+`origin`, or the HTTP Origin formed from the exact accepted Host and
+port. The configured origin also enables CORS for a separate frontend.
+
+The Content Security Policy limits scripts, styles, and connections to
+the origin serving the dashboard.
+
+```text
+default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+```
+
+The page opens on Lanes and refreshes on lifecycle events, with a
+10-second poll while the tab is visible. Below 640 px, rows and panels
+stack in one column with 16 px side gutters. The page follows the
+browser's light or dark preference. Questions, including the terminal
+command for approvals, are read-only in the dashboard.
+
 ## Lanes
 
 Use `GET /api/lanes` or `oxidepm web lanes` to see registered apps and lane runner records together. The HTTP route requires the web access key and an allowed Host. The command prints one line per lane with its name, state, agent, and wait reason. With `oxidepm web lanes --json`, the CLI puts the HTTP document in its standard `result` field. If the document exceeds the command's relay limit, retrieve it through the HTTP route.

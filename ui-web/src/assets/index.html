@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OxidePM Dashboard</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-content">
+      <h1 class="brand">Oxide<span>PM</span></h1>
+      <div id="session-tools" class="session-tools" hidden>
+        <span id="connection" class="connection" role="status"></span>
+        <button id="forget-key" class="button quiet" type="button">Forget key</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="key-panel" class="key-panel" aria-labelledby="key-heading">
+      <h2 id="key-heading">Open the dashboard</h2>
+      <form id="key-form">
+        <label for="access-key">Web access key</label>
+        <div class="key-controls">
+          <input id="access-key" type="password" autocomplete="off" spellcheck="false"
+                 required aria-describedby="key-status">
+          <button class="button primary" type="submit">Connect</button>
+        </div>
+        <p id="key-status" class="key-status" role="status"></p>
+      </form>
+      <noscript><p>Enable JavaScript to use the dashboard.</p></noscript>
+    </section>
+
+    <div id="dashboard" hidden>
+      <div class="tab-list" role="tablist" aria-label="Dashboard panels">
+        <button id="tab-lanes" type="button" role="tab" aria-controls="lanes" aria-selected="true">Lanes</button>
+        <button id="tab-machine" type="button" role="tab" aria-controls="machine" aria-selected="false" tabindex="-1">Machine</button>
+        <button id="tab-agents" type="button" role="tab" aria-controls="agents" aria-selected="false" tabindex="-1">Agents</button>
+        <button id="tab-items" type="button" role="tab" aria-controls="items" aria-selected="false" tabindex="-1">Items</button>
+        <button id="tab-questions" type="button" role="tab" aria-controls="questions" aria-selected="false" tabindex="-1">Questions</button>
+        <button id="tab-presence" type="button" role="tab" aria-controls="presence" aria-selected="false" tabindex="-1">Presence</button>
+        <button id="tab-roadmap" type="button" role="tab" aria-controls="roadmap" aria-selected="false" tabindex="-1">Roadmap</button>
+      </div>
+      <section id="lanes" class="panel" role="tabpanel" aria-labelledby="tab-lanes" tabindex="0">
+        <p class="panel-status" role="status"></p>
+        <div class="panel-body"></div>
+      </section>
+      <section id="machine" class="panel" role="tabpanel" aria-labelledby="tab-machine" tabindex="0" hidden>
+        <p class="panel-status" role="status"></p>
+        <div class="panel-body"></div>
+      </section>
+      <section id="agents" class="panel" role="tabpanel" aria-labelledby="tab-agents" tabindex="0" hidden>
+        <p class="panel-status" role="status"></p>
+        <div class="panel-body"></div>
+      </section>
+      <section id="items" class="panel" role="tabpanel" aria-labelledby="tab-items" tabindex="0" hidden>
+        <p class="panel-status" role="status"></p>
+        <div class="panel-body"></div>
+      </section>
+      <section id="questions" class="panel" role="tabpanel" aria-labelledby="tab-questions" tabindex="0" hidden>
+        <p class="panel-status" role="status"></p>
+        <div class="panel-body"></div>
+      </section>
+      <section id="presence" class="panel" role="tabpanel" aria-labelledby="tab-presence" tabindex="0" hidden>
+        <p class="empty">Presence will be available in a later release.</p>
+      </section>
+      <section id="roadmap" class="panel" role="tabpanel" aria-labelledby="tab-roadmap" tabindex="0" hidden>
+        <p class="empty">Roadmap will be available in a later release.</p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
