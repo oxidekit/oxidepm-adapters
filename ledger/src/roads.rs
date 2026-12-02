@@ -11,7 +11,7 @@ use crate::deps::find_cycle;
 use crate::evidence::{validate_move, Evidence};
 use crate::files::invalid;
 use crate::lock::is_human;
-use crate::stale::{moved, now_ms};
+use crate::stale::moved;
 use crate::store::{Entry, Ledger, Operation, Record};
 use crate::{percent, Row, RowState, Store};
 
@@ -358,6 +358,7 @@ impl Store {
         road: RoadRecord,
         dry_run: bool,
     ) -> io::Result<Record> {
+        let at = self.now();
         let record = Record::new(Entry {
             sequence: ledger.next_sequence()?,
             previous_sha256: ledger.snapshot.history_sha256.clone(),
@@ -366,14 +367,14 @@ impl Store {
             before: None,
             after: None,
             evidence: None,
-            moved_at: (operation == Operation::RoadNew).then(now_ms),
+            moved_at: (operation == Operation::RoadNew).then_some(at),
             stage_sign_off: None,
             road: Some(road),
         })?;
         if dry_run {
             ledger.apply(record.clone(), &record.line()?)?;
         } else {
-            self.append(ledger, &record)?;
+            self.append(ledger, &record, at)?;
         }
         Ok(record)
     }

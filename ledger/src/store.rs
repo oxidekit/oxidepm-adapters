@@ -9,6 +9,7 @@ use oxidepm_adapter_proto::messages::ActorView;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::deps::check_acyclic;
+use crate::event_time::EventTimes;
 use crate::evidence::{validate_move, Evidence, EvidenceLink};
 use crate::files::{invalid, open_private, private_dir, write_atomic};
 use crate::journal::{hash, Journal};
@@ -259,6 +260,7 @@ pub struct Store {
     pub(crate) name: String,
     root: PathBuf,
     pub(crate) dir: PathBuf,
+    time: Option<u64>,
 }
 
 impl Store {
@@ -270,7 +272,18 @@ impl Store {
             name: name.into(),
             root,
             dir,
+            time: None,
         })
+    }
+
+    /// Use a fixed event clock, in milliseconds since the Unix epoch.
+    pub fn with_time(mut self, time: u64) -> Self {
+        self.time = Some(time);
+        self
+    }
+
+    pub(crate) fn now(&self) -> u64 {
+        self.time.unwrap_or_else(now_ms)
     }
 
     pub(crate) fn names(state: &Path) -> io::Result<Vec<String>> {
@@ -371,12 +384,13 @@ impl Store {
             operation == Operation::Undo,
             evidence.as_ref(),
         )?;
+        let at = self.now();
         let record = Record::new(Entry {
             sequence: ledger.next_sequence()?,
             previous_sha256: ledger.snapshot.history_sha256.clone(),
             operation,
             row_id,
-            moved_at: moved(before.as_ref(), after.as_ref()).then(now_ms),
+            moved_at: moved(before.as_ref(), after.as_ref()).then_some(at),
             before,
             after,
             evidence,
@@ -386,7 +400,7 @@ impl Store {
         if dry_run {
             ledger.apply(record.clone(), &record.line()?)?;
         } else {
-            self.append(&mut ledger, &record)?;
+            self.append(&mut ledger, &record, at)?;
         }
         Ok(record)
     }
@@ -413,14 +427,23 @@ impl Store {
             stage_sign_off: Some(sign_off),
             road: None,
         })?;
-        self.append(&mut ledger, &record)?;
+        self.append(&mut ledger, &record, self.now())?;
         Ok(record)
     }
 
-    pub(crate) fn append(&self, ledger: &mut Ledger, record: &Record) -> io::Result<()> {
+    pub(crate) fn append(&self, ledger: &mut Ledger, record: &Record, at: u64) -> io::Result<()> {
         let line = record.line()?;
         ledger.apply(record.clone(), &line)?;
         self.ensure_initial_road()?;
+        EventTimes::write(
+            &self.dir,
+            ledger
+                .snapshot
+                .history_sha256
+                .as_deref()
+                .expect("appended record"),
+            at,
+        )?;
         let journal = self.journal();
         journal.stage_and_append(&line)?;
         write_atomic(&self.dir, CURRENT, &serde_json::to_vec(&ledger.snapshot)?)?;

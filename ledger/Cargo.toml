@@ -8,6 +8,7 @@ description = "OxidePM adapter: track roadmap progress and row history"
 
 [dependencies]
 async-trait = { workspace = true }
+chrono = { workspace = true }
 libc = "0.2"
 oxidepm-adapter-proto = { workspace = true }
 oxidepm-adapter-sdk = { path = "../sdk" }

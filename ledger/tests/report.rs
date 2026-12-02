@@ -1,10 +1,14 @@
+mod common;
+
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+use oxidepm_adapter_ledger::journal::hash;
 use oxidepm_adapter_ledger::report_inputs::Inputs;
+use oxidepm_adapter_ledger::{Change, RowState, Store};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -146,4 +150,49 @@ fn report_inputs_bound_text_and_summarize_sentinel_items() {
     assert!(!text.chars().any(char::is_control));
     assert_eq!(question["default"], "keep current");
     assert_eq!(values["artifacts"]["data"]["added"], 2);
+}
+
+#[test]
+fn new_journal_timestamps_preserve_the_legacy_record_encoding() {
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path();
+    let writer = Store::open(path, "release").unwrap().with_time(NOW);
+    let row = common::row("build", 1, 0, RowState::Open);
+    let stored = writer.change(Change::Add(row), false).unwrap();
+    writer
+        .add_decision(
+            "2000-01-01".into(),
+            "Build packages".into(),
+            vec![],
+            vec![],
+            false,
+        )
+        .unwrap();
+
+    let dir = path.join("ledgers/release");
+    let row_history = fs::read(dir.join("history.jsonl")).unwrap();
+    let decisions = fs::read(dir.join("decisions.jsonl")).unwrap();
+    for data in [&row_history, &decisions] {
+        let decoded: Value = serde_json::from_slice(data).unwrap();
+        assert!(decoded["entry"].get("event_at").is_none());
+
+        let digest = hash(data);
+        let sidecar = fs::read(dir.join("event-times").join(&digest)).unwrap();
+        let binding: Value = serde_json::from_slice(&sidecar).unwrap();
+        assert_eq!(binding["entry"]["journal_sha256"], digest);
+        assert_eq!(binding["entry"]["event_at"], "2026-11-18T11:06:40Z");
+    }
+
+    // Existing journal readers see the same bytes and checksums.
+    let renamed = dir.join("saved-times");
+    fs::rename(dir.join("event-times"), &renamed).unwrap();
+    assert_eq!(writer.verify().unwrap(), (1, 1));
+    assert_eq!(writer.read().unwrap().records, [stored]);
+    assert_eq!(
+        writer.read_decisions().unwrap().get(1).unwrap().text,
+        "Build packages"
+    );
+    assert_eq!(fs::read(dir.join("history.jsonl")).unwrap(), row_history);
+    assert_eq!(fs::read(dir.join("decisions.jsonl")).unwrap(), decisions);
+    fs::rename(renamed, dir.join("event-times")).unwrap();
 }

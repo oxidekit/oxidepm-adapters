@@ -5,6 +5,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
+use crate::event_time::EventTimes;
 use crate::files::{invalid, write_atomic};
 use crate::journal::{hash, Journal, Record};
 use crate::store::{read_json, Store};
@@ -339,6 +340,11 @@ impl Store {
         let line = record.line()?;
         decisions.apply(record, &line)?;
         if !dry_run {
+            EventTimes::write(
+                &self.dir,
+                decisions.head.sha256.as_deref().expect("appended decision"),
+                self.now(),
+            )?;
             let journal = self.decision_journal();
             journal.stage_and_append(&line)?;
             write_atomic(&self.dir, CHECKPOINT, &serde_json::to_vec(&decisions.head)?)?;

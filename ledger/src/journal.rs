@@ -34,7 +34,7 @@ impl<T: Serialize> Record<T> {
 }
 
 impl<T: DeserializeOwned + Serialize> Record<T> {
-    fn decode(line: &[u8]) -> io::Result<Self> {
+    pub(crate) fn decode(line: &[u8]) -> io::Result<Self> {
         let record: Self = serde_json::from_slice(line)?;
         if record.line()? != line || record.sha256 != hash(&serde_json::to_vec(&record.entry)?) {
             return Err(invalid("record checksum or encoding mismatch"));
