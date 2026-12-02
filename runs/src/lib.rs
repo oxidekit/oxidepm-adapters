@@ -5,6 +5,7 @@ mod files;
 pub mod line_judge;
 pub mod record;
 pub mod skeleton;
+pub mod summary;
 pub mod verbs;
 
 use std::sync::atomic::AtomicBool;

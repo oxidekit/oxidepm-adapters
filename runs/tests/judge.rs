@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use oxidepm_adapter_runs::caps::{CapKind, Ended};
 use oxidepm_adapter_runs::line_judge::{judge_row, PassRule, Row, RowInput, RowVerdict};
+use oxidepm_adapter_runs::summary::{write_summary, Summary, SummaryRow, SummaryVerdict};
 
 fn row(pass: Option<&str>) -> Row {
     Row {
@@ -144,4 +145,115 @@ fn an_unreadable_log_cannot_pass() {
         judge_row(&row(Some("^BUILD OK$")), &log),
         "pass_line_missing",
     );
+}
+
+fn summary_sample(verdict: RowVerdict) -> Summary {
+    use oxidepm_adapter_runs::caps::Caps;
+    use oxidepm_adapter_runs::record::Identity;
+
+    let run = Identity {
+        run_id: "run-1".into(),
+        verb: "runs-exec".into(),
+        campaign: "builds".into(),
+        scope_hash: "0".repeat(64),
+        source_id: Some("rev-1".into()),
+        tree_hash: Some("tree-1".into()),
+        caps: Caps::new(None, None).unwrap(),
+    };
+    Summary::new(
+        &run,
+        vec![SummaryRow::new(
+            "build".into(),
+            &verdict,
+            "runs/logs/run-1.log".into(),
+            "0".repeat(64),
+            123,
+        )],
+        vec![],
+        vec![],
+        124,
+    )
+}
+
+#[test]
+fn the_summary_requires_nonempty_passing_rows_and_full_coverage() {
+    use oxidepm_adapter_runs::line_judge::FailureCode;
+
+    let passing = summary_sample(RowVerdict::Pass);
+    let failing = summary_sample(RowVerdict::Fail {
+        code: FailureCode::PassLineMissing,
+        text: "missing".into(),
+    });
+    let declared = ["server".into(), "client".into()];
+    let covered = ["client".into()];
+    assert_eq!(
+        Summary::verdict_from_rows(&passing.rows, &declared, &covered),
+        SummaryVerdict::PartialPass
+    );
+    assert_eq!(
+        Summary::verdict_from_rows(&passing.rows, &declared, &declared),
+        SummaryVerdict::Pass
+    );
+    assert_eq!(
+        Summary::verdict_from_rows(&passing.rows, &[], &[]),
+        SummaryVerdict::Pass
+    );
+    assert_eq!(
+        Summary::verdict_from_rows(&[], &[], &[]),
+        SummaryVerdict::Fail
+    );
+    assert_eq!(
+        Summary::verdict_from_rows(&passing.rows, &declared, &["unexpected".into()]),
+        SummaryVerdict::Fail
+    );
+    let rows = [passing.rows[0].clone(), failing.rows[0].clone()];
+    assert_eq!(
+        Summary::verdict_from_rows(&rows, &declared, &covered),
+        SummaryVerdict::Fail
+    );
+}
+
+#[test]
+fn a_summary_is_private_write_once_and_hashes_its_written_bytes() {
+    use oxidepm_adapter_runs::record::Store;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let summary = summary_sample(RowVerdict::Pass);
+    let (path, sha) = write_summary(store.dir(), &summary).unwrap();
+    assert_eq!(path, dir.path().join("runs/summaries/run-1.json"));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(sha, format!("{:x}", Sha256::digest(&bytes)));
+    assert_eq!(serde_json::from_slice::<Summary>(&bytes).unwrap(), summary);
+    assert_eq!(
+        write_summary(store.dir(), &summary).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn written_summary_text_cannot_carry_terminal_controls() {
+    use oxidepm_adapter_runs::line_judge::FailureCode;
+    use oxidepm_adapter_runs::record::Store;
+
+    let mut summary = summary_sample(RowVerdict::Fail {
+        code: FailureCode::ForbiddenLine,
+        text: "forbidden".into(),
+    });
+    summary.rows[0].text = format!("\u{1b}[31mbad\u{1b}[0m\0\t\n{}", "é".repeat(240));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let (path, _) = write_summary(store.dir(), &summary).unwrap();
+    let saved: Summary = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let text = &saved.rows[0].text;
+    assert_eq!(text.chars().count(), 200);
+    assert!(text.chars().all(|c| !c.is_control()));
+    assert!(text.contains("bad"));
 }

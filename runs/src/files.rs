@@ -1,7 +1,7 @@
 //! Private state files: directories and files only the adapter's user can reach.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -45,4 +45,21 @@ pub fn open_private(path: &Path, options: &mut OpenOptions) -> io::Result<File> 
         )));
     }
     Ok(file)
+}
+
+/// Write a new private file and sync it and its directory before reporting success.
+pub fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("missing parent directory"))?;
+    let dir = File::open(parent)?;
+    let mut file = open_private(path, OpenOptions::new().write(true).create_new(true))?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| dir.sync_all());
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
 }
