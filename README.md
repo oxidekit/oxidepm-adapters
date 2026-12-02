@@ -94,7 +94,7 @@ accept it; this table summarises each manifest.
 
 | Directory | What it does | Grant |
 |---|---|---|
-| `guard/` | A service that reads machine load, memory, swap and disk free space against floors you set, gives each pool a slot count, holds apps by tag when a floor is crossed, and keeps a disk ledger. Commands: `oxidepm guard status`, `explain`, `gate`, `hold add\|list\|lift`, `ledger`. `space` and `yield` are not available yet. | Read access to the daemon for opted-in apps, with admission control; lifecycle events; reads its state directory, `/proc/loadavg`, `/proc/meminfo` and the pressure files; writes its state directory; no network; starts no programs |
+| [`guard/`](guard/) | Monitors load, memory, swap and disk space, schedules participating builds by slot and priority, and holds future starts by tag. It reports lane disk usage and btrfs space and supports approval-gated cleanup. | Reads daemon status and lifecycle events for opted-in apps and manages their launch holds. Reads its state directory, procfs metrics and btrfs counters. The default package writes only its state directory, with no network or program spawning. |
 | `sentinel/` | A service that tracks app health and host measurements by rules, including rules over live app logs and a login-loop breaker, and records new, worsening and resolved items in a local ledger marked "would publish". It has no recipients: nothing is sent anywhere. Commands: `oxidepm sentinel status`, `items`, `sent`, `resolve`, `wrong`. | Lifecycle access to the daemon for opted-in apps, with admission control; lifecycle and log events (the log grant needs OxidePM 0.5.0-rc.4 or later and its own consent); reads its state directory, `/proc/loadavg` and `/proc/meminfo`; writes its state directory; no network; starts no programs |
 | `ledger/` | A service that keeps named roadmaps (rows with progress, decisions and evidence) in an append-only local journal, with stage sign-off through the approval inbox. Command: `oxidepm ledger`. | Read access to the daemon for opted-in apps; reads and writes its state directory; no network; starts no programs |
 | `explainer/` | A library, not an adapter: it builds the evidence bundles that an explanation step could be shown. It has no manifest, no network code and makes no model calls. | None (it is not run by the daemon) |
@@ -102,6 +102,8 @@ accept it; this table summarises each manifest.
 | `unreal/` | A tool and runtime that run Unreal Engine build tools, commandlets and packaged games with standard flags, a time limit and a JSON result. Tested against stand-in programs only, not a real engine install. Command: `oxidepm unreal`. | Read access to the daemon for all apps; reads any file; writes the directory you run it in and its state directory; may start any program; no network |
 
 `runs` and `unreal` start programs and read widely, so read their grants carefully before you enable them.
+
+Follow [Keep a shared build machine healthy](docs/recipes/guard.md) in order to try Guard in a fresh OxidePM home.
 
 <details>
 <summary><b>Try a preview adapter from source</b></summary>
@@ -117,7 +119,7 @@ cargo build --release -p oxidepm-adapter-guard -p oxidepm-adapter-bundle
 target/release/oxidepm-adapter-bundle --out target/guard-bundle \
     --target x86_64-unknown-linux-gnu --url-base https://example.org/adapters --sequence 1 \
     guard:target/release/oxidepm-guard
-oxidepm adapter import ./target/guard-bundle/guard-0.5.0-rc.3.tar.gz --sha256 <digest>
+oxidepm adapter import ./target/guard-bundle/guard-0.5.0-rc.4.tar.gz --sha256 <digest>
 oxidepm adapter info guard
 oxidepm adapter enable guard --accept <fingerprint>
 ```
