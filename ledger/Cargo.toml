@@ -12,6 +12,7 @@ chrono = { workspace = true }
 libc = "0.2"
 oxidepm-adapter-proto = { workspace = true }
 oxidepm-adapter-sdk = { path = "../sdk" }
+oxidepm-core = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

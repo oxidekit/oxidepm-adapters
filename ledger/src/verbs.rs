@@ -2,18 +2,20 @@ use std::fmt::Write;
 use std::io;
 use std::path::Path;
 
+use oxidepm_adapter_ledger::approval;
 use oxidepm_adapter_ledger::decisions::{no_decision, number_arg, DecisionStatus, DecisionView};
 use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceLink};
 use oxidepm_adapter_ledger::export;
 use oxidepm_adapter_ledger::feeders::{self, Live};
 use oxidepm_adapter_ledger::lint::removed_decisions;
 use oxidepm_adapter_ledger::paging::page;
+use oxidepm_adapter_ledger::proposals::ProposalApprovals;
 use oxidepm_adapter_ledger::report::{self, HOUR_MS};
 use oxidepm_adapter_ledger::report_inputs::Inputs;
 use oxidepm_adapter_ledger::roads::RoadRequest;
 use oxidepm_adapter_ledger::stage::StageApprovals;
 use oxidepm_adapter_ledger::stale;
-use oxidepm_adapter_ledger::{Change, Operation, Row, RowState, Store};
+use oxidepm_adapter_ledger::{Change, Operation, Row, Store};
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams};
 use oxidepm_adapter_sdk::Host;
 use serde::Serialize;
@@ -29,6 +31,8 @@ const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     stale [NAME] [--after LEDGER/ROW]\n\
     stage request NAME STAGE\n\
     stage sign-off NAME STAGE APPROVAL_ID\n\
+    proposals [--offset N]\n\
+    proposals show APPROVAL_ID\n\
     road new NAME --reason TEXT [--rows ROWS_JSON]\n\
     road undo NAME\n\
     add NAME ROW_JSON\n\
@@ -73,6 +77,13 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
     }
     if let ["stale", rest @ ..] = args.as_slice() {
         return stale_rows(state, rest);
+    }
+    if let ["proposals", rest @ ..] = args.as_slice() {
+        let approvals = ProposalApprovals {
+            actor,
+            request: &|request| approval::send(host, request),
+        };
+        return proposals(state, &approvals, rest);
     }
     if let ["feeder", rest @ ..] = args.as_slice() {
         return feeder(state, host, rest, dry_run, actor);
@@ -287,6 +298,84 @@ fn export_ledger(state: &Path, store: &Store, host: &Host, args: &[&str]) -> io:
         _ => unreachable!("validated export format"),
     };
     Ok(Reply::ok(text, data))
+}
+
+fn proposals(state: &Path, approvals: &ProposalApprovals<'_>, args: &[&str]) -> io::Result<Reply> {
+    match args {
+        ["show", id] => {
+            let preview = approvals.show(state, id)?;
+            let mut text = format!(
+                "{}  {}  {}  {}  {}\n",
+                preview.approval.id,
+                preview.approval.state.as_str(),
+                preview.approval.subject,
+                preview.approval.requester,
+                preview.approval.expires_at.to_rfc3339(),
+            );
+            if let (Some(before), Some(after)) = (&preview.before, &preview.after) {
+                writeln!(
+                    text,
+                    "Move: {} (step {}) to {} (step {}).",
+                    before.state.as_str(),
+                    before.step,
+                    after.state.as_str(),
+                    after.step
+                )
+                .expect("write to string");
+            }
+            if preview.locked == Some(true) {
+                text.push_str("Row is locked. Only a human can change it.\n");
+            }
+            if let Some(refusal) = &preview.refusal {
+                writeln!(text, "Move refused: {refusal}.").expect("write to string");
+            }
+            if !preview.evidence_added.is_empty() {
+                text.push_str("Evidence to add\n");
+                for link in &preview.evidence_added {
+                    write_evidence(&mut text, link);
+                }
+            }
+            text.push_str("Proposed payload\n");
+            text.push_str(&serde_json::to_string_pretty(&preview.payload)?);
+            text.push('\n');
+            Ok(Reply::ok(text, serde_json::to_value(preview)?))
+        }
+        [] | ["--offset", _] => {
+            let offset = args
+                .get(1)
+                .map_or(Ok(0), |value| value.parse())
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--offset requires an approval list offset",
+                    )
+                })?;
+            let page = approvals.list(offset)?;
+            let mut text = if page.proposals.is_empty() {
+                String::from("No ledger proposals on this page.\n")
+            } else {
+                String::from("ID  STATE  SUBJECT  REQUESTER  EXPIRES\n")
+            };
+            for proposal in &page.proposals {
+                writeln!(
+                    text,
+                    "{}  {}  {}  {}  {}",
+                    proposal.id,
+                    proposal.state.as_str(),
+                    proposal.subject,
+                    proposal.requester,
+                    proposal.expires_at.to_rfc3339(),
+                )
+                .expect("write to string");
+            }
+            if let Some(next) = page.next_offset {
+                writeln!(text, "More approvals available with --offset {next}.")
+                    .expect("write to string");
+            }
+            Ok(Reply::ok(text, serde_json::to_value(page)?))
+        }
+        _ => Err(usage()),
+    }
 }
 
 fn stage(state: &Path, approvals: &StageApprovals<'_>, args: &[&str]) -> io::Result<Reply> {
@@ -568,12 +657,7 @@ fn show(state: &Path, store: &Store, host: &Host, name: &str, after: &str) -> io
     }
     let mut stale_rows = Vec::new();
     for ShowRow { row, live } in &rows {
-        use RowState::{Done, Open, Running};
-        let state = match row.state {
-            Open => "open",
-            Running => "running",
-            Done => "done",
-        };
+        let state = row.state.as_str();
         let title: String = row
             .title
             .chars()

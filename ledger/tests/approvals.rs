@@ -3,63 +3,10 @@ mod service;
 
 mod common;
 
-use std::fs::File;
-use std::io::Write;
-use std::os::fd::FromRawFd;
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
-
 use oxidepm_adapter_ledger::RowState;
-use oxidepm_runtime_testkit::{core_bins, Env, Run};
+use oxidepm_runtime_testkit::{Env, Run};
 use serde_json::{json, Value};
-use service::{agent_rpc, invoke, result, setup};
-
-fn approve(env: &Env, id: &str) {
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: the two output pointers refer to initialized integers. The optional
-    // name, settings, and window size pointers are null.
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        },
-        0
-    );
-    // SAFETY: openpty returned two new owned descriptors.
-    let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
-    let mut command = Command::new(&core_bins().cli);
-    command
-        .args(["approvals", "approve", id])
-        .env("HOME", &env.home)
-        .env("OXIDEPM_HOME", &env.home)
-        .env_remove("OXIDEPM_ACTOR")
-        .current_dir(env.project())
-        .stdin(Stdio::from(slave.try_clone().unwrap()))
-        .stdout(Stdio::from(slave))
-        .stderr(Stdio::piped());
-    // SAFETY: setsid and ioctl run in the child before exec, on its configured stdin.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let child = command.spawn().unwrap();
-    master.write_all(b"approve\n").unwrap();
-    let exit = child.wait_with_output().unwrap();
-    assert!(
-        exit.status.success(),
-        "{}",
-        String::from_utf8_lossy(&exit.stderr)
-    );
-}
+use service::{agent_rpc, approval_state, approve, invoke, result, setup};
 
 fn add_stage(env: &Env) {
     let row = common::row("build", 1, 0, RowState::Open);
@@ -73,10 +20,6 @@ fn request(env: &Env) -> Value {
 
 fn sign_off(env: &Env, options: &[&str], id: &str) -> Run {
     invoke(env, options, &["stage", "sign-off", "release", "Build", id])
-}
-
-fn approval_state(env: &Env, id: &str) -> Value {
-    env.rpc(json!({"type": "approval.show", "id": id}))["approval"]["state"].clone()
 }
 
 #[test]

@@ -15,6 +15,7 @@ use crate::evidence::{validate_move, Evidence, EvidenceLink};
 use crate::files::{invalid, open_private, private_dir, write_atomic};
 use crate::journal::{hash, Journal};
 use crate::lock::check_locked;
+use crate::proposal::Proposal;
 use crate::roads::RoadRecord;
 use crate::row::check_id;
 use crate::stage::StageSignOff;
@@ -269,6 +270,38 @@ pub struct Store {
 }
 
 impl Store {
+    pub(crate) fn proposal_row(
+        &self,
+        snapshot: &Snapshot,
+        proposal: &Proposal,
+        actor: &ActorView,
+        requester: &str,
+    ) -> io::Result<Row> {
+        let before = snapshot
+            .rows
+            .get(&proposal.row)
+            .ok_or_else(|| invalid(format!("no row with ID {:?}", proposal.row)))?;
+        check_locked(Some(before), Some(actor))?;
+        let mut after = before.clone();
+        proposal.movement.apply(&mut after);
+        let mut links = proposal.links();
+        self.verify_evidence(links.iter_mut())?;
+        for link in links.into_iter().map(Evidence::Link) {
+            if !after.evidence.contains(&link) {
+                after.evidence.push(link);
+            }
+        }
+        after.updated_by = requester.into();
+        after.updated_at = self.now();
+        if moved(Some(before), Some(&after)) {
+            after.last_moved = Some(after.updated_at);
+        }
+        after.validate()?;
+        check_acyclic(&snapshot.rows, Some(&after))?;
+        validate_move(Some(before), Some(&after), false, None)?;
+        Ok(after)
+    }
+
     pub fn open(state: &Path, name: &str) -> io::Result<Self> {
         check_id(name)?;
         let root = state.join(ROOT);

@@ -1,5 +1,7 @@
 //! Roadmap rows, weighted progress and an append-only journal.
 
+#[doc(hidden)]
+pub mod approval;
 pub mod decisions;
 mod deps;
 mod event_time;
@@ -12,6 +14,8 @@ pub mod lint;
 mod lock;
 #[doc(hidden)]
 pub mod paging;
+pub mod proposal;
+pub mod proposals;
 pub mod report;
 pub mod report_inputs;
 pub mod roads;

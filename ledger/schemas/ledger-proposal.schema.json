@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ledger-proposal.schema.json",
+  "title": "Ledger move proposal",
+  "description": "The approval payload is a JSON string of at most 1024 characters.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ledger", "row", "move", "evidence"],
+  "properties": {
+    "ledger": { "$ref": "ledger-row.schema.json#/$defs/id" },
+    "row": { "$ref": "ledger-row.schema.json#/$defs/id" },
+    "move": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "state": { "enum": ["open", "running", "done"] },
+        "step": { "type": "integer", "minimum": 0, "maximum": 10 }
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "items": { "$ref": "ledger-row.schema.json#/$defs/evidence" }
+    }
+  }
+}

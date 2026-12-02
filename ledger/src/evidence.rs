@@ -63,7 +63,7 @@ pub struct EvidenceLink {
 }
 
 impl EvidenceLink {
-    fn verify(&mut self, decisions: Option<&Decisions>) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         if self.reference.trim().is_empty()
             || self.reference.len() > 256
             || self.reference.chars().any(char::is_control)
@@ -72,12 +72,28 @@ impl EvidenceLink {
                 "evidence ref must be 1 to 256 bytes with no control characters",
             ));
         }
-        if let Some(checksum) = &mut self.checksum {
+        if let Some(checksum) = &self.checksum {
             if checksum.len() != 64 || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err(input_error(
                     "evidence checksum must be 64 SHA-256 hex digits",
                 ));
             }
+        } else if self.kind != EvidenceKind::Decision {
+            return Err(self.checksum_required());
+        }
+        Ok(())
+    }
+
+    fn checksum_required(&self) -> io::Error {
+        input_error(format!(
+            "{} evidence is outside the grant and requires a SHA-256 checksum",
+            self.kind.as_str()
+        ))
+    }
+
+    fn verify(&mut self, decisions: Option<&Decisions>) -> io::Result<()> {
+        self.validate()?;
+        if let Some(checksum) = &mut self.checksum {
             checksum.make_ascii_lowercase();
         }
         let verification =
@@ -93,10 +109,7 @@ impl EvidenceLink {
                 Verification::Verified
             } else {
                 if self.checksum.is_none() {
-                    return Err(input_error(format!(
-                        "{} evidence is outside the grant and requires a SHA-256 checksum",
-                        self.kind.as_str()
-                    )));
+                    return Err(self.checksum_required());
                 }
                 Verification::OutsideGrant
             };

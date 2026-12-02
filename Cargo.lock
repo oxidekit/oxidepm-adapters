@@ -1686,6 +1686,7 @@ dependencies = [
  "libc",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
+ "oxidepm-core",
  "oxidepm-runtime-testkit",
  "rustix",
  "serde",

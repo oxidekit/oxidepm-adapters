@@ -1,21 +1,22 @@
 //! Stage sign-off binds a ledger snapshot to a single-use approval.
 
 use std::io;
-use std::time::Duration;
 
 use oxidepm_adapter_proto::messages::ActorView;
+use oxidepm_adapter_proto::text::is_sha256_hex;
 use oxidepm_adapter_sdk::Host;
+use oxidepm_core::approval::valid_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::approval::{self, actor_label};
 use crate::deps::check_stage_closable;
 use crate::files::invalid;
 use crate::lock::is_human;
 use crate::{Record, Snapshot, Store};
 
 const KIND: &str = "ledger.stage_sign_off";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,17 +30,9 @@ pub struct StageSignOff {
 impl StageSignOff {
     pub(crate) fn validate(&self) -> io::Result<()> {
         if stage_label(&self.stage).is_err()
-            || !valid_approval_id(&self.approval_id)
-            || !lower_hex(&self.subject_sha256, 64)
-            || !self
-                .approved_by
-                .strip_prefix("human:")
-                .is_some_and(|label| {
-                    (1..=32).contains(&label.len())
-                        && label
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                })
+            || !valid_id(&self.approval_id)
+            || !is_sha256_hex(&self.subject_sha256)
+            || !actor_label(&self.approved_by, "human:")
         {
             return Err(invalid("invalid stage sign-off"));
         }
@@ -71,7 +64,7 @@ impl StageApprovals<'_> {
 
     pub fn sign_off(&self, store: &Store, stage: &str, approval_id: &str) -> io::Result<Record> {
         self.check_call()?;
-        if !valid_approval_id(approval_id) {
+        if !valid_id(approval_id) {
             return Err(input("a valid approval ID is required"));
         }
         store.sign_off(|snapshot| {
@@ -115,23 +108,8 @@ impl StageApprovals<'_> {
     // Invocations run on the blocking pool. Keep the ledger lock across the bounded
     // consume request so the approved rows cannot change before the record is appended.
     fn send(&self, request: Value) -> io::Result<Value> {
-        let response = tokio::runtime::Handle::current().block_on(async {
-            tokio::time::timeout(REQUEST_TIMEOUT, self.host.request(request)).await
-        });
-        let response = response
-            .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
-            .map_err(io::Error::other)?;
-        match response["type"].as_str() {
-            Some("approval") => Ok(response["approval"].clone()),
-            Some("error") => Err(io::Error::other(format!(
-                "{}: {}",
-                response["code"].as_str().unwrap_or("approval denied"),
-                response["message"]
-                    .as_str()
-                    .unwrap_or("approval request failed")
-            ))),
-            _ => Err(invalid("unexpected approval response")),
-        }
+        let response = approval::send(self.host, request)?;
+        Ok(approval::expect(response, "approval")?["approval"].take())
     }
 }
 
@@ -170,7 +148,7 @@ impl Binding {
             || approval["subject"] != self.subject
             || approval["subject_sha256"] != self.sha256
             || approval["state"] != state
-            || !approval["id"].as_str().is_some_and(valid_approval_id)
+            || !approval["id"].as_str().is_some_and(valid_id)
         {
             return Err(invalid("unexpected sign-off approval response"));
         }
@@ -190,18 +168,6 @@ fn stage_label(stage: &str) -> io::Result<String> {
         ));
     }
     Ok(label)
-}
-
-fn valid_approval_id(id: &str) -> bool {
-    id.strip_prefix("apr_")
-        .is_some_and(|hex| lower_hex(hex, 32))
-}
-
-fn lower_hex(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn input(message: &str) -> io::Error {
