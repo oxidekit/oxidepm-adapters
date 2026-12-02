@@ -209,6 +209,33 @@ impl GateService {
         .map_err(|error| format!("E_GUARD_GATE_UNAVAILABLE: yield command stopped: {error}"))?
     }
 
+    pub async fn edit_overrides<T>(
+        self: &Arc<Self>,
+        permit: Option<Arc<File>>,
+        edit: impl FnOnce(&mut Overrides, OverrideTime) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+    {
+        let service = self.clone();
+        task::spawn_blocking(move || {
+            let mut live = service.scheduler.lock().unwrap();
+            let mut next = live.overrides.clone();
+            let reply = edit(&mut next, OverrideTime::now())?;
+            if next != live.overrides {
+                let _permit = permit.ok_or("E_GUARD_OVERRIDE_STATE: no state writer")?;
+                next.save(&service.store.dir).map_err(|error| {
+                    format!("E_GUARD_OVERRIDE_STATE: could not save override state: {error}")
+                })?;
+                live.overrides = next;
+                service.wake.notify_one();
+            }
+            Ok(reply)
+        })
+        .await
+        .map_err(|error| format!("E_GUARD_OVERRIDE_STATE: override command stopped: {error}"))?
+    }
+
     pub async fn public(self: &Arc<Self>) -> Result<PublicStatus, String> {
         let service = self.clone();
         task::spawn_blocking(move || service.snapshot())

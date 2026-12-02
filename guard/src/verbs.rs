@@ -6,7 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use oxidepm_adapter_guard::approvals::ApprovalError;
 use oxidepm_adapter_guard::config::valid_path;
+use oxidepm_adapter_guard::gate::override_mode::{
+    ActiveOverride, OverrideRequest, PendingOverride, KIND, TTL_SECONDS,
+};
 use oxidepm_adapter_guard::gate::{
     Env, Gate, Request, RetryRelease, Until, Yield, Yields, DONE_GRACE_SECONDS,
 };
@@ -20,6 +24,7 @@ use oxidepm_adapter_guard::space::{usage, Reports, SYSFS_ROOT};
 use oxidepm_adapter_guard::usage::{Percent, UsageStatus};
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::Output;
+use oxidepm_core::approval::{sanitize_text, valid_id};
 use oxidepm_core::validate::{check_app_name, check_tag};
 use serde_json::{json, Value};
 use tokio::{task, time};
@@ -35,6 +40,8 @@ const METER_USAGE: &str =
     "Usage: oxidepm guard usage set LABEL=PERCENT [LABEL=PERCENT ...] | show [--json]";
 const GATE_USAGE: &str = "Usage: oxidepm guard gate acquire --project P --class C [--weight N] [--tag T]... [--lane L] [--label TEXT] [--log PATH] [--lease SECONDS] [--retry NAME] [--mutex KEY]\n       oxidepm guard gate release ID [--exit CODE [--conflict [--next-log PATH]]]\n       oxidepm guard gate renew ID --lease SECONDS\n       oxidepm guard gate cancel ID\n       oxidepm guard gate queue [--json]";
 const YIELD_USAGE: &str = "Usage: oxidepm guard yield start PROJECT --slots N [--until done|RFC3339]\n       oxidepm guard yield off [PROJECT]\n       oxidepm guard yield list";
+const OVERRIDE_USAGE: &str = "Usage: oxidepm guard override request --minutes N --reason TEXT\n       oxidepm guard override apply ID\n       oxidepm guard override list [--json]\n       oxidepm guard override cancel";
+const OVERRIDE_ACTIVE: &str = "E_GUARD_OVERRIDE_ACTIVE: a freeze override is already active";
 
 /// Run one `guard` verb call and shape its reply.
 pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> InvokeResult {
@@ -167,6 +174,16 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 }
                 Err(error) => error,
             },
+            ("guard", ["override", "request" | "apply" | "cancel", ..]) if call.actor.class != "human" => {
+                "only a person may request, apply, or cancel a freeze override".into()
+            }
+            ("guard", ["override", args @ ..]) => match guard.override_command(args, call.dry_run).await {
+                Ok((text, result)) => {
+                    out.stdout(text);
+                    return InvokeResult { exit_code: 0, result: Some(result) };
+                }
+                Err(error) => error,
+            },
             ("guard", ["space", args @ ..]) => match guard.space_command(args).await {
                 Ok((text, result)) => {
                     out.stdout(text);
@@ -174,7 +191,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 }
                 Err(error) => error,
             },
-            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant | space [--json|--discover] | yield start|off|list | usage set|show".to_string(),
+            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant | space [--json|--discover] | yield start|off|list | usage set|show | override request|apply|list|cancel".to_string(),
         };
     refuse(out, message)
 }
@@ -243,6 +260,197 @@ impl Guard {
             Some(self.wait_for_writer().await?)
         };
         self.gate.invoke_yield(command, permit).await
+    }
+
+    async fn override_command(
+        &self,
+        args: &[&str],
+        dry_run: bool,
+    ) -> Result<(String, Value), String> {
+        match args {
+            ["help" | "--help"] => Ok((format!("{OVERRIDE_USAGE}\n"), Value::Null)),
+            ["list"] | ["list", "--json"] => {
+                let active = self
+                    .gate
+                    .edit_overrides(None, |state, now| Ok(state.active(now).cloned()))
+                    .await?;
+                let mut result = json!({"active":active});
+                let mut text = "No active freeze override.\n".to_owned();
+                if let Some(active) = active {
+                    let expires = active.expires_at();
+                    result["active"]["expires_at"] = json!(expires);
+                    text = format!(
+                        "approval={} expires_at={}\n",
+                        active.approval_id,
+                        expires.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+                    );
+                }
+                if args.contains(&"--json") {
+                    text = format!("{result}\n");
+                }
+                Ok((text, result))
+            }
+            ["request", "--minutes", minutes, "--reason", reason]
+            | ["request", "--reason", reason, "--minutes", minutes] => {
+                let minutes = minutes
+                    .parse()
+                    .map_err(|_| "Override minutes must be between 1 and 60.")?;
+                let request = OverrideRequest::new(minutes, Utc::now())?;
+                if sanitize_text(reason).trim().is_empty() {
+                    return Err("A freeze override needs a reason.".into());
+                }
+                if dry_run {
+                    return Ok((
+                        format!("Would request approval for a {minutes}-minute freeze override.\n"),
+                        json!({"dry_run":true}),
+                    ));
+                }
+                let permit = self.wait_for_writer().await?;
+                let _ordered = self.override_commands.lock().await;
+                let approval = self
+                    .approval
+                    .request(&request.binding(), reason, TTL_SECONDS)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let id = approval.id.clone();
+                let saved = self
+                    .gate
+                    .edit_overrides(Some(permit), move |state, now| {
+                        state.remember(
+                            approval.id,
+                            PendingOverride {
+                                request,
+                                expires_at: approval.expires_at,
+                                decision_seen: false,
+                            },
+                            now,
+                        );
+                        Ok(())
+                    })
+                    .await;
+                if let Err(error) = saved {
+                    let _ = self.approval.cancel(&id).await;
+                    return Err(error);
+                }
+                Ok((
+                    format!("approval={id}\noxidepm approvals approve {id}\n"),
+                    json!({"approval":id}),
+                ))
+            }
+            ["apply", id] if valid_id(id) => {
+                if dry_run {
+                    return Ok((
+                        format!("Would apply freeze override approval {id}.\n"),
+                        json!({"dry_run":true,"approval":id}),
+                    ));
+                }
+                let active = self.apply_override(id).await?;
+                let expires = active.expires_at();
+                Ok((
+                    format!(
+                        "Applied freeze override {id} until {}.\n",
+                        expires.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+                    ),
+                    json!({"approval":id,"expires_at":expires}),
+                ))
+            }
+            ["apply", _] => Err(ApprovalError::NotFound.to_string()),
+            ["cancel"] => {
+                if dry_run {
+                    return Ok((
+                        "Would cancel the active freeze override.\n".into(),
+                        json!({"dry_run":true}),
+                    ));
+                }
+                let permit = self.wait_for_writer().await?;
+                let _ordered = self.override_commands.lock().await;
+                let cancelled = self
+                    .gate
+                    .edit_overrides(Some(permit), |state, now| {
+                        let was_active = state.active(now).is_some();
+                        state.clear();
+                        Ok(was_active)
+                    })
+                    .await?;
+                let text = if cancelled {
+                    "Cancelled the freeze override.\n"
+                } else {
+                    "No active freeze override.\n"
+                };
+                Ok((text.into(), json!({"cancelled":cancelled})))
+            }
+            _ => Err(OVERRIDE_USAGE.into()),
+        }
+    }
+
+    async fn apply_override(&self, id: &str) -> Result<ActiveOverride, String> {
+        let permit = self.wait_for_writer().await?;
+        let _ordered = self.override_commands.lock().await;
+        let approval = self
+            .approval
+            .show(id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if approval.kind != KIND {
+            return Err(ApprovalError::NotFound.to_string());
+        }
+        let approved = ApprovalError::require_approved(approval.state);
+        match approved {
+            Ok(()) | Err(ApprovalError::Denied) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+
+        let key = id.to_owned();
+        let pending = self
+            .gate
+            .edit_overrides(None, move |state, now| {
+                if approved.is_ok() && state.active(now).is_some() {
+                    return Err(OVERRIDE_ACTIVE.into());
+                }
+                state
+                    .pending(&key)
+                    .cloned()
+                    .ok_or_else(|| ApprovalError::NotFound.to_string())
+            })
+            .await?;
+        let binding = pending.request.binding();
+        if !binding.matches(&approval) {
+            return Err(ApprovalError::Conflict.to_string());
+        }
+        if !pending.decision_seen {
+            self.approval
+                .note_decision(&approval)
+                .await
+                .map_err(|error| error.to_string())?;
+            let key = id.to_owned();
+            self.gate
+                .edit_overrides(Some(permit.clone()), move |state, _| {
+                    state.mark_decision_seen(&key);
+                    Ok(())
+                })
+                .await?;
+        }
+        approved.map_err(|error| error.to_string())?;
+
+        let consumed = self
+            .approval
+            .consume(id, &binding)
+            .await
+            .map_err(|error| error.to_string())?;
+        let key = id.to_owned();
+        let active = self
+            .gate
+            .edit_overrides(Some(permit), move |state, now| {
+                if state.active(now).is_some() {
+                    return Err(OVERRIDE_ACTIVE.into());
+                }
+                Ok(state.activate(key, &pending.request, now))
+            })
+            .await?;
+        if let Err(error) = self.approval.note_use(&consumed).await {
+            eprintln!("guard: freeze override {id}: {error}");
+        }
+        Ok(active)
     }
 
     async fn gate_command(&self, args: &[&str], dry_run: bool) -> Result<GateReply, String> {

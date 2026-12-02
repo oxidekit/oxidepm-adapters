@@ -330,6 +330,7 @@ mod tests {
     fn override_capacity_keeps_metric_caps_until_the_deadline() {
         let config = Config::parse(
             r#"
+            minimum_dwell_seconds = 1
             [floors.thresholds.load_1m]
             warn_enter = 8
             warn_exit = 6
@@ -352,6 +353,7 @@ mod tests {
         let mut evaluator = Evaluator::new(&config, Snapshot::default(), &clock).unwrap();
         let sample = Sample::from([("load_1m".into(), Reading::Value(MetricValue::Scalar(12.0)))]);
         evaluator.refresh_readings(&clock, Some(&sample));
+        evaluator.refresh_readings(&At(clock.0 + Duration::from_secs(1)), Some(&sample));
         let status = evaluator.status();
         assert_eq!(status.state, GuardLevel::Freeze);
         let yields = Yields::default();

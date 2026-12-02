@@ -12,6 +12,7 @@ use admission::{Admission, HoldStatus, Store};
 use async_trait::async_trait;
 use chrono::Utc;
 use gate_service::{GateService, Machine};
+use oxidepm_adapter_guard::approvals::ApprovalLink;
 use oxidepm_adapter_guard::config::{Config, ForecastConfig};
 use oxidepm_adapter_guard::floors::Evaluator;
 use oxidepm_adapter_guard::gate::Gate;
@@ -25,7 +26,7 @@ use oxidepm_adapter_guard::state::State;
 use oxidepm_adapter_guard::{Clock, Sampler};
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
-use tokio::sync::{mpsc as async_mpsc, watch, Notify};
+use tokio::sync::{mpsc as async_mpsc, watch, Mutex as AsyncMutex, Notify};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, MissedTickBehavior};
 use usage_service::{audit_usage, UsageService};
@@ -235,6 +236,8 @@ struct Guard {
     space: Arc<SpaceSampler>,
     gate: Arc<GateService>,
     gate_timer: JoinHandle<()>,
+    approval: ApprovalLink,
+    override_commands: AsyncMutex<()>,
     store: Store,
     writer: watch::Receiver<Option<Arc<File>>>,
     status: watch::Receiver<Arc<Machine>>,
@@ -351,7 +354,7 @@ async fn main() {
         let hold_period = Duration::from_millis(u64::from(config.hold_sync_interval_ms));
         let (hold_status, holds) = watch::channel(HoldStatus::default());
         let admission = Admission {
-            host,
+            host: host.clone(),
             store: store.clone(),
             tags: std::mem::take(&mut config.tags),
             wake: wake.clone(),
@@ -401,6 +404,8 @@ async fn main() {
             space,
             gate: gate.clone(),
             gate_timer,
+            approval: ApprovalLink::new(host),
+            override_commands: AsyncMutex::new(()),
             ledger: ledger_status,
             ledger_roots,
             protection,

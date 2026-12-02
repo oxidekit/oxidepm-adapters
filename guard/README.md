@@ -596,6 +596,51 @@ hyphen. A blocked ticket reports `mutex_KEY_busy`. This is coordination for
 jobs that use the gate. Engine mutex isolation through a per-view overlay
 belongs to the separate engine-views package.
 
+## Approvals
+
+A person can request and apply a temporary gate freeze override. Use a
+duration from 1 to 60 minutes and give a reason the approver can evaluate.
+
+```sh
+oxidepm guard override request --minutes 15 --reason "Finish the scheduled build"
+oxidepm approvals show <id>
+oxidepm approvals approve <id>
+oxidepm guard override apply <id>
+oxidepm guard override list
+oxidepm guard override cancel
+```
+
+Guard prints the approval ID and the command to approve it. The approval
+expires after 10 minutes. Decide from a terminal connected to the daemon's
+main socket as the daemon's Linux user. The approval is bound to this
+request and can be used once. Guard requires approval before applying an
+override and refuses requests on a daemon without the approval inbox.
+
+The core approval inbox documents the same-UID limit.
+
+> A process running under the daemon's Linux UID can pose as a person on the main socket,
+> allocate a pseudoterminal and supply its own input, or modify the local database
+> and audit logs.
+
+For isolation, run automated clients under a separate Linux UID or in a
+container with access only to the agent socket. That socket cannot decide
+approvals. Guard also requires a human actor to request, apply, or cancel an
+override.
+
+The duration starts when Guard applies the approved request. Only one
+override can be active. Guard restores its remaining time after a restart
+and `override cancel` ends it early. Use `override list --json` to read
+the active override and its deadline. Guard stores request bindings and the
+active override in its private `overrides.json`.
+
+During a combined freeze caused by load, memory, swap, or pressure, the
+gate can grant tickets up to each pool's `throttle_slots` count or its
+ceiling if `throttle_slots` is unset. Stricter metric slot limits still
+apply. A hard disk floor still blocks grants. Disk lane pauses, holds,
+project yields, mutexes, and leases continue to apply. Resource status
+continues to report the measured freeze. Existing ticket leases continue
+when an override ends.
+
 ## Yield mode
 
 Give a project priority with `oxidepm guard yield start PROJECT --slots N`.

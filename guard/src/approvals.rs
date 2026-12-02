@@ -155,6 +155,9 @@ impl<H: ApprovalHost> ApprovalLink<H> {
             .chars()
             .take(PURPOSE_MAX_CHARS)
             .collect();
+        if purpose.trim().is_empty() {
+            return Err(ApprovalError::Invalid);
+        }
         let approval = self
             .call(json!({
                 "type": "approval.request",
@@ -304,5 +307,15 @@ mod tests {
         let raw = format!("first\u{202e}\n{}", "é".repeat(300));
         let subject = ApprovalSubject::new("job.start", &raw, None);
         assert_eq!(subject.subject, format!("first{}", "é".repeat(251)));
+    }
+
+    #[tokio::test]
+    async fn refuses_a_purpose_that_is_empty_at_the_wire_limit() {
+        let subject = ApprovalSubject::new("job.start", "start the job", None);
+        let purpose = format!("{}Run the job", " ".repeat(PURPOSE_MAX_CHARS));
+        let result = ApprovalLink::new(OlderHost)
+            .request(&subject, &purpose, 600)
+            .await;
+        assert_eq!(result.unwrap_err(), ApprovalError::Invalid);
     }
 }
