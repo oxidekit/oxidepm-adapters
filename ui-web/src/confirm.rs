@@ -41,7 +41,8 @@ impl Confirmations {
         getrandom::getrandom(&mut random)?;
         let hex = b"0123456789abcdef";
         let mut token = [0; TOKEN_BYTES];
-        for (byte, pair) in random.into_iter().zip(token.chunks_exact_mut(2)) {
+        let (pairs, _) = token.as_chunks_mut::<2>();
+        for (byte, pair) in random.into_iter().zip(pairs) {
             pair[0] = hex[usize::from(byte >> 4)];
             pair[1] = hex[usize::from(byte & 15)];
         }

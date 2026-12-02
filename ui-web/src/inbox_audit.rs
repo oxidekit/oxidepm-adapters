@@ -167,7 +167,7 @@ fn open_audit(dir: &OwnedFd) -> io::Result<(File, u64)> {
     if size > 0 {
         let mut last = [0];
         file.read_exact_at(&mut last, size - 1)?;
-        if last != [b'\n'] {
+        if last[0] != b'\n' {
             return Err(io::ErrorKind::InvalidData.into());
         }
     }
