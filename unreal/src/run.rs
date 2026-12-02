@@ -28,6 +28,7 @@ pub struct Request {
     pub kind: Kind,
     /// The directory the verb was invoked in: the project, and the only place written to.
     pub cwd: PathBuf,
+    pub state: PathBuf,
     pub engine: Option<PathBuf>,
     pub exe: Option<PathBuf>,
     pub project: Option<PathBuf>,
@@ -439,6 +440,7 @@ mod tests {
             Request {
                 kind,
                 cwd: self.project.clone(),
+                state: self.dir.path().to_path_buf(),
                 engine: Some(self.engine.clone()),
                 exe: Some("Game.sh".into()),
                 project: Some("SampleGame.uproject".into()),

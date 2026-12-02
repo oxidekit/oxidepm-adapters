@@ -1,6 +1,6 @@
 //! The adapter's service: the `unreal` verb (run one program and report) and the runtime.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +16,15 @@ use crate::flags::Kind;
 use crate::run::{self, Request};
 use crate::runtime::Unreal;
 
-pub struct Adapter;
+pub struct Adapter {
+    state: PathBuf,
+}
+
+impl Adapter {
+    pub fn new(state: PathBuf) -> Self {
+        Self { state }
+    }
+}
 
 pub const USAGE: &str = "usage: unreal <ubt|uat|editor-cmd|game> [--engine DIR] [--exe FILE] [--project FILE] [--work DIR]
               [--timeout SECS] [--target NAME] [--platform NAME] [--config NAME]
@@ -29,7 +37,7 @@ pub const USAGE: &str = "usage: unreal <ubt|uat|editor-cmd|game> [--engine DIR] 
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_TIMEOUT_SECS: u64 = 3600;
 
-fn parse(call: &InvokeParams) -> Result<Request, String> {
+fn parse(call: &InvokeParams, state: &Path) -> Result<Request, String> {
     let mut args = call.argv.iter();
     let kind_name = args.next().ok_or("a kind is needed")?;
     let kind = Kind::parse(kind_name)
@@ -37,6 +45,7 @@ fn parse(call: &InvokeParams) -> Result<Request, String> {
     let mut req = Request {
         kind,
         cwd: PathBuf::from(&call.cwd),
+        state: state.to_path_buf(),
         engine: None,
         exe: None,
         project: None,
@@ -111,7 +120,7 @@ fn fail(out: &Output, code: i32, why: String) -> InvokeResult {
     }
 }
 
-fn invoke_blocking(call: InvokeParams, out: &Output) -> InvokeResult {
+fn invoke_blocking(call: InvokeParams, state: &Path, out: &Output) -> InvokeResult {
     if matches!(call.argv.as_slice(), [flag] if flag == "--help" || flag == "-h") {
         out.stdout(USAGE);
         return InvokeResult {
@@ -119,7 +128,7 @@ fn invoke_blocking(call: InvokeParams, out: &Output) -> InvokeResult {
             result: Some(json!({ "usage": USAGE })),
         };
     }
-    let req = match parse(&call) {
+    let req = match parse(&call, state) {
         Ok(req) => req,
         Err(why) => return fail(out, 2, format!("{why}\n{USAGE}")),
     };
@@ -163,7 +172,8 @@ impl Service for Adapter {
     async fn shutdown(self: Arc<Self>) {}
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
-        let blocking = tokio::task::spawn_blocking(move || invoke_blocking(call, &out));
+        let blocking =
+            tokio::task::spawn_blocking(move || invoke_blocking(call, &self.state, &out));
         blocking.await.unwrap_or_else(|_| InvokeResult {
             exit_code: 1,
             result: Some(json!({ "ok": false, "error": "the run did not finish" })),

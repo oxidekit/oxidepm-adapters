@@ -4,6 +4,7 @@
 //! `unreal` verb (this program runs one engine program in a sandbox and reports the result).
 
 mod flags;
+mod mutex;
 mod result;
 mod run;
 mod runtime;
@@ -14,7 +15,10 @@ use oxidepm_adapter_sdk::Exit;
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if let Exit::Refused(why) =
-        oxidepm_adapter_sdk::run("unreal", env!("CARGO_PKG_VERSION"), |_| service::Adapter).await
+        oxidepm_adapter_sdk::run("unreal", env!("CARGO_PKG_VERSION"), |init| {
+            service::Adapter::new(init.paths.state.clone().into())
+        })
+        .await
     {
         eprintln!("unreal: {why}");
         std::process::exit(2);
