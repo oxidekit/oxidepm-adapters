@@ -135,6 +135,7 @@ The built-in rules all start disabled. To enable a rule, set `enabled = true` an
 | `[log_pack.login_loop]` | Login requests and prompts to open a URL | 3 |
 | `[log_pack.quota]` | Quota, HTTP 429 or rate-limit text | 1 |
 | `[log_pack.stuck_prompt]` | Waiting for input, prompt timeout or a request to press Enter | 1 |
+| `[log_pack.keyring_prompt]` | Keyring unlock messages or a D-Bus autolaunch failure | 1 |
 
 Items and ledger records show `log:<app-id>:<line-sequence>:<capture-ms>` evidence IDs.
 Only the private `log-evidence.jsonl` file stores snippets. It retains a fixed diagnostic

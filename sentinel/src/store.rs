@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::OutputConfig;
 use crate::delta::{Alert, Engine, Feedback, Policy, Transition};
 use crate::out::{self, Outputs};
+use crate::rules::logpat::KEYRING_PROMPTS;
 use crate::rules::{clean_with_limit, Options};
 
 const SEGMENT_BYTES: u64 = 64 * 1024;
@@ -54,6 +55,12 @@ impl LogEvidence {
         ]
         .into_iter()
         .find_map(|(phrase, snippet)| line.line.contains(phrase).then_some(snippet))
+        .or_else(|| {
+            KEYRING_PROMPTS
+                .iter()
+                .any(|phrase| line.line.contains(phrase))
+                .then_some("Keyring prompt [redacted]")
+        })
         .unwrap_or("[redacted]");
         Self {
             id: format!("log:{app}:{}:{captured_ms}", line.seq),

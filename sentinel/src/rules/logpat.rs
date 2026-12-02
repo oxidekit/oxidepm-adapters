@@ -23,6 +23,12 @@ const LOGIN: &str = r"(?i)\b(?:please log in|log in at|open (?:this|the followin
 const QUOTA: &str = r"(?i)\b(?:quota|429|rate[ -]limit(?:ed)?)\b";
 const PROMPT: &str =
     r"(?i)\b(?:waiting for input|prompt (?:stuck|timed out)|press enter to continue)\b";
+pub(crate) const KEYRING_PROMPTS: [&str; 4] = [
+    "unlock the keyring",
+    "Failed to unlock",
+    "locked keyring",
+    "Cannot autolaunch D-Bus",
+];
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +68,7 @@ pub enum PackRule {
     LoginLoop,
     Quota,
     StuckPrompt,
+    KeyringPrompt,
 }
 
 #[derive(Deserialize)]
@@ -87,15 +94,16 @@ impl Default for PackConfig {
 impl PackRule {
     fn rule(self, config: &PackConfig) -> RuleConfig {
         let (name, regex, count) = match self {
-            Self::Authentication => ("authentication", AUTHENTICATION, 1),
-            Self::LoginLoop => ("login-loop", LOGIN, 3),
-            Self::Quota => ("quota", QUOTA, 1),
-            Self::StuckPrompt => ("stuck-prompt", PROMPT, 1),
+            Self::Authentication => ("authentication", AUTHENTICATION.into(), 1),
+            Self::LoginLoop => ("login-loop", LOGIN.into(), 3),
+            Self::Quota => ("quota", QUOTA.into(), 1),
+            Self::StuckPrompt => ("stuck-prompt", PROMPT.into(), 1),
+            Self::KeyringPrompt => ("keyring-prompt", KEYRING_PROMPTS.join("|"), 1),
         };
         RuleConfig {
             name: name.into(),
             literal: None,
-            regex: Some(regex.into()),
+            regex: Some(regex),
             apps: config.apps.clone(),
             window_secs: 60,
             count,
