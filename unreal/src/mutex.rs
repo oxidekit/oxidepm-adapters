@@ -32,6 +32,16 @@ impl EngineLock {
         Self::try_named(&locks_dir(state)?, &format!("{engine_id}.lock"))
     }
 
+    pub fn try_slot(state: &Path, slots: u8) -> io::Result<Option<Self>> {
+        let dir = locks_dir(state)?;
+        for slot in 0..slots {
+            if let Some(lock) = Self::try_named(&dir, &format!("heavy-{slot}.lock"))? {
+                return Ok(Some(lock));
+            }
+        }
+        Ok(None)
+    }
+
     fn try_named(dir: &File, name: &str) -> io::Result<Option<Self>> {
         let file: File = fs::openat(
             dir,

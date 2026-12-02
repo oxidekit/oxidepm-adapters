@@ -4,6 +4,7 @@
 //! `unreal` verb (this program runs one engine program in a sandbox and reports the result).
 
 mod flags;
+mod gate;
 mod mutex;
 mod result;
 mod run;
