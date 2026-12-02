@@ -7,6 +7,7 @@ use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_adapter_sdk::Host;
 use serde_json::{json, Value};
 
+use crate::actor::require_human;
 use crate::plan::{check_kind, clean_text, Plan};
 
 pub trait HostCall {
@@ -95,12 +96,8 @@ impl Gate<'_> {
     }
 
     fn check_call(&self, plan: &Plan) -> io::Result<()> {
-        if self.actor.class != "human" {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "only a person may do this",
-            ));
-        }
+        require_human(self.actor)
+            .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
         if self.dry_run {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
