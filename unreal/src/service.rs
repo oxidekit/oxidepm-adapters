@@ -1,6 +1,7 @@
 //! The adapter's service: the `unreal` verb (run one program and report) and the runtime.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use oxidepm_adapter_sdk::{Output, RuntimeProvider, Service};
 use serde_json::json;
 
 use crate::flags::Kind;
+use crate::gate::{self, FailKind, GateOpts, GatedResult};
 use crate::run::{self, Request};
 use crate::runtime::Unreal;
 
@@ -28,16 +30,39 @@ impl Adapter {
 
 pub const USAGE: &str = "usage: unreal <ubt|uat|editor-cmd|game> [--engine DIR] [--exe FILE] [--project FILE] [--work DIR]
               [--timeout SECS] [--target NAME] [--platform NAME] [--config NAME]
-              [--commandlet NAME] [--engine-version X.Y] [-- ARGS...]
+              [--commandlet NAME] [--engine-version X.Y]
+              [--slots N] [--max-load X] [--min-mem-gib X] [--min-swap-gib X]
+              [--wait SECS] [--retries N] [-- ARGS...]
   ubt, uat, editor-cmd run the engine program found in --engine (an absolute path);
   game runs --exe, a packaged game inside the project directory.
   --project, --exe and --work stay inside the directory the command is run in.
+  Engine commands wait for a heavy slot and an engine lock. --slots is 1 to 4 (default 1).
+  Set optional one-minute load and free memory or swap thresholds (0 disables a threshold).
+  --wait is 1 to 3300 seconds (default 1800). --retries is 0 to 10 (default 5).
 ";
 
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_TIMEOUT_SECS: u64 = 3600;
 
-fn parse(call: &InvokeParams, state: &Path) -> Result<Request, String> {
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+fn bounded(name: &str, value: &str, min: u64, max: u64) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("{name} must be an integer from {min} to {max}"))
+}
+
+fn threshold(name: &str, value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .ok_or_else(|| format!("{name} must be a finite non-negative number"))
+}
+
+fn parse(call: &InvokeParams, state: &Path) -> Result<(Request, GateOpts), String> {
     let mut args = call.argv.iter();
     let kind_name = args.next().ok_or("a kind is needed")?;
     let kind = Kind::parse(kind_name)
@@ -59,6 +84,7 @@ fn parse(call: &InvokeParams, state: &Path) -> Result<Request, String> {
         extra: Vec::new(),
         dry_run: call.dry_run,
     };
+    let mut gate = GateOpts::default();
     while let Some(arg) = args.next() {
         if arg == "--" {
             req.extra = args.cloned().collect();
@@ -89,6 +115,12 @@ fn parse(call: &InvokeParams, state: &Path) -> Result<Request, String> {
                 }
                 req.timeout = Duration::from_secs(secs);
             }
+            "--slots" => gate.slots = bounded(arg, &value(arg)?, 1, 4)? as u8,
+            "--max-load" => gate.max_load = threshold(arg, &value(arg)?)?,
+            "--min-mem-gib" => gate.min_mem_gib = threshold(arg, &value(arg)?)?,
+            "--min-swap-gib" => gate.min_swap_gib = threshold(arg, &value(arg)?)?,
+            "--wait" => gate.wait = Duration::from_secs(bounded(arg, &value(arg)?, 1, 3300)?),
+            "--retries" => gate.retries = bounded(arg, &value(arg)?, 0, 10)? as u8,
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -109,7 +141,7 @@ fn parse(call: &InvokeParams, state: &Path) -> Result<Request, String> {
             }
         }
     }
-    Ok(req)
+    Ok((req, gate))
 }
 
 fn fail(out: &Output, code: i32, why: String) -> InvokeResult {
@@ -128,40 +160,71 @@ fn invoke_blocking(call: InvokeParams, state: &Path, out: &Output) -> InvokeResu
             result: Some(json!({ "usage": USAGE })),
         };
     }
-    let req = match parse(&call, state) {
-        Ok(req) => req,
+    let (req, opts) = match parse(&call, state) {
+        Ok(parsed) => parsed,
         Err(why) => return fail(out, 2, format!("{why}\n{USAGE}")),
     };
-    let result = match run::run(&req) {
+    let result = if req.kind == Kind::Game {
+        run::run(&req).map(GatedResult::from)
+    } else {
+        gate::run_gated(&req, &opts, out, &STOPPING)
+    };
+    let result = match result {
         Ok(result) => result,
         Err(run::Refused(why)) => return fail(out, 2, why),
     };
-    for warning in &result.warnings {
+    if let Some(error) = &result.error {
+        out.stderr(format!("unreal: {error}\n"));
+    }
+    let run = &result.run;
+    for warning in &run.warnings {
         out.stderr(format!("unreal: warning: {warning}\n"));
     }
-    let verdict = if result.dry_run {
+    let verdict = if run.dry_run {
         "dry run, nothing started".to_string()
-    } else if result.timed_out {
-        "stopped at the time limit".to_string()
-    } else if result.ok {
-        format!("ok in {:.1}s", result.wall_s)
     } else {
-        format!(
-            "failed (exit code {:?}) after {:.1}s",
-            result.exit_code, result.wall_s
-        )
+        match result.fail_kind {
+            Some(FailKind::Timeout) => "stopped at the time limit".to_string(),
+            Some(FailKind::Wait) => "stopped before completion".to_string(),
+            Some(FailKind::Conflict) => "conflict".to_string(),
+            Some(FailKind::Build) => format!(
+                "failed (exit code {:?}) after {:.1}s",
+                run.exit_code, run.wall_s
+            ),
+            None => format!("ok in {:.1}s", run.wall_s),
+        }
     };
-    out.stdout(format!("unreal {}: {verdict}\n", result.kind));
-    if result.dry_run {
-        out.stdout(format!("would run: {}\n", result.argv.join(" ")));
-    } else {
-        out.stdout(format!("log: {}\n", result.log));
-        for line in &result.key_lines {
+    out.stdout(format!("unreal {}: {verdict}\n", run.kind));
+    if run.dry_run {
+        out.stdout(format!("would run: {}\n", run.argv.join(" ")));
+        if let Some(plan) = &result.gate {
+            let slots = plan
+                .heavy_slots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>();
+            out.stdout(format!("would lock one heavy slot: {}\n", slots.join(", ")));
+            out.stdout(format!(
+                "would lock engine: {}\n",
+                plan.engine_lock.display()
+            ));
+            out.stdout(format!(
+                "would wait for locks and resource limits for up to {} s (load {}, available memory {} GiB, free swap {} GiB; 0 disables the limit)\n",
+                plan.wait_secs, plan.max_load, plan.min_mem_gib, plan.min_swap_gib
+            ));
+            out.stdout(format!(
+                "would retry conflicts up to {} times\n",
+                plan.retries
+            ));
+        }
+    } else if !run.log.is_empty() {
+        out.stdout(format!("log: {}\n", run.log));
+        for line in &run.key_lines {
             out.stdout(format!("  {line}\n"));
         }
     }
     InvokeResult {
-        exit_code: if result.ok || result.dry_run { 0 } else { 1 },
+        exit_code: if run.ok || run.dry_run { 0 } else { 1 },
         result: serde_json::to_value(&result).ok(),
     }
 }

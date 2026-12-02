@@ -17,7 +17,9 @@ It has been tested against stand-in programs (`tests/fixtures`), not against a r
 ```
 oxidepm unreal <ubt|uat|editor-cmd|game> [--engine DIR] [--exe FILE] [--project FILE] [--work DIR]
                [--timeout SECS] [--target NAME] [--platform NAME] [--config NAME]
-               [--commandlet NAME] [--engine-version X.Y] [-- ARGS...]
+               [--commandlet NAME] [--engine-version X.Y]
+               [--slots N] [--max-load X] [--min-mem-gib X] [--min-swap-gib X]
+               [--wait SECS] [--retries N] [-- ARGS...]
 ```
 
 | Kind | Program | Needs |
@@ -30,13 +32,13 @@ oxidepm unreal <ubt|uat|editor-cmd|game> [--engine DIR] [--exe FILE] [--project 
 `--engine` is an absolute path. `--project`, `--exe` and `--work` (default `.oxidepm/unreal`) must stay
 inside the directory the command is run in; a path with `..` or a link that leads out is refused.
 `--timeout` is 1 to 3600 seconds (default 3600). Everything after `--` is passed on last.
-`--dry-run` prints the command that would run and starts nothing.
+`--dry-run` shows the command and its gate settings.
 
 The program runs in its own process group, with no input and a small environment of its own
 (`PATH=/usr/bin:/bin`, and `HOME` and `TMPDIR` under the work directory); nothing of the adapter's or the
 daemon's environment is passed on. At the end (or at the time limit) the whole group is ended, so
 nothing the program started stays behind. The exit code of the command is `0` when the program succeeded
-(or for a dry run), `1` when it failed or timed out, and `2` when the request was refused.
+(or for a dry run), `1` when it failed, timed out or ran out of wait time, and `2` when the request was refused.
 
 ### Result
 
@@ -44,16 +46,21 @@ nothing the program started stays behind. The exit code of the command is `0` wh
 
 | Field | Meaning |
 | --- | --- |
-| `ok` | The program exited with code 0 and was not stopped. |
+| `ok` | The command completed successfully or was a valid dry run. |
 | `exit_code` | The exit code, or `null` when it was stopped at the time limit or ended by a signal. |
 | `wall_s` | Seconds the run took. |
-| `log` | Path of the log: everything the program printed. |
+| `log` | Path of the final attempt’s log. Empty if the command stopped before starting the program. |
 | `key_lines` | Up to 12 lines with errors, results, exit codes or conflict notices. Each has up to 200 characters of text, with control characters replaced by spaces and an ellipsis added when cut. |
 | `parsed` | Structured report from the program's output. |
 | `engine_version` | `major.minor.patch` from `Engine/Build/Build.version`, or what a packaged game printed; `null` when unknown. |
 | `kind`, `timed_out`, `dry_run` | How it was run and how it ended. |
 | `argv` | The program and its arguments, as started. |
 | `warnings` | For example that the engine version is not in the flag table. |
+| `waits` | Reasons the gate waited and seconds spent on each. Recurring resource conditions are totaled within the same load check. |
+| `attempts` | Gated program attempts in order, with a 1-based `number`, `log` path and `ended_at` in Unix seconds. |
+| `fail_kind` | `conflict`, `build`, `timeout` or `wait` when the command failed. |
+| `error` | A message for a conflict or a failed wait. |
+| `gate` | In a heavy command’s dry run, the planned lock paths, thresholds and limits. |
 
 ### Key lines and the parsed report
 
@@ -78,6 +85,47 @@ The parser examines up to the first 64 KiB of each line. The adapter continues r
 limits. Invalid UTF-8 in the report is replaced, and retained text has ANSI escapes and control
 characters removed. Log text is never forwarded anywhere. The adapter keeps the local log and
 includes bounded excerpts as data in the command result.
+
+## Engine mutex and waiting
+
+UnrealBuildTool names its mutex from the full path to `UnrealBuildTool.dll`, so jobs that use the same
+engine view share a mutex. Different engine view paths give UnrealBuildTool separate mutexes.
+
+The `unreal` command takes one heavy slot and then locks the canonical engine directory path for
+`ubt`, `uat` and `editor-cmd`. Both locks live in the adapter's state directory under `unreal/locks`
+and apply whenever the command runs. You can inspect the lock paths and wait settings with
+`--dry-run`. Packaged games start directly.
+
+| Option | Meaning |
+| --- | --- |
+| `--slots N` | Check the first N shared heavy slots (1 to 4, default 1). Use the same value across callers to enforce a common limit. |
+| `--max-load X` | Wait while the machine's one-minute load is higher than X. The default of 0 disables this check. |
+| `--min-mem-gib X` | Wait while Linux reports less than X GiB of available memory. The default of 0 disables this check. |
+| `--min-swap-gib X` | Wait while Linux reports less than X GiB of free swap. The default of 0 disables this check. |
+| `--wait SECS` | Total budget for slot, engine, resource and retry waits (1 to 3300 seconds, default 1800). The daemon also caps the entire invocation at 3600 seconds. |
+| `--retries N` | Retry a conflict up to N times (0 to 10, default 5). Delays are 5, 10, 20, 40, then 60 seconds for any remaining retries. |
+
+While blocked, the command prints a reason on stderr when it starts waiting and every 10 seconds
+thereafter. A waiting command can print these lines.
+
+```text
+unreal: waiting: heavy slot busy
+unreal: waiting: engine busy (held by another job, 40 s)
+unreal: waiting: machine load 41.2 above 30
+```
+
+UnrealBuildTool can still report a conflict with a process started outside the local gate. Each
+retry keeps a separate log. When retries are exhausted or the next delay exceeds the remaining wait
+budget, the command exits with `fail_kind: "conflict"`. Build failures use `fail_kind: "build"`.
+
+For an app using the `unreal` runtime and the `unreal` tag, a Guard hold for that tag delays the
+daemon's build and launch of the held app. The reason appears in `oxidepm status`. For the `unreal`
+command, a caller can check a Guard slot pool before starting the verb. The counts are a snapshot.
+
+```sh
+oxidepm guard gate --json | jq -e '.result.slots.build.free > 0' >/dev/null &&
+  oxidepm unreal ubt --engine /opt/engine-view --project Sample.uproject
+```
 
 ## Standard flags
 

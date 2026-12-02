@@ -270,7 +270,7 @@ fn a_conflicting_build_has_a_parsed_conflict_in_the_command_reply() {
             "method": "command.invoke",
             "params": {
                 "verb": "unreal",
-                "argv": ["ubt", "--engine", engine.engine(), "--project", "SampleGame.uproject"],
+                "argv": ["ubt", "--engine", engine.engine(), "--project", "SampleGame.uproject", "--retries", "0"],
                 "cwd": project_path,
                 "actor": { "class": "local", "label": "test" }
             }
@@ -289,6 +289,8 @@ fn a_conflicting_build_has_a_parsed_conflict_in_the_command_reply() {
     let result = &reply["result"]["result"];
     assert_eq!(result["ok"], false);
     assert_eq!(result["exit_code"], 10);
+    assert_eq!(result["fail_kind"], "conflict");
+    assert_eq!(result["attempts"].as_array().unwrap().len(), 1);
     assert_eq!(result["parsed"]["conflicting_instance"], true);
     assert_eq!(result["parsed"]["result_code"], "succeeded");
     assert_eq!(
