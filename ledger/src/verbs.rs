@@ -120,9 +120,13 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
                 actor,
             )
         }
-        ("show", [] | ["--after", _]) => {
-            show(state, &store, name, rest.get(1).copied().unwrap_or(""))
-        }
+        ("show", [] | ["--after", _]) => show(
+            state,
+            &store,
+            host,
+            name,
+            rest.get(1).copied().unwrap_or(""),
+        ),
         ("history", [] | ["--after", _]) => {
             let after = rest
                 .get(1)
@@ -477,7 +481,7 @@ struct ShowRow<'a> {
     live: Option<&'a Live>,
 }
 
-fn show(state: &Path, store: &Store, name: &str, after: &str) -> io::Result<Reply> {
+fn show(state: &Path, store: &Store, host: &Host, name: &str, after: &str) -> io::Result<Reply> {
     let ledger = store.read()?;
     let snapshot = &ledger.snapshot;
     let progress = snapshot.percent();
@@ -486,6 +490,7 @@ fn show(state: &Path, store: &Store, name: &str, after: &str) -> io::Result<Repl
     let live = tokio::runtime::Handle::current().block_on(feeders::refresh(
         state,
         store,
+        host,
         rows.iter().copied(),
         now,
     ));

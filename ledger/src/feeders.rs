@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use oxidepm_adapter_proto::messages::ActorView;
+use oxidepm_adapter_sdk::Host;
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -210,6 +211,8 @@ enum StaleReason {
     TooOld,
     BadShape,
     UnknownFeeder,
+    HostRefused,
+    AppMissing,
 }
 
 impl StaleReason {
@@ -220,6 +223,8 @@ impl StaleReason {
             Self::TooOld => "too_old",
             Self::BadShape => "bad_shape",
             Self::UnknownFeeder => "unknown_feeder",
+            Self::HostRefused => "host_refused",
+            Self::AppMissing => "app_missing",
         }
     }
 }
@@ -264,6 +269,7 @@ impl std::fmt::Display for LiveValue {
 pub async fn refresh<'a>(
     state: &Path,
     store: &Store,
+    host: &Host,
     rows: impl IntoIterator<Item = &'a Row>,
     now: u64,
 ) -> BTreeMap<&'a str, Live> {
@@ -283,23 +289,60 @@ pub async fn refresh<'a>(
             .collect();
     };
 
-    let mut readings = BTreeMap::new();
-    for (_, id) in &rows {
-        let Some(spec) = feeders.get(*id) else {
-            continue;
-        };
-        if readings.contains_key(id) || readings.len() >= MAX_REFRESH {
-            continue;
+    let mut selected = BTreeMap::new();
+    for &(_, id) in &rows {
+        if selected.len() == MAX_REFRESH {
+            break;
         }
-        if let Feeder::File { .. } = spec {
-            let state = state.to_owned();
-            let spec = spec.clone();
-            let reading = read_before(deadline, move || file_live(&state, &spec, now))
-                .await
-                .unwrap_or_else(|| Live::failed(now, StaleReason::Unreadable));
-            readings.insert(*id, reading);
+        if let Some(spec) = feeders.get(id) {
+            selected.insert(id, spec);
         }
     }
+
+    let files = async {
+        let mut readings = BTreeMap::new();
+        for (&id, &spec) in &selected {
+            if let Feeder::File { .. } = spec {
+                let state = state.to_owned();
+                let spec = spec.clone();
+                let reading = read_before(deadline, move || file_live(&state, &spec, now))
+                    .await
+                    .unwrap_or_else(|| Live::failed(now, StaleReason::Unreadable));
+                readings.insert(id, reading);
+            }
+        }
+        readings
+    };
+    let status = async {
+        if selected
+            .values()
+            .any(|spec| matches!(spec, Feeder::Status { .. }))
+        {
+            Some(StatusSnapshot::request(host, deadline).await)
+        } else {
+            None
+        }
+    };
+    let (mut readings, status) = tokio::join!(files, status);
+    if let Some(status) = status {
+        for (id, spec) in selected {
+            if let Feeder::Status {
+                apps,
+                count: StatusCount::Running,
+                ..
+            } = spec
+            {
+                readings.insert(
+                    id,
+                    match &status {
+                        Ok(snapshot) => snapshot.count_running(apps),
+                        Err(reason) => Live::failed(now, *reason),
+                    },
+                );
+            }
+        }
+    }
+
     rows.into_iter()
         .filter_map(|(row, id)| {
             let live = if feeders.contains_key(id) {
@@ -399,6 +442,64 @@ fn read_file(
         return Err(BadShape);
     }
     Ok(Live::fresh(done, total, at))
+}
+
+struct StatusSnapshot {
+    running: BTreeMap<String, bool>,
+    at: u64,
+}
+
+impl StatusSnapshot {
+    async fn request(host: &Host, deadline: Instant) -> Result<Self, StaleReason> {
+        use StaleReason::{BadShape, HostRefused};
+
+        #[derive(Deserialize)]
+        struct Body {
+            apps: Vec<App>,
+        }
+
+        #[derive(Deserialize)]
+        struct App {
+            name: String,
+            state: String,
+        }
+
+        if Instant::now() >= deadline {
+            return Err(HostRefused);
+        }
+        let response = tokio::time::timeout_at(
+            deadline,
+            host.request(serde_json::json!({"type": "status_snapshot"})),
+        )
+        .await
+        .map_err(|_| HostRefused)?
+        .map_err(|_| HostRefused)?;
+        let at = crate::stale::now_ms();
+        match response["type"].as_str() {
+            Some("status_snapshot") => {}
+            Some("error") => return Err(HostRefused),
+            _ => return Err(BadShape),
+        }
+        let body: Body = serde_json::from_value(response).map_err(|_| BadShape)?;
+        let running = body
+            .apps
+            .into_iter()
+            .map(|app| (app.name, app.state == "running"))
+            .collect();
+        Ok(Self { running, at })
+    }
+
+    fn count_running(&self, apps: &[String]) -> Live {
+        let mut done = 0;
+        let mut reason = None;
+        for name in apps {
+            match self.running.get(name) {
+                Some(running) => done += u64::from(*running),
+                None => reason = Some(StaleReason::AppMissing),
+            }
+        }
+        Live::new(Some((done, apps.len() as u64)), self.at, reason)
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/service.rs"]
+mod service;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -23,6 +25,8 @@ struct Fixture {
     next_id: u64,
     notes: Vec<String>,
     stdout: String,
+    requests: Vec<Value>,
+    status_reply: Option<Value>,
 }
 
 impl Fixture {
@@ -46,6 +50,8 @@ impl Fixture {
             next_id: 2,
             notes: Vec::new(),
             stdout: String::new(),
+            requests: Vec::new(),
+            status_reply: Some(json!({"type": "status_snapshot", "apps": []})),
         };
         let init = json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -105,6 +111,14 @@ impl Fixture {
                     self.notes
                         .push(frame["params"]["text"].as_str().unwrap().into());
                     self.send(json!({"jsonrpc": "2.0", "id": frame["id"], "result": {}}));
+                }
+                Some("host.request") => {
+                    self.requests.push(frame["params"]["request"].clone());
+                    if let Some(response) = &self.status_reply {
+                        self.send(json!({
+                            "jsonrpc": "2.0", "id": frame["id"], "result": {"response": response}
+                        }));
+                    }
                 }
                 Some("invoke.output") => {
                     if frame["params"]["stream"] == "stdout" {
@@ -389,4 +403,129 @@ fn refreshes_at_most_sixteen_distinct_feeders_per_page() {
     let next = fixture.invoke(&["show", "release", "--after", "work-15"]);
     assert_eq!(next["rows"][0]["id"], "work-16");
     assert_eq!(next["rows"][0]["live"]["done"], 1);
+}
+
+const STATUS_SPEC: &str =
+    r#"{"kind":"status","apps":["worker-1","worker-2"],"count":"running","max_age_secs":120}"#;
+
+#[test]
+fn shares_one_status_snapshot_and_counts_exact_running_names() {
+    let mut fixture = Fixture::new();
+    for (row, id) in [("build", "workers"), ("check", "other-workers")] {
+        fixture.row(row, id);
+        fixture.invoke(&["feeder", "set", "release", id, STATUS_SPEC]);
+    }
+    fixture.status_reply = Some(json!({
+        "type": "status_snapshot", "apps": [
+            {"name": "worker-1", "state": "running"},
+            {"name": "worker-2", "state": "stopped"},
+            {"name": "worker-20", "state": "running"},
+            {"name": "Worker-2", "state": "running"}
+        ]
+    }));
+    let show = fixture.invoke(&["show", "release"]);
+    for row in show["rows"].as_array().unwrap() {
+        assert_eq!(row["live"]["done"], 1, "{show}");
+        assert_eq!(row["live"]["total"], 2);
+        assert_eq!(row["live"]["stale"], false);
+        assert_eq!(row["live"]["reason"], Value::Null);
+    }
+    assert_eq!(fixture.requests, vec![json!({"type": "status_snapshot"})]);
+
+    fixture.status_reply = Some(json!({
+        "type": "status_snapshot", "apps": [{"name": "worker-1", "state": "running"}]
+    }));
+    let show = fixture.invoke(&["show", "release"]);
+    for row in show["rows"].as_array().unwrap() {
+        assert_eq!(row["live"]["done"], 1);
+        assert_eq!(row["live"]["total"], 2);
+        assert_eq!(row["live"]["stale"], true);
+        assert_eq!(row["live"]["reason"], "app_missing");
+    }
+    assert_eq!(fixture.requests.len(), 2);
+}
+
+#[test]
+fn reports_a_refused_status_snapshot_as_stale() {
+    let mut fixture = Fixture::new();
+    fixture.row("build", "workers");
+    fixture.invoke(&["feeder", "set", "release", "workers", STATUS_SPEC]);
+    fixture.status_reply = Some(json!({
+        "type": "error", "code": "E_POLICY_DENIED", "message": "status refused"
+    }));
+    assert_stale(&fixture.invoke(&["show", "release"]), "host_refused");
+    assert!(!fixture.stdout.contains("status refused"));
+    assert_eq!(fixture.requests, vec![json!({"type": "status_snapshot"})]);
+}
+
+#[test]
+fn a_status_timeout_keeps_available_file_counts() {
+    let mut fixture = file_fixture();
+    fixture.row("a-status", "workers");
+    fixture.invoke(&["feeder", "set", "release", "workers", STATUS_SPEC]);
+    fixture.status_reply = None;
+    write_feed(fixture.state(), "build.json", br#"{"done":3,"total":5}"#);
+    let show = fixture.invoke(&["show", "release"]);
+    assert_stale(&show, "host_refused");
+    assert_eq!(show["rows"][1]["live"]["done"], 3);
+    assert_eq!(fixture.requests.len(), 1);
+}
+
+#[test]
+fn the_service_reads_file_and_status_feeders_through_the_daemon() {
+    let Some(env) = service::setup() else { return };
+    for app in ["worker-1", "worker-2"] {
+        let started = env.start(app, "cmd", "/bin/sleep", &["120"], &env.project());
+        assert_eq!(started["type"], "started", "{started}");
+        assert!(env.wait_state(app, "running"), "{:?}", env.app(app));
+    }
+    let stopped = env.cli_raw(&["stop", "worker-2"]);
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert!(
+        env.wait_state("worker-2", "stopped"),
+        "{:?}",
+        env.app("worker-2")
+    );
+
+    let state = env.adapter_state_dir("ledger");
+    let store = Store::open(&state, "release").unwrap();
+    for (id, feeder) in [("build", "progress"), ("workers", "status")] {
+        let mut row = common::row(id, 2, 0, RowState::Open);
+        row.feeder = Some(feeder.into());
+        store.change(Change::Add(row), false).unwrap();
+    }
+
+    for (id, spec) in [("progress", FILE_SPEC), ("status", STATUS_SPEC)] {
+        service::result(service::invoke(
+            &env,
+            &[],
+            &["feeder", "set", "release", id, spec],
+        ));
+    }
+    write_feed(&state, "build.json", br#"{"done":4,"total":6}"#);
+
+    let before = store.read().unwrap().snapshot;
+    let show = service::result(service::invoke(&env, &[], &["show", "release"]));
+    assert_eq!(show["rows"][0]["live"]["done"], 4, "{show}");
+    assert_eq!(show["rows"][0]["live"]["total"], 6);
+    assert_eq!(show["rows"][1]["live"]["done"], 1, "{show}");
+    assert_eq!(show["rows"][1]["live"]["total"], 2);
+    assert_eq!(show["rows"][1]["live"]["stale"], false);
+    assert_eq!(show["percent"], 0);
+    assert_eq!(store.read().unwrap().snapshot, before);
+    assert_eq!(env.app("worker-1").unwrap()["state"]["status"], "running");
+    assert_eq!(env.app("worker-2").unwrap()["state"]["status"], "stopped");
+
+    for argv in [
+        &["feeder", "set", "release", "progress", FILE_SPEC][..],
+        &["feeder", "remove", "release", "progress"][..],
+    ] {
+        let refused = service::agent_rpc(
+            &env,
+            json!({
+                "type": "adapter", "op": "invoke", "verb": "ledger", "cwd": env.project(), "argv": argv,
+            }),
+        );
+        assert_eq!(refused["code"], "E_POLICY_DENIED", "{refused}");
+    }
 }
