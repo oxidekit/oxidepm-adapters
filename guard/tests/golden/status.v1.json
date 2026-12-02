@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "written_at": "2030-01-01T00:00:10Z",
+  "interval_seconds": 10,
+  "max_age_seconds": 30,
+  "state": "freeze",
+  "slots": {
+    "build": {"limit": 0, "in_use": 2, "free": 0, "waiting": 1}
+  },
+  "holds": [
+    {"tag": "maintenance", "expires": "2030-01-01T01:00:00Z"}
+  ],
+  "metrics": {
+    "disk_free_bytes.scratch": {"value": 4294967296, "state": "freeze", "critical": true},
+    "load_1m": {"value": 1.25, "state": "warn"},
+    "psi_cpu_full_avg10": {"value": null, "state": "ok"}
+  },
+  "gate": {
+    "queue": [
+      {
+        "ticket": "t00000000000000000002-1234abcd",
+        "project": "work",
+        "class": "build",
+        "position": 1,
+        "reason": "disk_hard_floor_scratch",
+        "waited_seconds": 10
+      }
+    ],
+    "running": [
+      {
+        "ticket": "t00000000000000000001-1234abcd",
+        "project": "priority",
+        "class": "build",
+        "weight": 2,
+        "lease_expires": "2030-01-01T01:00:00Z"
+      }
+    ]
+  },
+  "yields": [
+    {
+      "project": "priority",
+      "slots": 1,
+      "until": {"done": {"grace_seconds": 60}},
+      "started_at": "2030-01-01T00:00:00Z"
+    },
+    {
+      "project": "release",
+      "slots": 2,
+      "until": {"at": "2030-01-01T01:00:00Z"},
+      "started_at": "2030-01-01T00:00:00Z"
+    }
+  ],
+  "forecast": {
+    "scratch": {
+      "mount": "scratch",
+      "free_bytes": 4294967296,
+      "floor_bytes": 5368709120,
+      "hours_to_floor": null,
+      "hard_floor_bytes": 4294967296,
+      "hours_to_hard_floor": 0.0,
+      "top_growers": [{"lane": "work", "bytes_per_hour": 268435456.0}],
+      "line": "scratch has 4.00 GiB free. Hard floor reached."
+    }
+  },
+  "paused_lanes": {"work": "disk_hard_floor_scratch"},
+  "space": {
+    "scratch": {
+      "mount": "/srv/build",
+      "uuid": "00000000-0000-4000-8000-000000000001",
+      "available": true,
+      "balance_suggestion": "btrfs balance start -dusage=10 /srv/build",
+      "label": "Build disk",
+      "devices": ["disk0"],
+      "df_free_bytes": 4294967296,
+      "device_total_bytes": 10737418240,
+      "allocated_bytes": 7516192768,
+      "unallocated_bytes": 3221225472,
+      "data_total_bytes": 5368709120,
+      "data_used_bytes": 4294967296,
+      "metadata_total_bytes": 1073741824,
+      "metadata_used_bytes": 268435456,
+      "metadata_free_bytes": 805306368,
+      "metadata_used_percent": 25.0,
+      "system_total_bytes": 33554432,
+      "system_used_bytes": 1048576,
+      "global_reserve_bytes": 16777216,
+      "allocation_ratio": 1.09,
+      "data_free_in_allocated_chunks_bytes": 1073741824,
+      "data_free_explanation": "Free space in allocated data chunks.",
+      "data_profiles": ["single"],
+      "metadata_profiles": ["dup"],
+      "system_profiles": ["dup"],
+      "uuid_unverified": false
+    },
+    "archive": {
+      "mount": "/srv/archive",
+      "uuid": "00000000-0000-4000-8000-000000000002",
+      "available": false,
+      "unsupported": true,
+      "reason": "Missing device"
+    }
+  },
+  "usage": {
+    "meters": {
+      "checks": {
+        "percent": 77.5,
+        "age_seconds": 10,
+        "received_at": "2030-01-01T00:00:00Z",
+        "level": "notify",
+        "stale": false,
+        "fired_levels": [{"level": "notify", "percent": 75.0}]
+      }
+    },
+    "events": [
+      {
+        "label": "checks",
+        "level": "notify",
+        "percent": 77.5,
+        "threshold": 75.0,
+        "at": "2030-01-01T00:00:00Z"
+      }
+    ]
+  },
+  "ledger": {
+    "work": {
+      "allocated_bytes": 536870912,
+      "own_bytes": 268435456,
+      "accuracy": "exact",
+      "scanned_at": "2030-01-01T00:00:00Z",
+      "state": "active"
+    },
+    "release": {
+      "allocated_bytes": null,
+      "own_bytes": null,
+      "accuracy": null,
+      "scanned_at": null,
+      "state": "unknown"
+    }
+  },
+  "overrides": {"expires_at": "2030-01-01T00:15:00Z"}
+}

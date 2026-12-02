@@ -338,6 +338,7 @@ async fn main() {
             gate,
             store.clone(),
             status.clone(),
+            ledger_status.clone(),
             config.sample_interval_seconds,
             config.gate.job_log_bytes,
         ));

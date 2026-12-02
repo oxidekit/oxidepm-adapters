@@ -1,0 +1,266 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Guard public status v1",
+  "description": "The snapshot written to status.v1.json and returned in result.public by oxidepm guard status --json.",
+  "type": "object",
+  "required": ["schema_version", "written_at", "interval_seconds", "state", "slots", "holds", "metrics"],
+  "properties": {
+    "schema_version": {"enum": [1]},
+    "written_at": {"$ref": "#/$defs/timestamp"},
+    "interval_seconds": {"type": "integer"},
+    "max_age_seconds": {
+      "type": "integer",
+      "description": "Maximum snapshot age in seconds. Defaults to three sample intervals when absent."
+    },
+    "state": {"enum": ["ok", "throttle", "freeze"]},
+    "slots": {"type": "object", "additionalProperties": {"$ref": "#/$defs/poolSlots"}},
+    "holds": {"type": "array", "items": {"$ref": "#/$defs/hold"}},
+    "metrics": {"type": "object", "additionalProperties": {"$ref": "#/$defs/metric"}},
+    "gate": {"$ref": "#/$defs/gate"},
+    "yields": {"type": "array", "items": {"$ref": "#/$defs/yield"}},
+    "forecast": {"type": "object", "additionalProperties": {"$ref": "#/$defs/forecast"}},
+    "paused_lanes": {"type": "object", "additionalProperties": {"type": "string"}},
+    "space": {"type": "object", "additionalProperties": {"$ref": "#/$defs/spaceReport"}},
+    "usage": {"$ref": "#/$defs/usage"},
+    "ledger": {"type": "object", "additionalProperties": {"$ref": "#/$defs/ledgerLane"}},
+    "overrides": {"$ref": "#/$defs/freezeOverride"}
+  },
+  "$defs": {
+    "timestamp": {"type": "string", "format": "date-time"},
+    "nullableTimestamp": {"type": ["string", "null"], "format": "date-time"},
+    "poolSlots": {
+      "type": "object",
+      "required": ["limit", "in_use", "free", "waiting"],
+      "properties": {
+        "limit": {"type": "integer"},
+        "in_use": {"type": "integer", "description": "Total weight of live leases in the pool."},
+        "free": {
+          "type": "integer",
+          "description": "Remaining capacity before other admission rules."
+        },
+        "waiting": {"type": "integer", "description": "Number of queued tickets in the pool."}
+      }
+    },
+    "hold": {
+      "type": "object",
+      "required": ["tag", "expires"],
+      "properties": {"tag": {"type": "string"}, "expires": {"$ref": "#/$defs/timestamp"}}
+    },
+    "metric": {
+      "type": "object",
+      "required": ["value", "state"],
+      "properties": {
+        "value": {"type": ["number", "null"]},
+        "state": {"enum": ["ok", "warn", "freeze"]},
+        "critical": {"type": "boolean"}
+      }
+    },
+    "gate": {
+      "type": "object",
+      "required": ["queue", "running"],
+      "properties": {
+        "queue": {"type": "array", "items": {"$ref": "#/$defs/waiter"}},
+        "running": {"type": "array", "items": {"$ref": "#/$defs/lease"}}
+      }
+    },
+    "waiter": {
+      "type": "object",
+      "required": ["ticket", "project", "class", "position", "reason", "waited_seconds"],
+      "properties": {
+        "ticket": {"type": "string"},
+        "project": {"type": "string"},
+        "class": {"type": "string"},
+        "position": {"type": "integer", "description": "One-based position in arrival order."},
+        "reason": {"type": "string"},
+        "waited_seconds": {"type": "integer"}
+      }
+    },
+    "lease": {
+      "type": "object",
+      "required": ["ticket", "project", "class", "weight", "lease_expires"],
+      "properties": {
+        "ticket": {"type": "string"},
+        "project": {"type": "string"},
+        "class": {"type": "string"},
+        "weight": {"type": "integer"},
+        "lease_expires": {"$ref": "#/$defs/timestamp"}
+      }
+    },
+    "yield": {
+      "type": "object",
+      "required": ["project", "slots", "started_at", "until"],
+      "properties": {
+        "project": {"type": "string"},
+        "slots": {"type": "integer"},
+        "started_at": {"$ref": "#/$defs/timestamp"},
+        "until": {"$ref": "#/$defs/yieldEnd"}
+      }
+    },
+    "yieldEnd": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["at"],
+          "properties": {"at": {"$ref": "#/$defs/timestamp"}}
+        },
+        {
+          "type": "object",
+          "required": ["done"],
+          "properties": {
+            "done": {
+              "type": "object",
+              "required": ["grace_seconds"],
+              "properties": {"grace_seconds": {"type": "integer"}}
+            }
+          }
+        }
+      ]
+    },
+    "forecast": {
+      "type": "object",
+      "required": [
+        "mount",
+        "free_bytes",
+        "floor_bytes",
+        "hours_to_floor",
+        "hard_floor_bytes",
+        "hours_to_hard_floor",
+        "top_growers",
+        "line"
+      ],
+      "properties": {
+        "mount": {"type": "string"},
+        "free_bytes": {"type": "integer"},
+        "floor_bytes": {"type": "integer"},
+        "hours_to_floor": {"type": ["number", "null"]},
+        "hard_floor_bytes": {"type": "integer"},
+        "hours_to_hard_floor": {"type": ["number", "null"]},
+        "top_growers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["lane", "bytes_per_hour"],
+            "properties": {"lane": {"type": "string"}, "bytes_per_hour": {"type": "number"}}
+          }
+        },
+        "line": {"type": "string"}
+      }
+    },
+    "spaceReport": {
+      "type": "object",
+      "required": ["mount", "uuid", "available"],
+      "properties": {
+        "mount": {"type": "string"},
+        "uuid": {"type": "string"},
+        "available": {"type": "boolean"},
+        "unsupported": {"type": "boolean"},
+        "reason": {"type": "string"},
+        "balance_suggestion": {"type": "string"},
+        "label": {"type": "string"},
+        "devices": {"type": "array", "items": {"type": "string"}},
+        "df_free_bytes": {"type": "integer"},
+        "device_total_bytes": {"type": "integer"},
+        "allocated_bytes": {"type": "integer"},
+        "unallocated_bytes": {"type": "integer"},
+        "data_total_bytes": {"type": "integer"},
+        "data_used_bytes": {"type": "integer"},
+        "metadata_total_bytes": {"type": "integer"},
+        "metadata_used_bytes": {"type": "integer"},
+        "metadata_free_bytes": {"type": "integer"},
+        "system_total_bytes": {"type": "integer"},
+        "system_used_bytes": {"type": "integer"},
+        "global_reserve_bytes": {"type": "integer"},
+        "data_free_in_allocated_chunks_bytes": {"type": "integer"},
+        "metadata_used_percent": {"type": "number"},
+        "allocation_ratio": {"type": "number"},
+        "data_free_explanation": {"type": "string"},
+        "data_profiles": {"type": "array", "items": {"type": "string"}},
+        "metadata_profiles": {"type": "array", "items": {"type": "string"}},
+        "system_profiles": {"type": "array", "items": {"type": "string"}},
+        "uuid_unverified": {"type": "boolean"}
+      },
+      "if": {"properties": {"available": {"enum": [true]}}},
+      "then": {
+        "required": [
+          "label",
+          "devices",
+          "df_free_bytes",
+          "device_total_bytes",
+          "allocated_bytes",
+          "unallocated_bytes",
+          "data_total_bytes",
+          "data_used_bytes",
+          "metadata_total_bytes",
+          "metadata_used_bytes",
+          "metadata_free_bytes",
+          "system_total_bytes",
+          "system_used_bytes",
+          "global_reserve_bytes",
+          "data_free_in_allocated_chunks_bytes",
+          "metadata_used_percent",
+          "allocation_ratio",
+          "data_free_explanation",
+          "data_profiles",
+          "metadata_profiles",
+          "system_profiles",
+          "uuid_unverified"
+        ]
+      }
+    },
+    "usage": {
+      "type": "object",
+      "required": ["meters", "events"],
+      "properties": {
+        "meters": {"type": "object", "additionalProperties": {"$ref": "#/$defs/meter"}},
+        "events": {"type": "array", "items": {"$ref": "#/$defs/usageEvent"}}
+      }
+    },
+    "usageLevel": {"enum": ["ok", "notify", "stop_writers", "critical", "meter_stale"]},
+    "meter": {
+      "type": "object",
+      "required": ["percent", "age_seconds", "received_at", "level", "stale", "fired_levels"],
+      "properties": {
+        "percent": {"type": ["number", "null"]},
+        "age_seconds": {"type": ["integer", "null"]},
+        "received_at": {"$ref": "#/$defs/nullableTimestamp"},
+        "level": {"$ref": "#/$defs/usageLevel"},
+        "stale": {"type": "boolean"},
+        "fired_levels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["level", "percent"],
+            "properties": {"level": {"$ref": "#/$defs/usageLevel"}, "percent": {"type": "number"}}
+          }
+        }
+      }
+    },
+    "usageEvent": {
+      "type": "object",
+      "required": ["label", "level", "percent", "at"],
+      "properties": {
+        "label": {"type": "string"},
+        "level": {"$ref": "#/$defs/usageLevel"},
+        "percent": {"type": "number"},
+        "threshold": {"type": "number"},
+        "at": {"$ref": "#/$defs/timestamp"}
+      }
+    },
+    "ledgerLane": {
+      "type": "object",
+      "required": ["allocated_bytes", "own_bytes", "accuracy", "scanned_at", "state"],
+      "properties": {
+        "allocated_bytes": {"type": ["integer", "null"]},
+        "own_bytes": {"type": ["integer", "null"]},
+        "accuracy": {"enum": ["exact", "upper_bound", null]},
+        "scanned_at": {"$ref": "#/$defs/nullableTimestamp"},
+        "state": {"enum": ["active", "finished", "merged", "superseded", "orphan", "unknown"]}
+      }
+    },
+    "freezeOverride": {
+      "type": ["object", "null"],
+      "required": ["expires_at"],
+      "properties": {"expires_at": {"$ref": "#/$defs/timestamp"}}
+    }
+  }
+}

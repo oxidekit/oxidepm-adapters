@@ -4,7 +4,7 @@ Guard is a Linux service adapter that monitors machine resources, applies
 launch holds by tag, and schedules builds that ask for a turn.
 
 Use `oxidepm guard help` to list commands. For integrations, see
-[Reading slot counts without a command](#reading-slot-counts-without-a-command).
+[Guard status JSON](#guard-status-json).
 
 ## Commands
 
@@ -903,9 +903,11 @@ Guard saves the last readings, threshold state, and events in `usage.json`
 in its private state directory. A restart preserves crossings that have
 already fired.
 
-## Reading slot counts without a command
+## Guard status JSON
 
-Programs that cannot call an adapter verb can read a snapshot file instead.
+The v1 contract covers `oxidepm guard status --json` at `result.public`
+and the on-disk snapshot. [Status JSON Schema](schema/status.v1.json)
+
 Guard writes `status.v1.json` and `gate.status.txt` into its state directory,
 `${OXIDEPM_HOME:-$HOME/.oxidepm}/adapters/state/guard/`. Periodic publications
 are limited to one per second. Changes to tickets publish immediately.
@@ -918,14 +920,21 @@ snapshots.
   "schema_version": 1,
   "written_at": "2030-01-01T00:00:10Z",
   "interval_seconds": 10,
+  "max_age_seconds": 30,
   "state": "ok",
   "slots": {"build": {"limit": 4, "in_use": 0, "free": 4, "waiting": 0}},
   "holds": [{"tag": "build", "expires": "2030-01-01T01:00:00Z"}],
   "metrics": {"load_1m": {"value": 1.25, "state": "ok"}},
   "gate": {"queue": [], "running": []},
-  "yields": []
+  "yields": [],
+  "usage": {"meters": {}, "events": []},
+  "overrides": null
 }
 ```
+
+Without `--json`, `guard status` prints the adapter's full status object.
+With `--json`, the CLI places that object under `result`. Use its `public`
+field for the v1 contract.
 
 `limit` is the number `oxidepm guard gate --json` reports under
 `result.slots`. `in_use` is the total weight of running tickets, `free`
@@ -933,10 +942,18 @@ is the remaining capacity, and `waiting` counts queued tickets in the pool.
 `gate.queue` lists tickets in arrival order with their project, class, queue
 position, reason and time waited. `gate.running` lists each live ticket with
 its project, class, weight and lease expiry. `yields` lists active yields
-with their project, cap, start time and end condition. The snapshots omit job
-labels, job log paths, app names, and the owners of holds and yields. Readers
-must ignore fields they do not know. Removing or changing a field needs a
-new file name and a new `schema_version`.
+with their project, cap, start time and end condition. `forecast`, `space`,
+and `paused_lanes` describe disk estimates, btrfs usage, and floor pauses.
+`usage` contains meter readings and recent events. `ledger` is keyed by lane
+name and lists allocated bytes, own bytes, scan accuracy, scan time, and
+lane state. Scan fields are null before a completed scan, and own bytes
+can remain unknown on filesystems that cannot report them. `overrides`
+contains the active freeze override's `expires_at` or null. The snapshot
+omits job labels, job log paths, app names, and hold and yield owners.
+
+Consumers must ignore unknown fields and handle absent optional sections.
+Adding a field keeps `schema_version` at 1. Changing or removing a field
+requires `schema_version` 2 and the new file name `status.v2.json`.
 
 `gate.status.txt` has one space-delimited line per active ticket. A queued
 ticket has `state=queued`, a one-based position, and `lease_expires=-`. A
@@ -950,18 +967,28 @@ ticket=t00000000000000000001-1234abcd state=queued position=1 pool=build reason=
 Use `--state-dir` to point the wrapper at a different directory containing
 these files.
 
-A file is fresh when `written_at` is at most three times `interval_seconds`
-old. Guard stops rewriting the file when its sampling stops. A file that is
-stale, missing or unreadable means the counts are unknown. Decide in the
-reader whether unknown means wait or proceed. The Rust helper
-`oxidepm_adapter_guard::publish::read` returns `Fresh`, `Stale`, `Missing`
-or `Invalid` and applies the same rule.
+A snapshot is fresh through `written_at + max_age_seconds`. Guard sets
+`max_age_seconds` to three times `interval_seconds`. Use that same fallback
+for older files without the field. Guard stops rewriting the file when
+sampling stops. Treat stale, missing, unreadable, and unsupported snapshots
+as unknown. For advisory displays, show that Guard status is unavailable.
+If a caller's policy allows fail-open, proceed with a warning when the
+snapshot is unknown. An explicit hold or queue decision comes from the
+daemon.
+
+The Rust helper `oxidepm_adapter_guard::publish::read` returns `Fresh`,
+`Stale`, `Missing`, or `Invalid`. It also rejects a timestamp more than one
+sample interval ahead of the reader's clock.
 
 ```sh
-f="$OXIDEPM_HOME/adapters/state/guard/status.v1.json"
-age=$(( $(date +%s) - $(date -d "$(jq -r .written_at "$f")" +%s) ))
-interval=$(jq -r .interval_seconds "$f")
-[ "$age" -le $((3 * interval)) ] || { echo "guard status is stale" >&2; exit 1; }
+f="${OXIDEPM_HOME:-$HOME/.oxidepm}/adapters/state/guard/status.v1.json"
+stamp=$(jq -er 'select(.schema_version == 1) | .written_at' "$f") || exit 1
+written=$(date -d "$stamp" +%s) || exit 1
+age=$(( $(date +%s) - written ))
+interval=$(jq -er '.interval_seconds' "$f") || exit 1
+max_age=$(jq -er '.max_age_seconds // (.interval_seconds * 3)' "$f") || exit 1
+[ "$age" -ge "$((-interval))" ] && [ "$age" -le "$max_age" ] ||
+    { echo "Guard status is unavailable" >&2; exit 1; }
 jq -r '.slots.build.free' "$f"
 ```
 

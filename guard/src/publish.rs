@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use crate::floors::{GuardLevel, Level, Status};
 use crate::gate::{Snapshot, Until, Yield};
 use crate::holds::HoldRule;
+use crate::ledger::cache::Accuracy;
 use crate::ledger::forecast::Forecast;
+use crate::ledger::lane_states::{LaneState, LaneStates};
+use crate::ledger::Report as LedgerReport;
 use crate::sample::MetricValue;
 use crate::space::Reports;
 use crate::usage::UsageStatus;
@@ -30,6 +33,10 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// Largest file the reader accepts.
 const MAX_BYTES: u64 = 1 << 20;
 
+pub fn sample_max_age_seconds(interval_seconds: u32) -> u64 {
+    3 * u64::from(interval_seconds.max(1))
+}
+
 /// What a reader may learn about Guard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PublicStatus {
@@ -39,6 +46,9 @@ pub struct PublicStatus {
     pub written_at: DateTime<Utc>,
     /// Guard's sample interval. The file is rewritten at least this often.
     pub interval_seconds: u32,
+    /// Older snapshots use three sample intervals when this field is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_seconds: Option<u64>,
     pub state: GuardLevel,
     pub slots: BTreeMap<String, PoolSlots>,
     pub holds: Vec<PublicHold>,
@@ -55,6 +65,49 @@ pub struct PublicStatus {
     pub paused_lanes: BTreeMap<String, String>,
     #[serde(default)]
     pub usage: UsageStatus,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ledger: BTreeMap<String, PublicLane>,
+    #[serde(default)]
+    pub overrides: Option<PublicOverride>,
+}
+
+/// The last completed scan and current recorded state of a lane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicLane {
+    pub allocated_bytes: Option<u64>,
+    pub own_bytes: Option<u64>,
+    pub accuracy: Option<Accuracy>,
+    pub scanned_at: Option<DateTime<Utc>>,
+    pub state: PublicLaneState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicLaneState {
+    Active,
+    Finished,
+    Merged,
+    Superseded,
+    Orphan,
+    Unknown,
+}
+
+impl From<LaneState> for PublicLaneState {
+    fn from(state: LaneState) -> Self {
+        match state {
+            LaneState::Active => Self::Active,
+            LaneState::Finished => Self::Finished,
+            LaneState::Merged => Self::Merged,
+            LaneState::Superseded => Self::Superseded,
+        }
+    }
+}
+
+/// The active freeze override deadline, without its approval record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicOverride {
+    #[serde(with = "rfc3339")]
+    pub expires_at: DateTime<Utc>,
 }
 
 /// Slot numbers of one pool. `limit` is the number `guard gate` prints.
@@ -79,9 +132,30 @@ pub struct PublicHold {
 pub struct PublicYield {
     pub project: String,
     pub slots: u32,
+    #[serde(deserialize_with = "read_yield_end")]
     pub until: Until,
     #[serde(with = "rfc3339")]
     pub started_at: DateTime<Utc>,
+}
+
+fn read_yield_end<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Until, D::Error> {
+    #[derive(Deserialize)]
+    struct End {
+        at: Option<DateTime<Utc>>,
+        done: Option<Done>,
+    }
+
+    #[derive(Deserialize)]
+    struct Done {
+        grace_seconds: u32,
+    }
+
+    let end = End::deserialize(input)?;
+    match (end.at, end.done) {
+        (Some(at), None) => Ok(Until::At(at)),
+        (None, Some(Done { grace_seconds })) => Ok(Until::Done { grace_seconds }),
+        _ => Err(serde::de::Error::custom("expected one yield end condition")),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -206,6 +280,7 @@ impl PublicStatus {
             schema_version: SCHEMA_VERSION,
             written_at: now,
             interval_seconds,
+            max_age_seconds: Some(sample_max_age_seconds(interval_seconds)),
             state: status.state,
             gate: PublicGate::default(),
             yields: Vec::new(),
@@ -213,6 +288,8 @@ impl PublicStatus {
             space: (!status.space.is_empty()).then(|| Box::new(status.space.clone())),
             paused_lanes: status.paused_lanes.clone(),
             usage: UsageStatus::default(),
+            ledger: BTreeMap::new(),
+            overrides: None,
             slots: status
                 .slots
                 .iter()
@@ -271,6 +348,33 @@ impl PublicStatus {
                 slots: rule.slots,
                 until: rule.until,
                 started_at: rule.started_at,
+            })
+            .collect();
+        self
+    }
+
+    pub fn with_ledger(mut self, report: &LedgerReport, states: &LaneStates) -> Self {
+        self.ledger = report
+            .lanes
+            .iter()
+            .map(|(name, lane)| {
+                let figure = lane.figure.as_ref();
+                let state = if lane.orphan {
+                    PublicLaneState::Orphan
+                } else {
+                    states
+                        .lanes
+                        .get(name)
+                        .map_or(PublicLaneState::Unknown, |record| record.state.into())
+                };
+                let summary = PublicLane {
+                    allocated_bytes: figure.map(|figure| figure.allocated_bytes),
+                    own_bytes: figure.and_then(|figure| figure.own_bytes),
+                    accuracy: figure.map(|figure| figure.accuracy),
+                    scanned_at: figure.map(|figure| figure.scanned_at),
+                    state,
+                };
+                (name.clone(), summary)
             })
             .collect();
         self
@@ -345,7 +449,7 @@ impl Publisher {
     reason = "keep returning the decoded status snapshot by value"
 )]
 pub enum Reading {
-    /// Written within three sample intervals.
+    /// Written within the snapshot's maximum age.
     Fresh(PublicStatus),
     /// Older than three sample intervals.
     Stale {
@@ -391,7 +495,10 @@ pub fn read(path: &Path, now: DateTime<Utc>) -> Reading {
         }
         Err(_) => return Reading::Invalid("written in the future".into()),
     };
-    if age <= interval * 3 {
+    let max_age = status
+        .max_age_seconds
+        .unwrap_or_else(|| sample_max_age_seconds(status.interval_seconds));
+    if age <= Duration::from_secs(max_age) {
         Reading::Fresh(status)
     } else {
         Reading::Stale { age }
@@ -426,6 +533,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             written_at: "2030-01-01T00:00:00Z".parse().unwrap(),
             interval_seconds: 10,
+            max_age_seconds: Some(30),
             state: GuardLevel::Ok,
             gate: PublicGate::default(),
             yields: Vec::new(),
@@ -433,6 +541,8 @@ mod tests {
             space: None,
             paused_lanes: BTreeMap::new(),
             usage: UsageStatus::default(),
+            ledger: BTreeMap::new(),
+            overrides: None,
             slots: BTreeMap::from([(
                 "build".to_owned(),
                 PoolSlots {

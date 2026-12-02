@@ -11,7 +11,11 @@ use oxidepm_adapter_guard::floors::{GuardLevel, Status};
 use oxidepm_adapter_guard::gate::override_mode::{OverrideTime, Overrides};
 use oxidepm_adapter_guard::gate::{Env, Gate, JobLog, Ticket, Yields};
 use oxidepm_adapter_guard::holds::HoldRule;
-use oxidepm_adapter_guard::publish::{PublicGate, PublicStatus, Publisher};
+use oxidepm_adapter_guard::ledger::lane_states::LaneStates;
+use oxidepm_adapter_guard::ledger::Report as LedgerReport;
+use oxidepm_adapter_guard::publish::{
+    sample_max_age_seconds, PublicGate, PublicOverride, PublicStatus, Publisher,
+};
 use tokio::sync::{watch, Notify};
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
@@ -30,7 +34,7 @@ pub(crate) struct Machine {
 
 impl Machine {
     fn is_fresh(&self, interval_seconds: u32) -> bool {
-        let max_age = Duration::from_secs(3 * u64::from(interval_seconds));
+        let max_age = Duration::from_secs(sample_max_age_seconds(interval_seconds));
         self.sampled_at
             .is_some_and(|sampled| sampled.elapsed() <= max_age)
     }
@@ -40,6 +44,7 @@ pub(crate) struct GateService {
     scheduler: Mutex<Scheduler>,
     store: Store,
     machine: watch::Receiver<Arc<Machine>>,
+    ledger: watch::Receiver<LedgerReport>,
     publisher: Mutex<Publisher>,
     job_log: JobLog,
     interval_seconds: u32,
@@ -99,6 +104,7 @@ impl GateService {
         gate: Gate,
         store: Store,
         machine: watch::Receiver<Arc<Machine>>,
+        ledger: watch::Receiver<LedgerReport>,
         interval_seconds: u32,
         job_log_bytes: i64,
     ) -> Self {
@@ -112,6 +118,7 @@ impl GateService {
             job_log: JobLog::new(&store.dir, job_log_bytes),
             store,
             machine,
+            ledger,
             interval_seconds,
             wake: Notify::new(),
         }
@@ -277,13 +284,32 @@ impl GateService {
 
     fn snapshot(&self) -> PublicStatus {
         let live = self.scheduler.lock().unwrap();
-        let now = Utc::now();
-        let machine = self.machine.borrow();
-        let (holds, usage) = self.store.rules_and_usage(now);
-        PublicStatus::new(&machine.status, &holds, self.interval_seconds, now)
-            .with_usage(usage)
-            .with_gate(PublicGate::new(live.gate.snapshot(), now))
-            .with_yields(live.active_yields(now).active())
+        let now = OverrideTime::now();
+        let machine = self.machine.borrow().clone();
+        let (holds, usage) = self.store.rules_and_usage(now.wall);
+        let base = PublicStatus::new(&machine.status, &holds, self.interval_seconds, now.wall)
+            .with_usage(usage);
+        self.add_public_sections(base, &live, now, &live.active_yields(now.wall))
+    }
+
+    fn add_public_sections(
+        &self,
+        base: PublicStatus,
+        live: &Scheduler,
+        now: OverrideTime,
+        yields: &Yields,
+    ) -> PublicStatus {
+        let mut public = base
+            .with_gate(PublicGate::new(live.gate.snapshot(), now.wall))
+            .with_yields(yields.active());
+        public.overrides = live.overrides.active(now).map(|active| PublicOverride {
+            expires_at: active.expires_at(),
+        });
+        if !self.ledger.borrow().lanes.is_empty() {
+            let states = LaneStates::load(&self.store.dir).unwrap_or_default();
+            public = public.with_ledger(&self.ledger.borrow(), &states);
+        }
+        public
     }
 
     fn update(
@@ -361,10 +387,9 @@ impl GateService {
             live.gate = next;
         }
         let published = if fresh {
-            let public = PublicStatus::new(&machine.status, &holds, self.interval_seconds, now)
-                .with_usage(usage)
-                .with_gate(PublicGate::new(live.gate.snapshot(), now))
-                .with_yields(yields.active());
+            let base = PublicStatus::new(&machine.status, &holds, self.interval_seconds, now)
+                .with_usage(usage);
+            let public = self.add_public_sections(base, &live, override_time, &yields);
             let mut publisher = self.publisher.lock().unwrap();
             let publish_time = Instant::now();
             if changed || expired {
