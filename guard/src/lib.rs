@@ -1,3 +1,4 @@
+pub mod approvals;
 pub mod config;
 pub mod floors;
 pub mod gate;
