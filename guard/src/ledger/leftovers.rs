@@ -96,3 +96,20 @@ pub fn rows<'a>(
     });
     rows
 }
+
+impl crate::config::LedgerConfig {
+    pub(crate) fn reclaim_age_days(&self) -> u32 {
+        self.leftovers.min_age_days
+    }
+}
+
+impl Report {
+    pub(super) fn reclaim_rows<'a>(
+        &'a self,
+        states: &LaneStates,
+        ledger: &crate::config::LedgerConfig,
+        now: DateTime<Utc>,
+    ) -> Vec<ReclaimRow<'a>> {
+        rows(self, states, ledger.reclaim_age_days(), now)
+    }
+}

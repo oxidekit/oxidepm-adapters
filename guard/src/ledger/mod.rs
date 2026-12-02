@@ -10,6 +10,7 @@ pub mod forecast;
 pub mod lane_states;
 pub mod leftovers;
 mod orphans;
+pub mod plan;
 pub mod protect;
 pub mod scan;
 

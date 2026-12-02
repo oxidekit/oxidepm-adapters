@@ -66,13 +66,13 @@ pub struct CachedLane {
     pub figure: Figure,
 }
 
-pub(super) mod path_sequences {
+pub(super) mod path_value {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    struct PathRef<'a>(&'a Path);
+    pub(super) struct PathRef<'a>(pub &'a Path);
 
     impl Serialize for PathRef<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -86,10 +86,35 @@ pub(super) mod path_sequences {
 
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum StoredPath {
+    pub(super) enum StoredPath {
         Text(PathBuf),
         Bytes(OsString),
     }
+
+    impl From<StoredPath> for PathBuf {
+        fn from(path: StoredPath) -> Self {
+            match path {
+                StoredPath::Text(path) => path,
+                StoredPath::Bytes(bytes) => Self::from(bytes),
+            }
+        }
+    }
+
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        PathRef(path).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        StoredPath::deserialize(deserializer).map(PathBuf::from)
+    }
+}
+
+pub(super) mod path_sequences {
+    use std::path::PathBuf;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::path_value::{PathRef, StoredPath};
 
     pub fn serialize<C, S>(paths: &C, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -105,13 +130,7 @@ pub(super) mod path_sequences {
         D: Deserializer<'de>,
     {
         let paths = Vec::<StoredPath>::deserialize(deserializer)?;
-        Ok(paths
-            .into_iter()
-            .map(|path| match path {
-                StoredPath::Text(path) => path,
-                StoredPath::Bytes(bytes) => PathBuf::from(bytes),
-            })
-            .collect())
+        Ok(paths.into_iter().map(PathBuf::from).collect())
     }
 }
 

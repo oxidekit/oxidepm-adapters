@@ -8,6 +8,7 @@ use oxidepm_core::validate::{check_app_name, check_tag, MAX_NAME_LEN};
 use serde::{Deserialize, Serialize};
 
 use crate::floors::{metric_rules, Thresholds};
+use crate::ledger::plan::CleanConfig;
 use crate::sample::MetricValue;
 use crate::slots;
 use crate::usage::{Level, Percent, Threshold};
@@ -263,6 +264,7 @@ pub struct LedgerConfig {
     pub rescan_interval_seconds: u32,
     pub lanes: BTreeMap<String, LaneConfig>,
     pub orphans: OrphanConfig,
+    pub clean: Option<CleanConfig>,
     pub leftovers: ReclaimConfig,
 }
 
@@ -275,6 +277,7 @@ impl Default for LedgerConfig {
             rescan_interval_seconds: 3600,
             lanes: BTreeMap::new(),
             orphans: OrphanConfig::default(),
+            clean: None,
             leftovers: ReclaimConfig::default(),
         }
     }
@@ -477,6 +480,11 @@ impl Config {
                         return ConfigError::new("E_GUARD_CONFIG_USAGE", error.message());
                     }
                 }
+                if let Some(clean) = config.get("ledger").and_then(|ledger| ledger.get("clean")) {
+                    if let Err(error) = clean.clone().try_into::<CleanConfig>() {
+                        return ConfigError::new("E_GUARD_CONFIG_CLEAN", error.message());
+                    }
+                }
                 if let Some(forecast) = config.get("forecast") {
                     if let Err(error) = forecast.clone().try_into::<ForecastConfig>() {
                         return ConfigError::new("E_GUARD_CONFIG_FORECAST", error.message());
@@ -621,6 +629,15 @@ impl LedgerConfig {
     }
 
     fn validate(&self, mounts: &BTreeMap<String, PathBuf>) -> Result<(), ConfigError> {
+        if let Some(policy) = &self.clean {
+            let home = std::env::home_dir().ok_or_else(|| {
+                ConfigError::new(
+                    "E_GUARD_CONFIG_CLEAN",
+                    "could not identify the owner's home directory",
+                )
+            })?;
+            policy.validate(&home)?;
+        }
         let fail = |detail: String| Err(ConfigError::new("E_GUARD_CONFIG_LEDGER", detail));
         for (name, value) in [
             ("tick_seconds", self.tick_seconds),
