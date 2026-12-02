@@ -3,6 +3,7 @@
 mod fairness;
 mod joblog;
 mod lease;
+pub mod override_mode;
 mod queue;
 mod retry;
 mod yield_mode;

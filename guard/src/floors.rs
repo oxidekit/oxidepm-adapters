@@ -54,6 +54,8 @@ pub struct Status {
     pub state: GuardLevel,
     pub metrics: BTreeMap<String, MetricStatus>,
     pub slots: BTreeMap<String, u32>,
+    #[serde(skip)]
+    throttle_slots: BTreeMap<String, u32>,
     pub slot_reasons: Vec<SlotChange>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub paused_lanes: BTreeMap<String, String>,
@@ -61,6 +63,19 @@ pub struct Status {
     pub forecast: BTreeMap<String, Forecast>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub space: Reports,
+}
+
+impl Status {
+    pub(crate) fn freeze_override_slots(&self) -> Option<&BTreeMap<String, u32>> {
+        let mut machine_floor = false;
+        for metric in self.metrics.values() {
+            if metric.critical {
+                return None;
+            }
+            machine_floor |= metric.level == Level::Freeze;
+        }
+        machine_floor.then_some(&self.throttle_slots)
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -571,6 +586,7 @@ impl Evaluator {
                 .map(|(name, metric)| (name.clone(), metric.status(name)))
                 .collect(),
             slots: self.slots.counts(),
+            throttle_slots: self.slots.throttle_counts(),
             slot_reasons: self.slots.history(),
             forecast: BTreeMap::new(),
             space: Reports::new(),

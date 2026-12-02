@@ -151,6 +151,21 @@ impl Slots {
             .collect()
     }
 
+    pub(crate) fn throttle_counts(&self) -> BTreeMap<String, u32> {
+        self.pools
+            .iter()
+            .map(|(name, pool)| {
+                let slots = pool
+                    .current
+                    .active
+                    .iter()
+                    .map(|rule| pool.metrics[rule].slots)
+                    .fold(pool.throttle, u32::min);
+                (name.clone(), slots)
+            })
+            .collect()
+    }
+
     pub(crate) fn history(&self) -> Vec<SlotChange> {
         self.history.iter().cloned().collect()
     }

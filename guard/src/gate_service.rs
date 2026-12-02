@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::{GuardLevel, Status};
+use oxidepm_adapter_guard::gate::override_mode::{OverrideTime, Overrides};
 use oxidepm_adapter_guard::gate::{Env, Gate, JobLog, Ticket, Yields};
 use oxidepm_adapter_guard::publish::{PublicGate, PublicStatus, Publisher};
 use tokio::sync::{watch, Notify};
@@ -38,9 +39,18 @@ pub(crate) struct GateService {
 struct Scheduler {
     gate: Gate,
     yields: Yields,
+    overrides: Overrides,
 }
 
 impl Scheduler {
+    fn expire_override(&mut self, dir: &Path, now: OverrideTime) {
+        if self.overrides.expire(now) {
+            if let Err(error) = self.overrides.save(dir) {
+                eprintln!("guard: could not save expired override state: {error}");
+            }
+        }
+    }
+
     fn active_yields(&self, now: DateTime<Utc>) -> Yields {
         let mut yields = self.yields.clone();
         yields.expire(&self.gate, now);
@@ -86,6 +96,7 @@ impl GateService {
             scheduler: Mutex::new(Scheduler {
                 gate,
                 yields: Yields::read(&store.dir),
+                overrides: Overrides::read(&store.dir, OverrideTime::now()),
             }),
             publisher: Mutex::new(Publisher::new(&store.dir, interval_seconds, PUBLISH_PERIOD)),
             job_log: JobLog::new(&store.dir, job_log_bytes),
@@ -96,14 +107,17 @@ impl GateService {
         }
     }
 
-    /// Reload after acquiring the writer lock, then end any yields that elapsed offline.
+    /// Reload after acquiring the writer lock and end any rules that elapsed offline.
     pub fn reload(&self, config: &Config) -> io::Result<()> {
         let mut live = self.scheduler.lock().unwrap();
+        let now = OverrideTime::now();
         *live = Scheduler {
             gate: Gate::load(&self.store.dir, config)?,
             yields: Yields::load(&self.store.dir),
+            overrides: Overrides::read(&self.store.dir, now),
         };
-        if let Err(error) = live.expire(&self.store.dir, Utc::now()) {
+        live.expire_override(&self.store.dir, now);
+        if let Err(error) = live.expire(&self.store.dir, now.wall) {
             eprintln!("guard: {error}");
         }
         Ok(())
@@ -230,10 +244,12 @@ impl GateService {
             return Ok(None);
         }
 
-        let now = Utc::now();
+        let override_time = OverrideTime::now();
+        let now = override_time.wall;
         let (yields, expired) = if dry_run {
             (live.active_yields(now), false)
         } else {
+            live.expire_override(&self.store.dir, override_time);
             let expired = live.expire(&self.store.dir, now)?;
             (live.yields.clone(), expired)
         };
@@ -258,6 +274,11 @@ impl GateService {
             frozen: machine.status.state == GuardLevel::Freeze,
             hold_reason: &hold_reason,
             lane_hold_reason: &lane_hold_reason,
+        };
+        let env = if fresh {
+            live.overrides.gate_env(env, &machine.status, override_time)
+        } else {
+            env
         };
         let mut next = live.gate.clone();
         let advance_first = command
