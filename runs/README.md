@@ -100,6 +100,16 @@ summary file's SHA-256 in `detail.summary_sha256`. The plain reply prints a
 JSON evidence link with `kind` set to `gate`, `ref` set to the summary path
 and `checksum` set to that SHA-256.
 
+## Export for artifacts
+
+`runs-exec` judges a row from its log. `artifacts judge` judges a run from
+structured results and records its evidence. Add `--result-json PATH` to a
+line-judged invocation to write a schema 1 result under the working directory.
+The result points to a copy of the summary next to it, relative to the working
+directory. Pass the result path to `artifacts judge` from that directory.
+The export uses the `bot-proven` proof class by default and accepts a class
+with `--proof-class`. Use a new output path each time.
+
 ## Grant
 
 `oxidepm adapter enable runs` asks for the following, and nothing else:

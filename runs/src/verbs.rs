@@ -13,6 +13,7 @@ use crate::caps::{spawn_group, supervise, CapKind, Caps, Ended, MoneyCap};
 use crate::files::{open_private, private_dir};
 use crate::line_judge::{judge_row, PassRule, Row, RowInput, RowVerdict};
 use crate::record::{now_ms, scope_hash, view, Identity, Record, State, Store};
+use crate::result_json::ResultExport;
 use crate::skeleton::{
     execute as run_skeleton, valid_campaign, Outcome, Phases, Request, RunError, Verdict,
 };
@@ -31,7 +32,7 @@ fn usage(text: &str) -> io::Error {
 
 const RUNS_USAGE: &str =
     "usage: runs list [--campaign NAME] [--limit N] | show RUN_ID | verify | noop CAMPAIGN";
-const EXEC_USAGE: &str = "usage: runs-exec CAMPAIGN [--wall SECS] [--money-cap N --unit-cost N --unit-secs N] [--source ID] [--tree HASH] [--pass-line REGEX] [--forbid REGEX]... -- PROGRAM [ARGS...]";
+const EXEC_USAGE: &str = "usage: runs-exec CAMPAIGN [--wall SECS] [--money-cap N --unit-cost N --unit-secs N] [--source ID] [--tree HASH] [--pass-line REGEX] [--forbid REGEX]... [--result-json PATH [--proof-class CLASS]] -- PROGRAM [ARGS...]";
 
 pub fn execute(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     match call.verb.as_str() {
@@ -275,6 +276,8 @@ fn exec(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     while let Some(pattern) = exec_option(&mut args, "--forbid")? {
         forbid.push(line_rule("--forbid", &pattern)?);
     }
+    let result_path = exec_option(&mut args, "--result-json")?;
+    let proof_class = exec_option(&mut args, "--proof-class")?;
     let wall = number(&mut args, "--wall")?;
     let cap = number(&mut args, "--money-cap")?;
     let unit_cost = number(&mut args, "--unit-cost")?;
@@ -306,6 +309,14 @@ fn exec(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     if !work_dir.is_absolute() || !work_dir.is_dir() {
         return Err(usage("the working directory is not an absolute directory"));
     }
+    let export = match result_path {
+        Some(path) if pass.is_some() || !forbid.is_empty() => {
+            Some(ResultExport::new(&path, proof_class, &work_dir)?)
+        }
+        Some(_) => return Err(usage("--result-json requires a line rule")),
+        None if proof_class.is_some() => return Err(usage("--proof-class requires --result-json")),
+        None => None,
+    };
     if call.dry_run {
         return Ok(dry(&campaign, &call.verb, Some(&command), caps));
     }
@@ -330,6 +341,8 @@ fn exec(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
         row,
         line_verdict: None,
         ended_ms: 0,
+        started_ms: 0,
+        export,
     };
     finish(run_skeleton(&store, request, &mut phases))
 }
@@ -349,6 +362,8 @@ struct Exec {
     row: Option<Row>,
     line_verdict: Option<RowVerdict>,
     ended_ms: u64,
+    started_ms: u64,
+    export: Option<ResultExport>,
 }
 
 fn log_sha256(path: &Path) -> io::Result<String> {
@@ -377,6 +392,7 @@ impl Phases for Exec {
         let log = open_private(&path, &mut opts)?;
         let mut command = Command::new(&self.command[0]);
         command.args(&self.command[1..]).current_dir(&self.work_dir);
+        self.started_ms = now_ms();
         let mut child = spawn_group(&mut command, &log)?;
         let supervised = supervise(&mut child, &run.caps, &STOPPING)?;
         self.ended_ms = now_ms();
@@ -443,6 +459,15 @@ impl Phases for Exec {
             .strip_prefix(&self.state_dir)
             .map_err(io::Error::other)?);
         outcome.detail["summary_sha256"] = json!(sha);
+        if let Some(export) = &self.export {
+            export.write(
+                &self.work_dir,
+                &summary,
+                &path,
+                self.started_ms,
+                outcome.ended,
+            )?;
+        }
         Ok(())
     }
 }

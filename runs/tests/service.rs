@@ -440,3 +440,124 @@ fn invalid_line_rules_are_usage_errors_and_do_not_start_a_run() {
         .join("runs/records.jsonl")
         .exists());
 }
+
+#[test]
+fn exports_an_artifacts_result_and_its_summary_from_line_judging() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(env) = setup() else { return };
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../artifacts/schemas/run-result.schema.json"
+    ))
+    .unwrap();
+    fs::create_dir(env.project().join("out")).unwrap();
+    for (file, proof, command, verdict, expected_exit) in [
+        ("out/passed.json", None, "echo OK", "PASS", 0),
+        (
+            "out/failed.json",
+            Some("integration"),
+            "echo missing",
+            "FAIL",
+            1,
+        ),
+    ] {
+        let path = env.project().join(file);
+        let arg = if proof.is_some() {
+            path.to_str().unwrap()
+        } else {
+            file
+        };
+        let mut args = vec!["build", "--pass-line", "^OK$", "--result-json", arg];
+        if let Some(proof) = proof {
+            args.extend(["--proof-class", proof]);
+        }
+        args.extend(["--", "/bin/sh", "-c", command]);
+        let run = runs(&env, &[], "runs-exec", &args);
+        assert_eq!(run.code, expected_exit, "{}", run.all());
+        let record = result(&run);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let exported: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        for (value, spec) in [
+            (&exported, &schema),
+            (&exported["tests"], &schema["properties"]["tests"]),
+        ] {
+            for key in spec["required"].as_array().unwrap() {
+                assert!(value.get(key.as_str().unwrap()).is_some(), "{key}");
+            }
+            for key in value.as_object().unwrap().keys() {
+                assert!(spec["properties"].get(key).is_some(), "{key}");
+            }
+        }
+        assert_eq!(exported["schema"], schema["properties"]["schema"]["const"]);
+        assert!(schema["properties"]["proof_class"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&exported["proof_class"]));
+        assert_eq!(exported["proof_class"], proof.unwrap_or("bot-proven"));
+        assert_eq!(exported["suite"], "build");
+        assert!(exported["started"].as_u64().unwrap() > 0);
+        assert!(exported["finished"].as_u64().unwrap() >= exported["started"].as_u64().unwrap());
+        assert_eq!(exported["exit_code"], 0);
+        assert_eq!(
+            exported["tests"],
+            serde_json::json!({
+                "total": 1, "passed": 1 - expected_exit, "failed": expected_exit, "errors": 0, "skipped": 0
+            })
+        );
+        assert!(exported.get("survivors").is_none());
+        let copy = fs::read(
+            env.project()
+                .join(exported["results_file"].as_str().unwrap()),
+        )
+        .unwrap();
+        let summary: Value = serde_json::from_slice(&copy).unwrap();
+        assert_eq!(summary["verdict"], verdict);
+        assert_eq!(exported["notes"], summary["rows"][0]["text"]);
+        assert_eq!(
+            record["detail"]["summary_sha256"],
+            oxidepm_runtime_testkit::hex(&copy)
+        );
+    }
+}
+
+#[test]
+fn result_export_does_not_overwrite_an_existing_file() {
+    let Some(env) = setup() else { return };
+    let path = env.project().join("result.json");
+    fs::write(&path, "keep").unwrap();
+    let run = runs(
+        &env,
+        &[],
+        "runs-exec",
+        &[
+            "build",
+            "--pass-line",
+            "^OK$",
+            "--result-json",
+            "result.json",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo OK",
+        ],
+    );
+    assert_eq!(run.code, 1, "{}", run.all());
+    let record = result(&run);
+    assert_eq!(record["state"], "failed");
+    assert!(record["detail"]["evidence_error"]
+        .as_str()
+        .unwrap()
+        .contains("exists"));
+    assert!(record["detail"]["summary"].is_string());
+    assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+    assert!(!env
+        .project()
+        .join(format!(
+            "{}.summary.json",
+            record["run_id"].as_str().unwrap()
+        ))
+        .exists());
+}

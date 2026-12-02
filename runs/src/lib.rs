@@ -4,6 +4,7 @@ pub mod caps;
 mod files;
 pub mod line_judge;
 pub mod record;
+mod result_json;
 pub mod skeleton;
 pub mod summary;
 pub mod verbs;
