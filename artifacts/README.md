@@ -4,22 +4,22 @@ Artifacts records file hashes and metadata in named manifests. It also keeps
 a list of paths that must not be deleted. It runs as an OxidePM tool adapter
 on Linux.
 
-## What its grant allows
+## What this grant allows
 
 `oxidepm adapter enable artifacts` asks for the following, and nothing else:
 
 | Grant | Value | Used for |
 | --- | --- | --- |
 | fs read | the directory a command is run from, and the adapter state directory | hashing artifact files and resolving paths for `protect check` |
-| fs write | the adapter state directory only | the manifests, the protected paths list and their histories |
+| fs write | the adapter state directory and the directory a command is started from | the manifests, the protected paths list and their histories, and quarantine and restore |
 | network | none | the sandbox must enforce this |
 | spawn | none | the sandbox must enforce this |
-| host | read, opted-in apps only | only to ask for and use an approval when a rule is removed |
+| host | read, opted-in apps only | ask for and use approval to remove a protection rule or apply a prune plan |
 
-In this release the adapter reads only the directory a command was started
-in and its own state. It writes only its own state. It cannot delete or change
-any file it checks. The sandbox must enforce the network, read, write and spawn
-limits, or the adapter does not start.
+The grant allows writes inside the directory a command is started from, which
+is used only to create and fill `.oxidepm-quarantine` there and to move files
+back. Nothing is unlinked. The sandbox must enforce the network, read, write
+and spawn limits, or the adapter does not start.
 
 ## Protected paths commands
 
@@ -187,3 +187,43 @@ that cursor as `--after`. If no cursor is available, repeat the same range.
 Counts are for the current call. The exit code is 0 when the selected range
 has been fully checked and matches, 4 on a mismatch or damaged chain, 2 on a
 usage error, and 1 on a read error or an incomplete check without a mismatch.
+
+## Retention and quarantine
+
+| Command | Result |
+| --- | --- |
+| `oxidepm artifacts retention set CLASS --min-age-days N [--keep-last K] [--kind K] --root NAME` | Add or replace a policy for a retention class. |
+| `oxidepm artifacts retention list --root NAME` | Show the root's rules. |
+| `oxidepm artifacts retention remove CLASS --root NAME` | Remove a retention rule. |
+| `oxidepm artifacts prune --root NAME` | Preview candidates, sizes, ages, the rule for each path, and per-class and overall totals. |
+| `oxidepm artifacts prune plan --root NAME` | Save the candidate list and print its plan ID. |
+| `oxidepm artifacts prune request PLAN_ID --root NAME` | Request approval for the saved plan. |
+| `oxidepm artifacts prune apply PLAN_ID APPROVAL_ID --root NAME` | Move eligible files to quarantine after consuming an approval. Use `--dry-run` to recheck the plan without consuming its approval or moving any files. |
+| `oxidepm artifacts quarantine list --root NAME` | Show files recorded as still in quarantine by plan, with counts, bytes, and the age of the oldest move in each plan. |
+| `oxidepm artifacts restore PLAN_ID [PATH] --root NAME` | Restore all remaining files from that plan or a single root-relative path. |
+
+A root can have up to 32 rules. The age limit ranges from 1 to 3650 days and is
+measured from the row's creation time. `--keep-last` ranges from 0 to 1000 and
+defaults to 0. The newest K rows of the class always stay, regardless of kind.
+When the kind filter is given, only rows of that kind can be moved. Explicitly
+protected rows, paths covered by the protected paths list, and rows with
+`player-seen` or `owner-seen` proof always stay.
+
+Retention commands, approval requests, apply and restore require a human
+actor. A preview or plan from a subdirectory covers the files beneath it.
+Run apply and restore from the bound root on a local filesystem. Approve a plan with
+`oxidepm approvals approve APPROVAL_ID`. An approval covers one use and binds
+the SHA-256 of the saved plan file. Plans expire after seven days. A plan can
+hold up to 5,000 entries and must fit within the command's result size limit.
+
+If any entry becomes protected, apply refuses the entire plan. It rechecks
+the kind of file, its device and inode, link count, size, modification time
+and SHA-256 before moving it. Apply reports stale and missing entries. Both
+directions use a same-filesystem atomic rename with overwrite protection.
+Restore verifies the quarantined bytes against the recorded SHA-256, skips
+occupied destinations, and restores the original manifest metadata.
+
+Quarantined files retain their relative paths under
+`.oxidepm-quarantine/PLAN_ID/`. Quarantine uses the same disk space as the
+original files. Space is reclaimed only when a person removes the
+quarantined files by hand.
