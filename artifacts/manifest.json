@@ -3,7 +3,7 @@
   "name": "artifacts",
   "version": "0.5.0-rc.4",
   "kind": "tool",
-  "summary": "Records artifact hashes and manages retention.",
+  "summary": "Records artifact hashes, manages retention and judges run results.",
   "description": "Records file hashes, maintains protected paths and applies retention rules. It writes to its own state and to the working directory for quarantine and restore. Pruning files and removing protection require human approval.",
   "tags": ["artifacts"],
   "protocol": [1],
@@ -13,13 +13,13 @@
     "verbs": [
       {
         "name": "artifacts",
-        "summary": "Manage artifact manifests, protected paths and retention.",
+        "summary": "Manage artifact manifests, protected paths, retention and run judgements.",
         "tier": "caution",
         "mode": "relayed",
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 300,
-        "args_summary": "root, add/list/show/verify/remove/head, protect, retention, prune, restore, quarantine"
+        "args_summary": "root, add/list/show/verify/remove/head, protect, retention, prune, restore, quarantine, judge"
       }
     ]
   },

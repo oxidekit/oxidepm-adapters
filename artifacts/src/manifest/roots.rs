@@ -130,7 +130,7 @@ fn lock_roots(dir: &PrivateDir, write: bool) -> io::Result<Option<File>> {
     Ok(lock)
 }
 
-pub(super) fn lock(
+pub(crate) fn lock(
     dir: &PrivateDir,
     name: &str,
     exclusive: bool,
@@ -173,7 +173,7 @@ fn read(dir: Option<&PrivateDir>) -> io::Result<Roots> {
     Ok(roots)
 }
 
-pub(super) fn read_json<T: DeserializeOwned>(
+pub(crate) fn read_json<T: DeserializeOwned>(
     dir: &PrivateDir,
     name: &str,
     max_bytes: usize,

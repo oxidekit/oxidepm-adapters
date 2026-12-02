@@ -13,6 +13,13 @@ pub enum Verdict {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasonCode {
+    UnreadableResult,
+    ResultTooLarge,
+    InvalidResult,
+    UnreadableRules,
+    RulesTooLarge,
+    InvalidRules,
+    JudgementHistoryUnavailable,
     SuiteMismatch,
     HumanProofClassNotJudged,
     NonzeroExit,
@@ -34,8 +41,17 @@ pub enum ReasonCode {
 }
 
 impl ReasonCode {
-    fn text(self) -> &'static str {
+    pub(super) fn text(self) -> &'static str {
         match self {
+            Self::UnreadableResult => "run result cannot be read",
+            Self::ResultTooLarge => "run result exceeds 256 KiB",
+            Self::InvalidResult => "run result does not match the schema",
+            Self::UnreadableRules => "judge rules cannot be read",
+            Self::RulesTooLarge => "judge rules exceed 16 KiB",
+            Self::InvalidRules => "judge rules do not match the schema",
+            Self::JudgementHistoryUnavailable => {
+                "judgement history could not be verified or updated"
+            }
             Self::SuiteMismatch => "result suite does not match the rules",
             Self::HumanProofClassNotJudged => "human proof claims require a person",
             Self::NonzeroExit => "runner exited with a nonzero code",
@@ -62,7 +78,7 @@ impl ReasonCode {
     }
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reason {
     pub code: ReasonCode,
@@ -77,7 +93,11 @@ pub struct Judgement {
 }
 
 impl Judgement {
-    fn stop(verdict: Verdict, code: ReasonCode, proof_class: Option<ProofClass>) -> Self {
+    pub(super) fn stop(
+        verdict: Verdict,
+        code: ReasonCode,
+        proof_class: Option<ProofClass>,
+    ) -> Self {
         Self {
             verdict,
             proof_class,

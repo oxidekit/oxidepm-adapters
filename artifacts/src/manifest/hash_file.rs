@@ -12,7 +12,7 @@ const NO_LINKS: ResolveFlags = ResolveFlags::NO_SYMLINKS.union(ResolveFlags::NO_
 const BENEATH: ResolveFlags = ResolveFlags::BENEATH.union(NO_LINKS);
 
 #[derive(Debug)]
-pub(super) enum Failure {
+pub(crate) enum Failure {
     Missing,
     NotRegular,
     SizeChanged,
@@ -45,7 +45,7 @@ impl Failure {
     }
 }
 
-pub(super) fn open_root(path: &Path) -> io::Result<File> {
+pub(crate) fn open_root(path: &Path) -> io::Result<File> {
     // An invocation in a subdirectory has read access to its own subtree. The root
     // descriptor is only for path resolution and does not grant read access to siblings.
     fd::openat2(
@@ -70,20 +70,7 @@ pub(super) fn hash(
     bytes_left: u64,
     within_time: impl FnMut() -> bool,
 ) -> Result<(String, u64), Failure> {
-    // Resolve and check the type without opening a device for reads.
-    let probe = open(root, path, OFlags::PATH)?;
-    let found = probe.metadata().map_err(Failure::Unreadable)?;
-    if !found.is_file() {
-        return Err(Failure::NotRegular);
-    }
-    let mut file = open(root, path, OFlags::RDONLY | OFlags::NONBLOCK)?;
-    let before = file.metadata().map_err(Failure::Unreadable)?;
-    if !before.is_file() {
-        return Err(Failure::NotRegular);
-    }
-    if identity(&found) != identity(&before) {
-        return Err(Failure::Changed);
-    }
+    let (mut file, before) = open_regular(root, path)?;
     if expected_size.is_some_and(|size| size != before.len()) {
         return Err(Failure::SizeChanged);
     }
@@ -91,6 +78,24 @@ pub(super) fn hash(
         return Err(Failure::Limit);
     }
     hash_open_file(&mut file, &before, within_time)
+}
+
+pub(crate) fn open_regular(root: &File, path: &str) -> Result<(File, Metadata), Failure> {
+    // Resolve and check the type without opening a device for reads.
+    let probe = open(root, path, OFlags::PATH)?;
+    let found = probe.metadata().map_err(Failure::Unreadable)?;
+    if !found.is_file() {
+        return Err(Failure::NotRegular);
+    }
+    let file = open(root, path, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    let before = file.metadata().map_err(Failure::Unreadable)?;
+    if !before.is_file() {
+        return Err(Failure::NotRegular);
+    }
+    if identity(&found) != identity(&before) {
+        return Err(Failure::Changed);
+    }
+    Ok((file, before))
 }
 
 pub(super) fn open(root: &File, path: &str, flags: OFlags) -> Result<File, Failure> {
@@ -145,7 +150,7 @@ fn identity(meta: &Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
-fn timestamps(meta: &Metadata) -> (i64, i64, i64, i64) {
+pub(crate) fn timestamps(meta: &Metadata) -> (i64, i64, i64, i64) {
     (
         meta.mtime(),
         meta.mtime_nsec(),

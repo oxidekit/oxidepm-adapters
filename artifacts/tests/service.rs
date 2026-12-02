@@ -399,3 +399,95 @@ fn the_launcher_limits_artifact_writes_to_the_working_directory_and_state() {
         assert_eq!(file.exists(), expected == "allowed");
     }
 }
+
+#[test]
+fn judge_relays_verdicts_from_the_working_directory() {
+    let Some(env) = setup() else { return };
+    let project = env.project();
+    let cwd = project.join("run");
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir(cwd.join("out")).unwrap();
+    let fixture = include_bytes!("fixtures/judge/run-result.json");
+    let rules = std::str::from_utf8(include_bytes!("fixtures/judge/judge.toml"))
+        .unwrap()
+        .replace("[]", "[\"run/out/evidence.txt\"]");
+    fs::write(cwd.join("run-result.json"), fixture).unwrap();
+    fs::write(cwd.join("judge.toml"), rules).unwrap();
+    fs::write(cwd.join("out/evidence.txt"), "evidence").unwrap();
+    result(invoke(&env, &[], &["root", "add", "project"]));
+    result(invoke(
+        &env,
+        &[],
+        &["add", "--root", "project", "run/out/evidence.txt"],
+    ));
+    let args = [
+        "judge",
+        "run-result.json",
+        "--rules",
+        "judge.toml",
+        "--root",
+        "project",
+    ];
+    let check = |args: &[&str], code, verdict| {
+        let reply = invoke_in(&env, &cwd, args);
+        assert_eq!(reply.code, code, "{}", reply.all());
+        let value: Value = serde_json::from_str(&reply.stdout).unwrap();
+        let data = value["result"].clone();
+        assert_eq!(data["verdict"], verdict, "{value}");
+        data
+    };
+    let missing = check(&args, 5, "inconclusive");
+    assert_eq!(missing["reasons"][0]["code"], "missing_results_file");
+    assert_eq!(missing["evidence_ids"], json!([1]));
+    fs::write(cwd.join("out/results.xml"), "<testsuite/>").unwrap();
+    let pass = check(&args, 0, "pass");
+    assert_eq!(pass["evidence_ids"], json!([2]));
+    assert_eq!(pass["proof_class"], "integration");
+    assert_eq!(pass["judgement_sha256"].as_str().unwrap().len(), 64);
+    let dry = check(&[&args[..], &["--dry-run"]].concat(), 0, "pass");
+    assert_eq!(dry["evidence_ids"], json!([]));
+    assert!(dry["judgement_sha256"].is_null());
+    fs::create_dir(project.join("out")).unwrap();
+    fs::write(project.join("out/results.xml"), "<testsuite/>").unwrap();
+    let global = result(invoke(
+        &env,
+        &["--dry-run"],
+        &[
+            "judge",
+            "run/run-result.json",
+            "--rules",
+            "run/judge.toml",
+            "--root",
+            "project",
+        ],
+    ));
+    assert_eq!(global["evidence_ids"], json!([]));
+
+    let mut failure: Value = serde_json::from_slice(fixture).unwrap();
+    failure["tests"]["passed"] = json!(117);
+    failure["tests"]["failed"] = json!(3);
+    fs::write(cwd.join("run-result.json"), failure.to_string()).unwrap();
+    let fail = check(&args, 1, "fail");
+    assert_eq!(fail["reasons"][0]["code"], "too_many_failures");
+    assert_eq!(fail["evidence_ids"], json!([3]));
+    let usage = invoke_in(&env, &cwd, &["judge", "run-result.json"]);
+    assert_eq!(usage.code, 2, "{}", usage.all());
+    assert_eq!(
+        result(invoke(&env, &[], &["judge", "verify"]))["records"],
+        3
+    );
+}
+
+#[test]
+fn judge_cannot_be_invoked_by_the_agent_socket() {
+    let Some(env) = setup() else { return };
+    let denied = agent_rpc(
+        &env,
+        json!({
+            "type": "adapter", "op": "invoke", "verb": "artifacts", "cwd": env.project(),
+            "argv": ["judge", "run-result.json", "--rules", "judge.toml"],
+        }),
+    );
+    assert_eq!(denied["code"], "E_POLICY_DENIED", "{denied}");
+    assert!(!env.adapter_state_dir("artifacts").join("judge").exists());
+}

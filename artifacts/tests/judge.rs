@@ -3,6 +3,8 @@ use oxidepm_adapter_artifacts::judge::RunResult;
 use oxidepm_adapter_artifacts::judge::{
     evaluate, FileFacts, FileProblem, Judgement, ManifestCheck, ReasonCode, Verdict,
 };
+use oxidepm_adapter_artifacts::{manifest, protect::Reply};
+use oxidepm_adapter_proto::messages::ActorView;
 use serde_json::{json, Value};
 
 const RESULT: &[u8] = include_bytes!("fixtures/judge/run-result.json");
@@ -421,4 +423,340 @@ fn human_proof_claims_are_inconclusive() {
             ReasonCode::HumanProofClassNotJudged,
         );
     }
+}
+
+const JUDGE: &[&str] = &["judge", "run-result.json", "--rules", "judge.toml"];
+const HISTORY: &[&str] = &["judge", "history"];
+const VERIFY: &[&str] = &["judge", "verify"];
+
+struct Workspace {
+    dir: tempfile::TempDir,
+    state: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+}
+
+impl Workspace {
+    fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(cwd.join("out")).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
+        std::fs::write(cwd.join("run-result.json"), RESULT).unwrap();
+        std::fs::write(cwd.join("judge.toml"), RULES).unwrap();
+        std::fs::write(cwd.join("out/results.xml"), "test results").unwrap();
+        Self { dir, state, cwd }
+    }
+
+    fn run(&self, args: &[&str]) -> Reply {
+        self.invoke(args).unwrap()
+    }
+
+    fn invoke(&self, args: &[&str]) -> std::io::Result<Reply> {
+        manifest::execute(
+            &self.state,
+            &self.cwd,
+            &ActorView {
+                class: "human".into(),
+                label: "operator".into(),
+            },
+            false,
+            args,
+        )
+    }
+
+    fn set_counts(&self, suite: &str, total: u64, failed: u64) {
+        let mut result = result_fixture();
+        result["suite"] = json!(suite);
+        result["tests"]["total"] = json!(total);
+        result["tests"]["passed"] = json!(total - failed);
+        result["tests"]["failed"] = json!(failed);
+        std::fs::write(self.cwd.join("run-result.json"), result.to_string()).unwrap();
+    }
+
+    fn journal(&self) -> std::path::PathBuf {
+        self.state.join("judge/judgements.jsonl")
+    }
+}
+
+fn assert_reply(reply: &Reply, exit_code: i32, reason: &str) {
+    assert_eq!(reply.exit_code, exit_code, "{}", reply.text);
+    assert_eq!(reply.data["reasons"][0]["code"], reason, "{}", reply.text);
+}
+
+#[test]
+fn a_pass_records_a_checksum_and_the_next_run_uses_its_total() {
+    let workspace = Workspace::new();
+    let passed = workspace.run(JUDGE);
+    assert_eq!(passed.exit_code, 0, "{}", passed.text);
+    assert_eq!(passed.data["proof_class"], "integration");
+    assert_eq!(passed.data["evidence_ids"], json!([1]));
+    assert_eq!(
+        serde_json::from_str::<Value>(&passed.text).unwrap(),
+        passed.data
+    );
+
+    workspace.set_counts("workspace.tests", 80, 0);
+    let dropped = workspace.run(JUDGE);
+    assert_reply(&dropped, 1, "dropped_tests");
+    assert_eq!(dropped.data["evidence_ids"], json!([2]));
+
+    use oxidepm_adapter_ledger::journal::hash;
+    let history = workspace.run(HISTORY);
+    let first = &history.data["records"][0];
+    let second = &history.data["records"][1];
+    assert_eq!(first["entry"]["result_sha256"], hash(RESULT));
+    assert_eq!(first["entry"]["rules_sha256"], hash(RULES));
+    assert_eq!(
+        first["entry"]["tests"],
+        json!({"passed": 120, "failed": 0, "total": 120})
+    );
+    assert_eq!(first["sha256"], passed.data["judgement_sha256"]);
+    assert_eq!(second["entry"]["previous_sha256"], first["sha256"]);
+    assert_eq!(
+        workspace.run(VERIFY).data["judgement_sha256"],
+        second["sha256"]
+    );
+}
+
+#[test]
+fn only_a_passing_run_updates_its_own_suite_baseline() {
+    let workspace = Workspace::new();
+    assert_eq!(workspace.run(JUDGE).exit_code, 0);
+    workspace.set_counts("workspace.tests", 500, 3);
+    assert_reply(&workspace.run(JUDGE), 1, "too_many_failures");
+    workspace.set_counts("workspace.tests", 150, 0);
+    assert_eq!(workspace.run(JUDGE).exit_code, 0);
+    workspace.set_counts("workspace.tests", 120, 0);
+    assert_reply(&workspace.run(JUDGE), 1, "dropped_tests");
+
+    workspace.set_counts("other.tests", 80, 0);
+    assert_reply(&workspace.run(JUDGE), 5, "suite_mismatch");
+    std::fs::write(
+        workspace.cwd.join("judge.toml"),
+        std::str::from_utf8(RULES)
+            .unwrap()
+            .replace("workspace.tests", "other.tests"),
+    )
+    .unwrap();
+    assert_eq!(workspace.run(JUDGE).exit_code, 0);
+    let history = workspace.run(&["judge", "history", "--suite", "other.tests", "--after", "5"]);
+    assert_eq!(history.data["records"].as_array().unwrap().len(), 1);
+    assert_eq!(history.data["records"][0]["entry"]["sequence"], 6);
+    assert_eq!(history.data["records"][0]["entry"]["tests"]["total"], 80);
+}
+
+#[test]
+fn dry_run_does_not_create_a_history_or_change_the_baseline() {
+    let workspace = Workspace::new();
+    let preview = [
+        "judge",
+        "run-result.json",
+        "--rules",
+        "judge.toml",
+        "--dry-run",
+    ];
+    let reply = workspace.run(&preview);
+    assert_eq!(reply.exit_code, 0, "{}", reply.text);
+    assert_eq!(reply.data["evidence_ids"], json!([]));
+    assert!(reply.data["judgement_sha256"].is_null());
+    assert_eq!(workspace.run(VERIFY).data["records"], 0);
+    assert!(!workspace.state.join("judge").exists());
+
+    workspace.set_counts("workspace.tests", 80, 0);
+    assert_eq!(workspace.run(JUDGE).exit_code, 0);
+    let log = std::fs::read(workspace.journal()).unwrap();
+    workspace.set_counts("workspace.tests", 500, 0);
+    assert_eq!(workspace.run(&preview).exit_code, 0);
+    assert_eq!(std::fs::read(workspace.journal()).unwrap(), log);
+    workspace.set_counts("workspace.tests", 80, 0);
+    assert_eq!(workspace.run(JUDGE).exit_code, 0);
+}
+
+#[test]
+fn rejects_escaping_paths_and_unreadable_or_oversized_inputs() {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::symlink;
+
+    let workspace = Workspace::new();
+    for args in [
+        ["judge", "../result.json", "--rules", "judge.toml"],
+        ["judge", "run-result.json", "--rules", "../judge.toml"],
+    ] {
+        assert_eq!(
+            workspace.invoke(&args).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    fs::remove_file(workspace.cwd.join("run-result.json")).unwrap();
+    assert_reply(&workspace.run(JUDGE), 5, "unreadable_result");
+    let outside = workspace.dir.path().join("elsewhere.json");
+    fs::write(&outside, RESULT).unwrap();
+    symlink(outside, workspace.cwd.join("run-result.json")).unwrap();
+    assert_reply(&workspace.run(JUDGE), 5, "unreadable_result");
+    fs::remove_file(workspace.cwd.join("run-result.json")).unwrap();
+    fs::write(
+        workspace.cwd.join("run-result.json"),
+        vec![b' '; 256 * 1024 + 1],
+    )
+    .unwrap();
+    assert_reply(&workspace.run(JUDGE), 5, "result_too_large");
+    let mut result = result_fixture();
+    result["results_file"] = json!("../unseen");
+    fs::write(workspace.cwd.join("run-result.json"), result.to_string()).unwrap();
+    assert_reply(&workspace.run(JUDGE), 5, "invalid_result");
+    fs::write(workspace.cwd.join("run-result.json"), RESULT).unwrap();
+    fs::write(
+        workspace.cwd.join("judge.toml"),
+        std::str::from_utf8(RULES)
+            .unwrap()
+            .replace("[]", "[\"../unseen\"]"),
+    )
+    .unwrap();
+    assert_reply(&workspace.run(JUDGE), 5, "invalid_rules");
+    fs::write(workspace.cwd.join("judge.toml"), vec![b' '; 16 * 1024 + 1]).unwrap();
+    assert_reply(&workspace.run(JUDGE), 5, "rules_too_large");
+    fs::remove_file(workspace.cwd.join("judge.toml")).unwrap();
+    assert_reply(&workspace.run(JUDGE), 5, "unreadable_rules");
+    let history = workspace.run(HISTORY);
+    assert!(history.data["records"][0]["entry"]["result_sha256"].is_null());
+    assert!(history.data["records"][3]["entry"]["result_sha256"].is_string());
+    assert_eq!(
+        history.data["records"][6]["entry"]["suite"],
+        "workspace.tests"
+    );
+}
+
+#[test]
+fn checks_the_results_file_type_and_mtime_without_writing_it() {
+    use std::fs::{self, File, FileTimes};
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let workspace = Workspace::new();
+    let path = workspace.cwd.join("out/results.xml");
+    let started = UNIX_EPOCH + Duration::from_millis(1000);
+    let file = File::open(&path).unwrap();
+    file.set_times(FileTimes::new().set_modified(started - Duration::from_millis(1)))
+        .unwrap();
+    assert_reply(&workspace.run(JUDGE), 1, "stale_results");
+    file.set_times(FileTimes::new().set_modified(started))
+        .unwrap();
+    assert_eq!(workspace.run(JUDGE).exit_code, 0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "test results");
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), started);
+    fs::remove_file(&path).unwrap();
+    assert_reply(&workspace.run(JUDGE), 5, "missing_results_file");
+    let outside = workspace.dir.path().join("elsewhere.xml");
+    fs::write(&outside, "test results").unwrap();
+    symlink(&outside, &path).unwrap();
+    assert_reply(&workspace.run(JUDGE), 5, "results_file_not_regular");
+}
+
+#[test]
+fn checks_manifest_entries_against_files_read_only() {
+    use std::fs;
+
+    let workspace = Workspace::new();
+    let root_args = [
+        "judge",
+        "run-result.json",
+        "--rules",
+        "judge.toml",
+        "--root",
+        "project",
+    ];
+    fs::write(
+        workspace.cwd.join("judge.toml"),
+        std::str::from_utf8(RULES)
+            .unwrap()
+            .replace("[]", "[\"out/evidence.txt\"]"),
+    )
+    .unwrap();
+    workspace.run(&["root", "add", "project"]);
+    assert_reply(&workspace.run(JUDGE), 5, "manifest_root_required");
+    assert_reply(&workspace.run(&root_args), 1, "manifest_entry_missing");
+    let path = workspace.cwd.join("out/evidence.txt");
+    fs::write(&path, "before").unwrap();
+    workspace.run(&["add", "--root", "project", "out/evidence.txt"]);
+    let journal = workspace.state.join("manifests/project/manifest.jsonl");
+    let before = fs::read(&journal).unwrap();
+    assert_eq!(workspace.run(&root_args).exit_code, 0);
+    fs::write(&path, "edited").unwrap();
+    assert_reply(&workspace.run(&root_args), 1, "manifest_entry_mismatch");
+    fs::remove_file(path).unwrap();
+    assert_reply(&workspace.run(&root_args), 1, "manifest_entry_missing");
+    assert_eq!(fs::read(journal).unwrap(), before);
+}
+
+#[test]
+fn verify_detects_an_edited_record_and_a_missing_tail() {
+    use std::fs;
+
+    let workspace = Workspace::new();
+    workspace.run(JUDGE);
+    let first = fs::read_to_string(workspace.journal()).unwrap();
+    workspace.run(JUDGE);
+    let complete = fs::read_to_string(workspace.journal()).unwrap();
+    let edited = complete.replacen("\"verdict\":\"pass\"", "\"verdict\":\"fail\"", 1);
+    for damaged in [edited, first] {
+        fs::write(workspace.journal(), &damaged).unwrap();
+        assert!(workspace
+            .invoke(VERIFY)
+            .unwrap_err()
+            .to_string()
+            .contains("judgement history line"));
+        assert_reply(&workspace.run(JUDGE), 5, "judgement_history_unavailable");
+        assert_eq!(fs::read_to_string(workspace.journal()).unwrap(), damaged);
+    }
+}
+
+#[test]
+fn readers_leave_a_partial_append_for_the_next_live_invocation() {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let workspace = Workspace::new();
+    let path = workspace.journal();
+    let head = workspace.state.join("judge/judgements.head");
+    assert_eq!(workspace.run(JUDGE).exit_code, 0);
+    let first = fs::read(&path).unwrap();
+    let saved = fs::read(&head).unwrap();
+    assert_eq!(workspace.run(JUDGE).exit_code, 0);
+    let two = fs::read(&path).unwrap();
+    let second = &two[first.len()..];
+    let staged = workspace.state.join("judge/judgements.pending");
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&staged)
+        .unwrap()
+        .write_all(second)
+        .unwrap();
+    let partial = &two[..first.len() + second.len() / 2];
+    fs::write(&path, partial).unwrap();
+    fs::write(&head, saved).unwrap();
+    assert!(workspace.invoke(VERIFY).is_err());
+    let dry = workspace.run(&[
+        "judge",
+        "run-result.json",
+        "--rules",
+        "judge.toml",
+        "--dry-run",
+    ]);
+    assert_reply(&dry, 5, "judgement_history_unavailable");
+    assert_eq!(fs::read(&path).unwrap(), partial);
+    let reply = workspace.run(JUDGE);
+    assert_eq!(reply.exit_code, 0, "{}", reply.text);
+    assert_eq!(reply.data["evidence_ids"], json!([3]));
+    assert_eq!(workspace.run(VERIFY).data["records"], 3);
+    assert!(!staged.exists());
 }

@@ -1,8 +1,11 @@
 //! Check a runner's result against the conditions for accepting it.
 
+mod command;
+mod history;
 mod rules;
 mod verdict;
 
+pub(crate) use command::execute;
 pub use rules::JudgeRules;
 pub use verdict::{
     evaluate, FileFacts, FileProblem, Judgement, ManifestCheck, Reason, ReasonCode, Verdict,

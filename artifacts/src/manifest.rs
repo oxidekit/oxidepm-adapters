@@ -1,7 +1,7 @@
 //! Named roots and the artifact manifest.
 
 mod add;
-mod hash_file;
+pub(crate) mod hash_file;
 mod inspect;
 mod plan;
 mod quarantine;
@@ -10,6 +10,10 @@ mod roots;
 pub(crate) mod rows;
 mod store;
 mod verify;
+
+pub(crate) use roots::{lock, read_json};
+pub(crate) use store::check_file_capacity;
+pub(crate) use verify::required_entries_match;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -40,7 +44,10 @@ const HELP: &str = "Usage: oxidepm artifacts COMMAND\n\
     retention remove CLASS --root NAME\n\
     prune [plan | request PLAN_ID | apply PLAN_ID APPROVAL_ID] --root NAME\n\
     restore PLAN_ID [PATH] --root NAME\n\
-    quarantine list --root NAME\n";
+    quarantine list --root NAME\n\
+    judge RESULT.json --rules judge.toml [--root NAME] [--dry-run]\n\
+    judge history [--suite S] [--after N]\n\
+    judge verify\n";
 
 pub fn execute(
     state: &Path,
@@ -77,6 +84,7 @@ fn execute_inner(
             let help = format!("{HELP}\n{}", protect::HELP);
             Ok(Reply::ok(help.clone(), json!({"usage": help})))
         }
+        ["judge", rest @ ..] => crate::judge::execute(state, cwd, actor, dry_run, rest),
         ["root"] | ["root", "help" | "-h" | "--help"] => {
             Ok(Reply::ok(HELP.into(), json!({"usage": HELP})))
         }
@@ -201,13 +209,13 @@ impl<'a> CommandContext<'a> {
     }
 }
 
-struct Arguments<'a> {
+pub(crate) struct Arguments<'a> {
     options: BTreeMap<&'a str, Option<&'a str>>,
-    paths: Vec<&'a str>,
+    pub(crate) paths: Vec<&'a str>,
 }
 
 impl<'a> Arguments<'a> {
-    fn parse(args: &[&'a str], values: &[&str], switches: &[&str]) -> io::Result<Self> {
+    pub(crate) fn parse(args: &[&'a str], values: &[&str], switches: &[&str]) -> io::Result<Self> {
         let mut options = BTreeMap::new();
         let mut paths = Vec::new();
         let mut args = args.iter().copied();
@@ -236,11 +244,11 @@ impl<'a> Arguments<'a> {
         Ok(Self { options, paths })
     }
 
-    fn value(&self, flag: &str) -> Option<&'a str> {
+    pub(crate) fn value(&self, flag: &str) -> Option<&'a str> {
         self.options.get(flag).copied().flatten()
     }
 
-    fn flag(&self, flag: &str) -> bool {
+    pub(crate) fn flag(&self, flag: &str) -> bool {
         self.options.contains_key(flag)
     }
 
@@ -253,7 +261,7 @@ impl<'a> Arguments<'a> {
             .transpose()
     }
 
-    fn no_paths(&self, command: &str) -> io::Result<()> {
+    pub(crate) fn no_paths(&self, command: &str) -> io::Result<()> {
         if !self.paths.is_empty() {
             return Err(usage(format!("{command} takes no paths")));
         }

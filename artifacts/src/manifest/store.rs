@@ -251,7 +251,7 @@ fn save_head(dir: &PrivateDir, head: &Head) -> io::Result<()> {
     dir.write_atomic(HEAD, &serde_json::to_vec(head)?)
 }
 
-pub(super) fn check_file_capacity(
+pub(crate) fn check_file_capacity(
     dir: &PrivateDir,
     name: &str,
     additional: usize,

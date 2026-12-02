@@ -147,3 +147,34 @@ impl Report {
         }
     }
 }
+
+pub(crate) fn required_entries_match(
+    state: &Path,
+    cwd: &Path,
+    name: &str,
+    paths: &[String],
+) -> io::Result<crate::judge::ManifestCheck> {
+    use crate::judge::ManifestCheck;
+
+    let (root, relative_cwd, dir) = super::roots::select(state, cwd, name, false)?;
+    let manifest = Manifest::open(dir, false)?;
+    let root = hash_file::open_root(&root)?;
+    let deadline = Instant::now() + Duration::from_secs(DEFAULT_BUDGET);
+    for path in paths {
+        let Some(row) = manifest.snapshot.rows.get(path) else {
+            return Ok(ManifestCheck::Missing);
+        };
+        if !Path::new(path).starts_with(&relative_cwd) {
+            return Ok(ManifestCheck::Unavailable);
+        }
+        match hash_file::hash(&root, path, Some(row.size), u64::MAX, || {
+            Instant::now() < deadline
+        }) {
+            Ok((actual, _)) if actual == row.sha256 => {}
+            Err(Failure::Missing) => return Ok(ManifestCheck::Missing),
+            Err(Failure::Unreadable(_) | Failure::Limit) => return Ok(ManifestCheck::Unavailable),
+            _ => return Ok(ManifestCheck::Mismatch),
+        }
+    }
+    Ok(ManifestCheck::Matches)
+}
