@@ -5,9 +5,10 @@ use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_explainer::{
-    build_request, bundle_token, explain, is_bundle_id, is_explanation_id, Budget, Builder, Bundle,
-    BundleStore, ChatClient, Config, ConfigError, Endpoint, Error, Explanation, ExplanationStore,
-    Machine, Outcome, RawItem, ScriptedProvider, Severity, SkipReason, Stats, DEFAULT_ENDPOINT,
+    build_request, bundle_token, explain, is_bundle_id, is_explanation_id, is_sentinel_item_id,
+    Budget, Builder, Bundle, BundleStore, ChatClient, Config, ConfigError, Endpoint, Error,
+    Explanation, ExplanationStore, Machine, Outcome, RawItem, ScriptedProvider, Severity,
+    SkipReason, Stats, DEFAULT_ENDPOINT,
 };
 use oxidepm_adapter_sentinel::delta::{Feedback, Item};
 use oxidepm_adapter_sentinel::store::Record;
@@ -137,6 +138,7 @@ fn prepare_at(
                     state: state.into(),
                     config,
                     bundle,
+                    sentinel_ids: vec![(*id).into()],
                 };
                 return Ok(if mode.is_empty() {
                     Invocation::Run(pending.store()?)
@@ -147,6 +149,14 @@ fn prepare_at(
         }
         ["daily", args @ ..] => {
             return prepare_daily(state, config, args, actor_class, dry_run, now)
+        }
+        ["wrong", id] => {
+            if actor_class != "human" {
+                return Err(Refusal::denied(
+                    "only a human actor may mark a suggestion wrong",
+                ));
+            }
+            wrong(state, id, dry_run, now)?
         }
         ["for", id] => for_item(state, id)?,
         ["list"] => list(state, None)?,
@@ -177,10 +187,12 @@ fn status(state: &Path, config: &Config) -> Result<Reply, Refusal> {
     let usage = Budget::open(state, config.budget.clone())?.usage(now_ms())?;
     let stats = Stats::load(state);
     let bundles = BundleStore::open(state)?.list()?.len();
-    let explanations = ExplanationStore::open(state)?.verify()?;
+    let store = ExplanationStore::open(state)?;
+    let explanations = store.verify()?;
     let (daily_calls, daily_tokens) = (config.budget.daily_calls, config.budget.daily_tokens);
     let config_path = state.join("config.toml");
-    let stats_json = json!(stats);
+    let mut stats_json = json!(stats);
+    stats_json["wrong"] = json!(store.marked_wrong()?.len());
     Ok(Reply {
         text: format!(
             "Provider: {mode}\nEndpoint: {endpoint}\nModel: {model}\n\
@@ -279,10 +291,15 @@ fn bundle_build(
             "expected a machine readings JSON object",
         )?);
     }
-    for entry in items {
+    for entry in &items {
         entry.add(&mut builder);
     }
-    save_bundle(state, &builder.build(now_ms()), dry_run)
+    save_bundle(
+        state,
+        &builder.build(now_ms()),
+        dry_run,
+        sentinel_ids(&items),
+    )
 }
 
 fn require_human(actor_class: &str) -> Result<(), Refusal> {
@@ -295,39 +312,10 @@ fn require_human(actor_class: &str) -> Result<(), Refusal> {
 }
 
 fn require_item_id(id: &str) -> Result<(), Refusal> {
-    if !is_item_id(id) {
+    if !is_sentinel_item_id(id) {
         return Err(Refusal::usage("expected a sentinel item id"));
     }
     Ok(())
-}
-
-fn is_item_id(id: &str) -> bool {
-    let token = |value: &str| {
-        !value.is_empty()
-            && value.len() <= oxidepm_adapter_explainer::MAX_TOKEN
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    };
-    if let Some(path) = id
-        .strip_prefix("disk:")
-        .filter(|path| path.starts_with('/'))
-    {
-        return path.len() < 4096 && !path.chars().any(char::is_control);
-    }
-    let Some((kind, subject)) = id.rsplit_once(':') else {
-        return false;
-    };
-    if let Some(name) = kind.strip_prefix("log_pattern:") {
-        return (1..=48).contains(&name.len())
-            && name.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
-            })
-            && subject
-                .parse::<u32>()
-                .is_ok_and(|number| number.to_string() == subject);
-    }
-    token(kind) && token(subject)
 }
 
 fn check_args(bytes: usize) -> Result<(), Refusal> {
@@ -399,13 +387,18 @@ fn prepare_daily(
     if let Some(machine) = machine {
         builder.machine(machine);
     }
-    for entry in items.iter().filter(|entry| entry.feedback.is_none()) {
+    let open: Vec<_> = items
+        .into_iter()
+        .filter(|entry| entry.feedback.is_none())
+        .collect();
+    for entry in &open {
         entry.add(&mut builder);
     }
     let pending = PendingRun {
         state: state.into(),
         config,
         bundle: builder.build(now),
+        sentinel_ids: sentinel_ids(&open),
     };
     match pending.store() {
         Ok(run) => Ok(Invocation::Daily(DailyRun { reply, run })),
@@ -466,16 +459,29 @@ fn without_suggestion(mut reply: Reply, reason: &str, message: &str) -> Reply {
     reply
 }
 
-fn bundle_add(state: &Path, input: &str, dry_run: bool) -> Result<Reply, Refusal> {
-    let bundle = parse(input, "expected evidence bundle JSON")?;
-    save_bundle(state, &bundle, dry_run)
+fn sentinel_ids(items: &[SentinelItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|entry| entry.item.id == entry.item.key.id())
+        .map(|entry| entry.item.id.clone())
+        .collect()
 }
 
-fn save_bundle(state: &Path, bundle: &Bundle, dry_run: bool) -> Result<Reply, Refusal> {
+fn bundle_add(state: &Path, input: &str, dry_run: bool) -> Result<Reply, Refusal> {
+    let bundle = parse(input, "expected evidence bundle JSON")?;
+    save_bundle(state, &bundle, dry_run, Vec::new())
+}
+
+fn save_bundle(
+    state: &Path,
+    bundle: &Bundle,
+    dry_run: bool,
+    sentinel_ids: Vec<String>,
+) -> Result<Reply, Refusal> {
     if dry_run {
         bundle.validate()?;
     } else {
-        BundleStore::open(state)?.write(bundle)?;
+        BundleStore::open(state)?.write_with_sentinel_ids(bundle, &sentinel_ids)?;
     }
     let action = if dry_run { "Would store" } else { "Stored" };
     let id = &bundle.bundle_id;
@@ -576,11 +582,13 @@ pub struct PendingRun {
     state: PathBuf,
     config: Config,
     bundle: Bundle,
+    sentinel_ids: Vec<String>,
 }
 
 impl PendingRun {
     pub(crate) fn store(self) -> Result<Run, Refusal> {
-        let id = BundleStore::open(&self.state)?.write_for_explanation(&self.bundle)?;
+        let id = BundleStore::open(&self.state)?
+            .write_for_explanation(&self.bundle, &self.sentinel_ids)?;
         Ok(Run {
             state: self.state,
             config: self.config,
@@ -722,7 +730,68 @@ fn explanation_record(state: &Path, id: &str) -> Result<Explanation, Refusal> {
 }
 
 fn show(state: &Path, id: &str) -> Result<Reply, Refusal> {
-    Ok(explanation_reply(&explanation_record(state, id)?))
+    reply_with_feedback(state, &explanation_record(state, id)?)
+}
+
+fn reply_with_feedback(state: &Path, record: &Explanation) -> Result<Reply, Refusal> {
+    let mut reply = explanation_reply(record);
+    if ExplanationStore::open(state)?
+        .marked_wrong()?
+        .contains(&record.explanation_id)
+    {
+        reply
+            .text
+            .insert_str(LABEL.len() + 1, "marked wrong by a person\n");
+        reply.data["marked_wrong"] = json!(true);
+    }
+    Ok(reply)
+}
+
+fn wrong(state: &Path, id: &str, dry_run: bool, now: u64) -> Result<Reply, Refusal> {
+    let record = explanation_record(state, id)?;
+    let bundles = BundleStore::open(state)?;
+    let item_ids = bundles.sentinel_ids(&record.bundle_id, 5)?;
+    let store = ExplanationStore::open(state)?;
+    let already_marked = if dry_run {
+        store.marked_wrong()?.contains(id)
+    } else {
+        !store.mark_wrong(id, now)?
+    };
+    let mut text = match (already_marked, dry_run) {
+        (true, _) => format!("{id} is already marked wrong.\n"),
+        (false, true) => format!("Would mark {id} wrong.\n"),
+        (false, false) => format!("Marked {id} wrong.\n"),
+    };
+    let commands: Vec<_> = item_ids
+        .into_iter()
+        .map(|id| format!("oxidepm sentinel wrong {}", shell_arg(&id)))
+        .collect();
+    if commands.is_empty() {
+        text.push_str("Sentinel item ids are unavailable for this bundle.\n");
+    } else {
+        text.push_str("Sentinel commands for these items\n");
+        for command in &commands {
+            writeln!(text, "{command}").expect("write to string");
+        }
+    }
+    Ok(Reply {
+        text,
+        data: json!({
+            "explanation_id": id, "already_marked": already_marked, "dry_run": dry_run,
+            "sentinel_commands": commands,
+        }),
+    })
+}
+
+fn shell_arg(id: &str) -> String {
+    if id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:/".contains(&byte))
+    {
+        id.into()
+    } else {
+        format!("'{}'", id.replace('\'', "'\\''"))
+    }
 }
 
 fn for_item(state: &Path, id: &str) -> Result<Reply, Refusal> {
@@ -744,7 +813,7 @@ fn for_item(state: &Path, id: &str) -> Result<Reply, Refusal> {
     {
         if let Some(bundle) = bundles.read_if_kept(&record.bundle_id)? {
             if bundle.items.iter().any(|item| item.id == token) {
-                let mut reply = explanation_reply(record);
+                let mut reply = reply_with_feedback(state, record)?;
                 reply.data["found"] = json!(true);
                 return Ok(reply);
             }
@@ -797,7 +866,9 @@ fn list(state: &Path, after: Option<&str>) -> Result<Reply, Refusal> {
 }
 
 fn verify(state: &Path) -> Result<Reply, Refusal> {
-    let explanations = ExplanationStore::open(state)?.verify()?;
+    let store = ExplanationStore::open(state)?;
+    let explanations = store.verify()?;
+    store.marked_wrong()?;
     let bundles = BundleStore::open(state)?.verify()?;
     Ok(Reply {
         text: format!("Verified {explanations} explanations and {bundles} evidence bundles.\n"),

@@ -10,6 +10,7 @@ mod build;
 mod config;
 mod endpoint;
 mod explain;
+mod feedback;
 mod fsutil;
 mod model;
 mod prompt;
@@ -28,9 +29,9 @@ pub use explain::{
     Tokens, LABEL,
 };
 pub use model::{
-    is_bundle_id, Bundle, Error, Facts, Item, Machine, Severity, Transition, Verdict, Verdicts,
-    MAX_BUNDLE_BYTES, MAX_EVIDENCE_IDS, MAX_FACTS, MAX_HISTORY, MAX_ITEMS, MAX_TOKEN,
-    SCHEMA_VERSION,
+    is_bundle_id, is_sentinel_item_id, Bundle, Error, Facts, Item, Machine, Severity, Transition,
+    Verdict, Verdicts, MAX_BUNDLE_BYTES, MAX_EVIDENCE_IDS, MAX_FACTS, MAX_HISTORY, MAX_ITEMS,
+    MAX_TOKEN, SCHEMA_VERSION,
 };
 pub use prompt::{request as build_request, user_message, SYSTEM_PROMPT};
 pub use provider::{

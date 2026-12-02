@@ -137,6 +137,36 @@ pub(crate) fn token_ok(text: &str, max: usize, lower: bool) -> bool {
         })
 }
 
+/// Sentinel ids join a rule kind and its app or host subject with a colon.
+pub fn is_sentinel_item_id(id: &str) -> bool {
+    let token = |value: &str| {
+        !value.is_empty()
+            && value.len() <= MAX_TOKEN
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    if let Some(path) = id
+        .strip_prefix("disk:")
+        .filter(|path| path.starts_with('/'))
+    {
+        return path.len() < 4096 && !path.chars().any(char::is_control);
+    }
+    let Some((kind, subject)) = id.rsplit_once(':') else {
+        return false;
+    };
+    if let Some(name) = kind.strip_prefix("log_pattern:") {
+        return (1..=48).contains(&name.len())
+            && name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+            })
+            && subject
+                .parse::<u32>()
+                .is_ok_and(|number| number.to_string() == subject);
+    }
+    token(kind) && token(subject)
+}
+
 pub fn is_bundle_id(text: &str) -> bool {
     is_hashed_id(text, "b-")
 }

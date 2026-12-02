@@ -34,9 +34,9 @@ const JOURNAL: &str = "explanations.jsonl";
 const JOURNAL_LOCK: &str = "explanations.lock";
 const STATS: &str = "stats.json";
 const STATS_LOCK: &str = "stats.lock";
-const MAX_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_STATS_BYTES: u64 = 64 * 1024;
-const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+pub(crate) const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

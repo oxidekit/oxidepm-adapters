@@ -1,5 +1,6 @@
 //! Bundle files under `<state>/bundles/` with a checksum manifest.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -9,13 +10,17 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::fsutil::Lock;
-use crate::model::{hex, invalid, is_bundle_id, Bundle, Error, MAX_BUNDLE_BYTES};
+use crate::build::bundle_token;
+use crate::fsutil::{read_capped, Lock};
+use crate::model::{
+    hex, invalid, is_bundle_id, is_sentinel_item_id, Bundle, Error, MAX_BUNDLE_BYTES, MAX_ITEMS,
+};
 
 const MANIFEST: &str = "manifest.json";
 const LOCK: &str = "manifest.lock";
 const MAX_KEPT: usize = 128;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_SENTINEL_ID_BYTES: u64 = MAX_ITEMS as u64 * 9 * 1024;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -58,17 +63,27 @@ impl BundleStore {
     /// Validate and write a bundle, then record its checksum. Old bundles beyond the
     /// retention limit are removed.
     pub fn write(&self, bundle: &Bundle) -> Result<(), Error> {
-        self.write_inner(bundle, None).map(|_| ())
+        self.write_with_sentinel_ids(bundle, &[])
+    }
+
+    /// Keep original sentinel ids locally for bundles that hash those ids.
+    pub fn write_with_sentinel_ids(&self, bundle: &Bundle, ids: &[String]) -> Result<(), Error> {
+        self.write_inner(bundle, None, ids).map(|_| ())
     }
 
     /// Reuse a stored snapshot of the same evidence, even if the request time changed.
-    pub fn write_for_explanation(&self, bundle: &Bundle) -> Result<String, Error> {
+    pub fn write_for_explanation(&self, bundle: &Bundle, ids: &[String]) -> Result<String, Error> {
         let mut content = bundle.clone();
         content.created = 0;
-        self.write_inner(bundle, Some(content.compute_id()))
+        self.write_inner(bundle, Some(content.compute_id()), ids)
     }
 
-    fn write_inner(&self, bundle: &Bundle, content_id: Option<String>) -> Result<String, Error> {
+    fn write_inner(
+        &self,
+        bundle: &Bundle,
+        content_id: Option<String>,
+        ids: &[String],
+    ) -> Result<String, Error> {
         bundle.validate()?;
         let _lock = Lock::exclusive(&self.dir.join(LOCK))?;
         let bytes = bundle.to_bytes();
@@ -85,10 +100,20 @@ impl BundleStore {
                 if &stored.compute_id() != content_id {
                     return Err(invalid("bundle content does not match the manifest"));
                 }
+                self.store_sentinel_ids(&entry.id, &stored, ids)?;
                 return Ok(entry.id.clone());
             }
         }
         self.put(&format!("{}.json", bundle.bundle_id), &bytes)?;
+        self.store_sentinel_ids(&bundle.bundle_id, bundle, ids)?;
+        let content_id = content_id.or_else(|| {
+            manifest
+                .entries
+                .iter()
+                .find(|entry| entry.id == bundle.bundle_id)?
+                .content_id
+                .clone()
+        });
         manifest
             .entries
             .retain(|entry| entry.id != bundle.bundle_id);
@@ -107,13 +132,66 @@ impl BundleStore {
         let text = serde_json::to_vec(&manifest).expect("manifest serializes");
         self.put(MANIFEST, &text)?;
         for old in expired {
-            match fs::remove_file(self.dir.join(format!("{}.json", old.id))) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
+            for name in [format!("{}.json", old.id), sentinel_id_file(&old.id)] {
+                match fs::remove_file(self.dir.join(name)) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
             }
         }
         Ok(bundle.bundle_id.clone())
+    }
+
+    fn store_sentinel_ids(&self, id: &str, bundle: &Bundle, ids: &[String]) -> Result<(), Error> {
+        let aliases: BTreeMap<_, _> = ids
+            .iter()
+            .filter(|original| is_sentinel_item_id(original))
+            .filter_map(|original| {
+                let token = bundle_token(original);
+                (token != *original && bundle.items.iter().any(|item| item.id == token))
+                    .then_some((token, original))
+            })
+            .collect();
+        if !aliases.is_empty() {
+            let bytes = serde_json::to_vec(&aliases).expect("sentinel ids serialize");
+            self.put(&sentinel_id_file(id), &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Original sentinel ids for a retained bundle. Older bundles may only have hashed labels.
+    pub fn sentinel_ids(&self, id: &str, limit: usize) -> Result<Vec<String>, Error> {
+        if !is_bundle_id(id) {
+            return Err(invalid("not a bundle id"));
+        }
+        let _lock = Lock::exclusive(&self.dir.join(LOCK))?;
+        let manifest = self.manifest()?;
+        let Some(entry) = manifest.entries.iter().find(|entry| entry.id == id) else {
+            return Ok(Vec::new());
+        };
+        let bundle = self.read_entry(entry)?;
+        let aliases: BTreeMap<String, String> =
+            match read_capped(&self.dir.join(sentinel_id_file(id)), MAX_SENTINEL_ID_BYTES)? {
+                Some(bytes) => serde_json::from_slice(&bytes)
+                    .map_err(|_| invalid("sentinel item ids are not valid"))?,
+                None => BTreeMap::new(),
+            };
+        let mut ids = Vec::new();
+        for item in bundle.items {
+            if ids.len() == limit {
+                break;
+            }
+            if is_sentinel_item_id(&item.id) {
+                ids.push(item.id);
+            } else if let Some(original) = aliases.get(&item.id) {
+                if !is_sentinel_item_id(original) || bundle_token(original) != item.id {
+                    return Err(invalid("sentinel item id does not match its bundle label"));
+                }
+                ids.push(original.clone());
+            }
+        }
+        Ok(ids)
     }
 
     /// Ids in the manifest, oldest first.
@@ -216,4 +294,8 @@ impl BundleStore {
         File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
+}
+
+fn sentinel_id_file(id: &str) -> String {
+    format!("{id}.sentinel-ids.json")
 }
