@@ -250,9 +250,11 @@ fn check_schema_fields(root: &Value, schema: &Value, data: &Value) {
 #[test]
 fn formats_match_their_goldens_and_hide_private_values() {
     use oxidepm_adapter_ledger::export::{bar, chat, json, markdown};
+    use oxidepm_adapter_ledger::feeders::Live;
 
     let ledger = example();
-    let view = public_export(&ledger, NOW);
+    let mut view = public_export(&ledger, NOW);
+    view.set_live(&[("beta", Live::fresh(2, 5, NOW))].into());
     let selection = view.select(None, None).unwrap();
     for (output, golden) in [
         (

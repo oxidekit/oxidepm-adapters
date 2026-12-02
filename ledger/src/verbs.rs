@@ -99,7 +99,7 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
     }
     let store = Store::open(state, name)?;
     match (*command, rest) {
-        ("export", _) => export_ledger(&store, rest),
+        ("export", _) => export_ledger(state, &store, host, rest),
         ("add" | "set", [input]) => {
             let row = parse_json(input, "row")?;
             let change = if *command == "add" {
@@ -195,7 +195,7 @@ fn feeder(
     ))
 }
 
-fn export_ledger(store: &Store, args: &[&str]) -> io::Result<Reply> {
+fn export_ledger(state: &Path, store: &Store, host: &Host, args: &[&str]) -> io::Result<Reply> {
     let (pairs, remainder) = args.as_chunks::<2>();
     if !remainder.is_empty() {
         return Err(usage());
@@ -218,7 +218,13 @@ fn export_ledger(store: &Store, args: &[&str]) -> io::Result<Reply> {
     let ledger = store
         .read()
         .map_err(|error| io::Error::new(error.kind(), "could not read ledger for export"))?;
-    let view = export::public_export(&ledger, stale::now_ms());
+    let now = stale::now_ms();
+    let mut view = export::public_export(&ledger, now);
+    let selection = view.select(stage, after)?;
+    let rows = selection.row_ids().map(|id| &ledger.snapshot.rows[id]);
+    let live =
+        tokio::runtime::Handle::current().block_on(feeders::refresh(state, store, host, rows, now));
+    view.set_live(&live);
     let selection = view.select(stage, after)?;
     let page = selection.page()?;
     let data = serde_json::to_value(&page)?;

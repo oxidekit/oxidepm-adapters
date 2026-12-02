@@ -53,7 +53,23 @@
         "detail_public": { "type": "string" },
         "stale": { "$ref": "#/$defs/stale" },
         "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } },
-        "live": { "type": "null" }
+        "live": { "$ref": "#/$defs/live" }
+      }
+    },
+    "live": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["done", "total", "stale", "reason"],
+      "properties": {
+        "done": { "type": ["integer", "null"], "minimum": 0, "maximum": 1000000000 },
+        "total": { "type": ["integer", "null"], "minimum": 0, "maximum": 1000000000 },
+        "stale": { "type": "boolean" },
+        "reason": {
+          "enum": [
+            null, "missing", "unreadable", "too_old", "bad_shape",
+            "unknown_feeder", "host_refused", "app_missing"
+          ]
+        }
       }
     },
     "stale": {

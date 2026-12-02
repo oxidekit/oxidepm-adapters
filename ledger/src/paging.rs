@@ -4,7 +4,7 @@ use serde::Serialize;
 
 // Leave room for the response envelope under the adapter protocol's frame limit.
 pub const PAGE_BYTES: usize = 192 * 1024;
-const PAGE_ITEMS: usize = 100;
+pub(crate) const PAGE_ITEMS: usize = 100;
 
 pub fn page<T: Serialize>(values: impl Iterator<Item = T>) -> io::Result<(Vec<T>, bool)> {
     page_by_size(values, PAGE_BYTES, |value| {

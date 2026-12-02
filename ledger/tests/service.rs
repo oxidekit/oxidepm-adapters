@@ -95,7 +95,7 @@ fn relayed_export_prints_public_json_and_widget_output() {
     assert_eq!(
         serde_json::from_str::<Value>(&widget.stdout).unwrap(),
         json!({
-            "text": "release 30%", "tooltip": "release: 30% (road 1)\nbuild ●●●○○○○○○○ running [Build] Prepare\\u{85} release",
+            "text": "release 30%", "tooltip": "release: 30% (road 1)\nbuild ●●●○○○○○○○ running [Build] Prepare\\u{85} release (live stale (unknown_feeder))",
             "class": "ok", "percentage": 30,
         })
     );
@@ -107,6 +107,12 @@ fn relayed_export_prints_public_json_and_widget_output() {
     let data: Value = serde_json::from_str(&raw.stdout).unwrap();
     assert_eq!(data["name"], "release");
     assert_eq!(data["rows"][0]["title"], item.title);
+    assert_eq!(
+        data["rows"][0]["live"],
+        json!({
+            "done": null, "total": null, "stale": true, "reason": "unknown_feeder"
+        })
+    );
     assert_eq!(
         data["rows"][0]["evidence"],
         json!([{"kind": "gate", "ref": null}])

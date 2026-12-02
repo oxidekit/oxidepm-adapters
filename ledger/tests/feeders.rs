@@ -529,3 +529,46 @@ fn the_service_reads_file_and_status_feeders_through_the_daemon() {
         assert_eq!(refused["code"], "E_POLICY_DENIED", "{refused}");
     }
 }
+
+#[test]
+fn exports_counts_without_feeder_file_or_app_names() {
+    const FILE_CANARY: &str = "CANARY-PROGRESS-7f3a.json";
+    const APP_CANARY: &str = "CANARY-WORKER-7f3a";
+    let mut fixture = Fixture::new();
+    let file = json!({
+        "kind": "file", "file": FILE_CANARY, "done": "/done", "total": "/total", "max_age_secs": 600,
+    });
+    let status = json!({
+        "kind": "status", "apps": [APP_CANARY, "missing-worker"], "count": "running", "max_age_secs": 120,
+    });
+    fixture.row("build", "file");
+    fixture.row("workers", "status");
+    fixture.invoke(&["feeder", "set", "release", "file", &file.to_string()]);
+    fixture.invoke(&["feeder", "set", "release", "status", &status.to_string()]);
+    write_feed(fixture.state(), FILE_CANARY, br#"{"done":2,"total":3}"#);
+    fixture.status_reply = Some(json!({
+        "type": "status_snapshot", "apps": [{"name": APP_CANARY, "state": "running"}]
+    }));
+
+    for format in ["json", "md", "chat", "bar"] {
+        let page = fixture.invoke(&["export", "release", "--format", format]);
+        for canary in [FILE_CANARY, APP_CANARY] {
+            assert!(!page.to_string().contains(canary));
+            assert!(!fixture.stdout.contains(canary), "{}", fixture.stdout);
+        }
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(
+            rows[0]["live"],
+            json!({"done": 2, "total": 3, "stale": false, "reason": null})
+        );
+        assert_eq!(
+            rows[1]["live"],
+            json!({"done": 1, "total": 2, "stale": true, "reason": "app_missing"})
+        );
+        if format != "json" {
+            assert!(fixture.stdout.contains("live 2/3"), "{}", fixture.stdout);
+            assert!(fixture.stdout.contains("app_missing"), "{}", fixture.stdout);
+        }
+    }
+    assert_eq!(fixture.requests.len(), 4);
+}

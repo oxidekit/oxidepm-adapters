@@ -1,5 +1,6 @@
 //! The public projection of a ledger.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::io;
 
@@ -7,7 +8,8 @@ use oxidepm_adapter_proto::limits::Limits;
 use serde::Serialize;
 
 use crate::evidence::{Evidence, EvidenceKind, EvidenceLink};
-use crate::paging::page_by_size;
+use crate::feeders::{Live, LiveValue};
+use crate::paging::{page_by_size, PAGE_ITEMS};
 use crate::row::check_id;
 use crate::stale::DAY_MS;
 use crate::{Ledger, Row, RowState};
@@ -38,7 +40,7 @@ pub struct PublicRow<'a> {
     detail_public: &'a str,
     stale: Option<PublicStale>,
     evidence: Vec<PublicEvidence<'a>>,
-    live: Option<()>,
+    live: Option<LiveValue>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -162,6 +164,12 @@ pub struct Selection<'view, 'data> {
 }
 
 impl<'data> PublicExport<'data> {
+    pub fn set_live(&mut self, readings: &BTreeMap<&str, Live>) {
+        for row in &mut self.rows {
+            row.live = readings.get(row.id).map(|reading| reading.value);
+        }
+    }
+
     pub fn select(
         &self,
         stage: Option<&str>,
@@ -209,6 +217,10 @@ impl<'data> PublicExport<'data> {
 }
 
 impl<'data> Selection<'_, 'data> {
+    pub fn row_ids(&self) -> impl Iterator<Item = &'data str> + '_ {
+        self.rows.iter().take(PAGE_ITEMS).map(|row| row.id)
+    }
+
     pub fn page(&self) -> io::Result<PublicExport<'data>> {
         // Reserve space for the longest possible cursor, the page metadata and the newline.
         let metadata = self.export.with_rows(Vec::new(), None);
@@ -417,6 +429,9 @@ fn title_and_detail(row: &PublicRow<'_>, markdown: bool) -> String {
     }
     if row.stale.is_some() {
         text.push_str(" [stale]");
+    }
+    if let Some(live) = row.live {
+        write!(text, " ({live})").expect("write to string");
     }
     text
 }
