@@ -616,9 +616,16 @@ fn health_answers_only_ok_and_there_is_no_metrics() {
     let r = api_with(port, "GET", "/api/health", &[], "");
     assert_eq!(r.status, 200);
     assert_eq!(r.body.trim(), r#"{"ok":true}"#);
-    for path in ["/metrics", "/api/metrics", "/"] {
+    for path in ["/metrics", "/api/metrics"] {
         assert_eq!(api(port, "GET", path, "").status, 404, "{path}");
     }
+    let shell = api(port, "GET", "/", "");
+    assert_eq!(shell.status, 200);
+    assert_eq!(
+        shell.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert!(shell.body.contains("<title>OxidePM Dashboard</title>"));
 }
 
 #[test]

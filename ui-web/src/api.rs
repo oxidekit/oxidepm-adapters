@@ -1116,15 +1116,79 @@ mod tests {
 
     #[tokio::test]
     async fn everything_else_needs_the_key_even_on_loopback() {
-        let fake = Fake::new(vec![]);
-        let router = app_router(fake.clone(), HostLevel::Lifecycle);
+        const APP_NAME: &str = "private-build-app";
+        const LANE_NAME: &str = "private-build-lane";
+        const QUESTION_TEXT: &str = "Which private build variant should run?";
+        let fake = Fake::new(vec![Ok(json!({
+            "type": "status", "apps": [app(1, APP_NAME, &[])]
+        }))]);
+        let state = tempfile::tempdir().unwrap();
+        let sources = state.path().join("sources");
+        std::fs::create_dir_all(sources.join("lanes")).unwrap();
+        std::fs::write(
+            sources.join("lanes/build.json"),
+            json!({"schema": 1, "name": LANE_NAME, "state": "queued"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            sources.join("questions.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "id": "build", "text": QUESTION_TEXT, "kind": "choice",
+                    "options": ["debug", "release"], "asked_by": "build runner",
+                    "asked_at": chrono::Utc::now()
+                })
+            ),
+        )
+        .unwrap();
+        let router = router(Shared::new(
+            fake.clone(),
+            KEY.to_string(),
+            Rules::new(
+                "127.0.0.1:9615".parse().unwrap(),
+                Some("http://localhost:3000".to_string()),
+                vec![],
+            ),
+            grant(HostLevel::Lifecycle),
+            Hub::new(),
+            Sources::new(state.path().to_path_buf(), Default::default()),
+            LanesConfig::default(),
+        ));
+        for path in ["/", "/assets/app.js", "/assets/app.css"] {
+            let request = HttpRequest::builder()
+                .uri(path)
+                .header("host", "127.0.0.1:9615")
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), 200, "GET {path}");
+            let bytes = axum::body::to_bytes(response.into_body(), 150 * 1024)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            for private in [KEY, APP_NAME, LANE_NAME, QUESTION_TEXT] {
+                assert!(!body.contains(private), "GET {path} exposed fixture data");
+            }
+        }
         for (method, path) in [
             ("GET", "/api/processes"),
             ("POST", "/api/processes"),
             ("DELETE", "/api/processes/all"),
             ("GET", "/ws"),
             ("GET", "/metrics"),
-            ("GET", "/"),
+            ("GET", "/api/lanes"),
+            ("GET", "/api/machine"),
+            ("GET", "/api/agents"),
+            ("GET", "/api/items"),
+            ("GET", "/api/questions"),
+            ("POST", "/api/processes/build/stop"),
+            ("POST", "/api/processes/build/restart"),
+            ("POST", "/api/save"),
+            ("POST", "/api/resurrect"),
+            ("POST", "/api/confirm"),
+            ("POST", "/api/questions/build/answer"),
+            ("POST", "/api/questions/build/accept-default"),
         ] {
             let request = HttpRequest::builder()
                 .method(method)
