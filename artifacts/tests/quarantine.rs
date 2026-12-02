@@ -204,6 +204,128 @@ fn a_changed_plan_digest_and_an_invalid_plan_path_are_refused() {
 }
 
 #[test]
+fn quarantine_and_restore_preserve_bytes_and_never_overwrite() {
+    let Some(fx) = Fixture::new() else { return };
+    let bytes = b"\0artifact\xff\n";
+    fx.add("out/existing", bytes);
+    fx.add("out/other", b"other");
+    let plan = fx.plan();
+    let approved = fx.approval(&plan);
+    let first = result(fx.apply(&plan, &approved));
+    assert_eq!(first["moved"], 2);
+    assert_eq!(
+        fs::read(fx.quarantine(&plan, "out/existing")).unwrap(),
+        bytes
+    );
+    assert!(!fx.root.join("out/existing").exists());
+    let listing = result(fx.run(&[], &["quarantine", "list"]));
+    assert_eq!(listing["plans"][0]["plan_id"], plan);
+    assert_eq!(listing["plans"][0]["files"], 2);
+    assert_eq!(listing["plans"][0]["bytes"], bytes.len() + 5);
+    let log = fs::read_to_string(fx.state.join("manifest.jsonl")).unwrap();
+    assert!(log.contains(&format!("\"note\":\"quarantined {plan}\"")));
+
+    fs::write(fx.root.join("out/existing"), b"destination").unwrap();
+    let restore = result(fx.run(&[], &["restore", &plan]));
+    assert_eq!(restore["restored"], 1);
+    assert_eq!(
+        restore["skipped"],
+        json!([{"path":"out/existing","reason":"destination exists"}])
+    );
+    assert_eq!(
+        fs::read(fx.root.join("out/existing")).unwrap(),
+        b"destination"
+    );
+    assert_eq!(fs::read(fx.root.join("out/other")).unwrap(), b"other");
+
+    fs::rename(
+        fx.root.join("out/existing"),
+        fx.root.join("out/destination"),
+    )
+    .unwrap();
+    assert_eq!(
+        result(fx.run(&[], &["restore", &plan, "out/existing"]))["restored"],
+        1
+    );
+    assert_eq!(fs::read(fx.root.join("out/existing")).unwrap(), bytes);
+    assert_eq!(
+        result(fx.run(&[], &["show", "out/existing"]))["row"]["sha256"],
+        hash(bytes),
+    );
+    assert_eq!(
+        result(fx.run(&[], &["quarantine", "list"]))["plans"],
+        json!([])
+    );
+}
+
+#[test]
+fn quarantine_restore_refuses_changed_bytes() {
+    let Some(fx) = Fixture::new() else { return };
+    fx.add("output", b"original");
+    let plan = fx.plan();
+    let approval = fx.approval(&plan);
+    assert_eq!(result(fx.apply(&plan, &approval))["moved"], 1);
+    fs::write(fx.quarantine(&plan, "output"), b"modified").unwrap();
+    let restore = result(fx.run(&[], &["restore", &plan, "output"]));
+    assert_eq!(restore["restored"], 0);
+    assert_eq!(
+        restore["skipped"],
+        json!([{"path":"output","reason":"changed"}])
+    );
+    assert!(!fx.root.join("output").exists());
+}
+
+#[test]
+fn an_interrupted_quarantine_move_is_recorded_before_restore() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let Some(fx) = Fixture::new() else { return };
+    fx.add("file", b"artifact");
+    let plan = fx.plan();
+    let row = result(fx.run(&[], &["show", "file"]))["row"].clone();
+    let saved: Value = serde_json::from_slice(
+        &fs::read(fx.state.join("plans").join(format!("{plan}.json"))).unwrap(),
+    )
+    .unwrap();
+    let entry = &saved["entries"][0];
+    let intent = json!({
+        "action": "move",
+        "file": {
+            "plan_id": plan, "row": row, "dev": entry["dev"], "ino": entry["ino"],
+            "moved_at": saved["created"],
+        },
+    });
+    let staged = fx.state.join("quarantine.intent");
+    fs::write(&staged, serde_json::to_vec(&intent).unwrap()).unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
+    let moved = fx.quarantine(&plan, "file");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(moved.parent().unwrap())
+        .unwrap();
+    fs::rename(fx.root.join("file"), &moved).unwrap();
+
+    refused(fx.run(&[], &["head"]), "interrupted quarantine operation");
+    assert_eq!(
+        result(fx.run(&[], &["restore", &plan, "file"]))["restored"],
+        1
+    );
+    assert_eq!(fs::read(fx.root.join("file")).unwrap(), b"artifact");
+    assert!(!moved.exists());
+    assert!(!staged.exists());
+    assert_eq!(result(fx.run(&[], &["show", "file"]))["row"], row);
+    assert_eq!(result(fx.run(&[], &["head"]))["records"], 3);
+    assert_eq!(
+        fs::read_to_string(fx.state.join("quarantine.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn quarantine_skips_a_link_in_place_of_its_directory() {
     let Some(fx) = Fixture::new() else { return };
     fx.add("file", b"artifact");

@@ -38,7 +38,9 @@ const HELP: &str = "Usage: oxidepm artifacts COMMAND\n\
     retention set CLASS --min-age-days N [--keep-last K] [--kind K] --root NAME\n\
     retention list --root NAME\n\
     retention remove CLASS --root NAME\n\
-    prune [plan | request PLAN_ID | apply PLAN_ID APPROVAL_ID] --root NAME\n";
+    prune [plan | request PLAN_ID | apply PLAN_ID APPROVAL_ID] --root NAME\n\
+    restore PLAN_ID [PATH] --root NAME\n\
+    quarantine list --root NAME\n";
 
 pub fn execute(
     state: &Path,
@@ -135,6 +137,27 @@ fn execute_inner(
                 }
                 _ => Err(usage("use prune, prune plan, prune request PLAN_ID or prune apply PLAN_ID APPROVAL_ID")),
             }
+        }
+        ["restore", rest @ ..] => {
+            require_human(actor, "restore an artifact")?;
+            let args = Arguments::parse(rest, &[], &[])?;
+            let (id, path) = match args.paths.as_slice() {
+                [id] => (*id, None),
+                [id, path] => (*id, Some(*path)),
+                _ => return Err(usage("use restore PLAN_ID [PATH]")),
+            };
+            quarantine::restore(
+                CommandContext::from_root(state, cwd, args, dry_run)?,
+                id,
+                path,
+            )
+        }
+        ["quarantine", rest @ ..] => {
+            let args = Arguments::parse(rest, &[], &[])?;
+            if args.paths != ["list"] {
+                return Err(usage("use quarantine list"));
+            }
+            quarantine::list(CommandContext::new(state, cwd, args, dry_run)?)
         }
         _ => Err(usage(HELP)),
     }

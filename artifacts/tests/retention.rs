@@ -241,3 +241,21 @@ fn prune_defaults_to_a_preview_and_omits_protected_artifacts() {
     assert!(entry["dev"].is_u64() && entry["ino"].is_u64());
     assert!(entry["mtime"].is_i64());
 }
+
+#[test]
+fn the_adapter_refuses_nonhuman_prune_requests_applies_and_restores() {
+    let fx = Fixture::new();
+    for args in [
+        &["prune", "request", "p-000000000000"][..],
+        &[
+            "prune",
+            "apply",
+            "p-000000000000",
+            "apr_00000000000000000000000000000000",
+        ][..],
+        &["restore", "p-000000000000"][..],
+    ] {
+        let error = fx.run("ai", false, args).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    }
+}

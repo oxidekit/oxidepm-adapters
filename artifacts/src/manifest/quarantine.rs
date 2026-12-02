@@ -1,5 +1,8 @@
 mod files;
 mod history;
+mod restore;
+
+pub(super) use restore::{list, restore};
 
 use std::fmt::Write as _;
 use std::fs::File;
