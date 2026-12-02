@@ -5,7 +5,9 @@ Send the configured access key in
 `X-API-Key` and use a `Host` accepted by the listener. This can be the bound
 address and port, `localhost` with that port for a loopback listener, or an
 entry in `allowed_hosts`. For a browser on a separate origin, configure the
-origin in `config.toml` so the browser can read the response.
+origin in `config.toml` so the browser can read the response. The adapter
+also accepts an HTTP Origin matching the accepted Host for writes and
+WebSocket upgrades.
 
 | Method | Path | HTTP 200 response | Sources |
 | --- | --- | --- | --- |
@@ -92,7 +94,8 @@ bidirectional formatting characters from text.
 ### Who can answer
 
 Keep the web access key with the owner. Each inbox POST requires the actual
-`X-API-Key` header, an allowed Host, and an absent or configured Origin.
+`X-API-Key` header and an allowed Host. An Origin, if present, must be the
+configured origin or the HTTP origin matching that Host.
 If present, `X-OXD-Actor` must be a single `human:<label>` claim. A label is
 1 to 32 ASCII letters, digits, dots, underscores, or hyphens. The adapter
 records `human:web` for every answer. An HTTP actor header is a claim. A
@@ -106,7 +109,7 @@ confirmations and discards the oldest when full. Each token expires
 after 300 seconds and is consumed before the server processes its
 submission. Key rotation or a service restart invalidates outstanding
 confirmations. These routes send `Cache-Control: no-store`. Keep keys and
-confirmations out of URLs, cookies, and logs.
+confirmations out of request URLs, cookies, and logs.
 
 ```http
 POST /api/confirm

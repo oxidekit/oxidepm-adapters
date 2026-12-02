@@ -202,7 +202,9 @@ fn cross_origin_websocket_upgrade_is_refused() {
         "http://evil.example",
         "null",
         "http://127.0.0.1",
-        &format!("http://127.0.0.1:{port}"),
+        &format!("http://127.0.0.1:{}", port.wrapping_add(1)),
+        &format!("http://localhost:{port}"),
+        &format!("https://127.0.0.1:{port}"),
     ] {
         let refused = Ws::connect(port, &[("X-API-Key", KEY), ("Origin", origin)]);
         assert!(
@@ -210,6 +212,18 @@ fn cross_origin_websocket_upgrade_is_refused() {
             "Origin {origin}: no stream"
         );
     }
+    let origin = format!("http://127.0.0.1:{port}");
+    assert!(matches!(
+        Ws::connect(port, &[("Origin", &origin)]),
+        Err(WsError::Refused(401))
+    ));
+    let mut ws = match Ws::connect(port, &[("X-API-Key", KEY), ("Origin", &origin)]) {
+        Ok(ws) => ws,
+        Err(WsError::Refused(code)) => panic!("refused with {code}"),
+        Err(WsError::Other(e)) => panic!("{e}"),
+    };
+    assert_eq!(ws.next_json(10).unwrap()["type"], "hello");
+
     // a client that is not a browser sends none
     let mut ws = match Ws::connect(port, &[("X-API-Key", KEY)]) {
         Ok(ws) => ws,

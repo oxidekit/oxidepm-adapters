@@ -1,14 +1,13 @@
 //! Who may talk to the API: the `Host` and `Origin` rules and the key. All pure functions of the
 //! request's headers, so each rule is a unit test.
 //!
-//! * The key is needed on every request except `/api/health`, whatever address is bound. Without
-//!   it, any web page the person visits could send no-preflight POST and DELETE requests to
-//!   `http://127.0.0.1:<port>`.
+//! * Data requests, writes, and event streams need a key even on loopback. The health check
+//!   is public.
 //! * `Host` must be the bound address (or `localhost` on a loopback bind, or a name in
 //!   `allowed_hosts`). A page whose name was re-pointed at 127.0.0.1 (DNS rebinding) sends its own
 //!   name there and is refused, and so is a request with no `Host` at all.
-//! * `Origin` is checked on every request that changes something and on the WebSocket upgrade
-//!   (CORS does not cover an upgrade): it must be absent or the one configured origin.
+//! * On writes and WebSocket upgrades, an Origin must match the configured origin or the HTTP
+//!   origin of the accepted Host. Requests without an Origin can proceed.
 //! * A WebSocket from a browser cannot set a header, so it may carry the key as a subprotocol
 //!   (`oxidepm-key.<key>`), never in the URL.
 
@@ -34,7 +33,7 @@ pub struct Rules {
 pub enum Refusal {
     /// 403: the `Host` header is not one this server answers to.
     Host,
-    /// 403: the `Origin` header is not the configured one.
+    /// 403: the `Origin` header is not allowed for this request.
     Origin,
     /// 401: no key, or a wrong one.
     Key,
@@ -83,13 +82,14 @@ impl Rules {
         }
     }
 
-    /// May a request with this `Origin` header go on? An absent header is fine.
-    pub fn origin_ok(&self, origin: Option<&str>) -> bool {
-        match (origin, &self.origin) {
-            (None, _) => true,
-            (Some(given), Some(allowed)) => given.eq_ignore_ascii_case(allowed),
-            (Some(_), None) => false,
-        }
+    /// May this Origin go on? The caller has already checked the Host.
+    pub fn origin_ok(&self, origin: Option<&str>, host: Option<&str>) -> bool {
+        let Some(origin) = origin else { return true };
+        self.is_configured_origin(origin)
+            || origin.split_once("://").is_some_and(|(scheme, authority)| {
+                scheme.eq_ignore_ascii_case("http")
+                    && host.is_some_and(|host| authority.eq_ignore_ascii_case(host))
+            })
     }
 
     /// Is this the configured origin? (For the CORS answer headers.)
@@ -150,7 +150,7 @@ pub fn protocols(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
-/// The whole decision, in the order Host, Origin, key. `key_needed` is false for the health route.
+/// The whole decision, in the order Host, Origin, key. The health check does not need the key.
 pub fn check(
     rules: &Rules,
     method: &Method,
@@ -192,7 +192,7 @@ fn check_peer(rules: &Rules, method: &Method, headers: &HeaderMap) -> Result<(),
         let origin = headers
             .get(ORIGIN)
             .map(|v| v.to_str().unwrap_or("\u{0}invalid"));
-        if !rules.origin_ok(origin) {
+        if !rules.origin_ok(origin, host) {
             return Err(Refusal::Origin);
         }
     }
@@ -288,15 +288,111 @@ mod tests {
     #[test]
     fn origin_absent_or_the_configured_one() {
         let none = rules("127.0.0.1:9615", None, &[]);
-        assert!(none.origin_ok(None));
-        assert!(!none.origin_ok(Some("http://localhost:3000")));
-        assert!(!none.origin_ok(Some("null")));
+        assert!(none.origin_ok(None, None));
+        assert!(!none.origin_ok(Some("http://localhost:3000"), None));
+        assert!(!none.origin_ok(Some("null"), None));
         let some = rules("127.0.0.1:9615", Some("http://localhost:3000"), &[]);
-        assert!(some.origin_ok(None));
-        assert!(some.origin_ok(Some("http://localhost:3000")));
-        assert!(!some.origin_ok(Some("http://localhost:3001")));
-        assert!(!some.origin_ok(Some("http://evil.example")));
-        assert!(!some.origin_ok(Some("null")));
+        assert!(some.origin_ok(None, None));
+        assert!(some.origin_ok(Some("http://localhost:3000"), None));
+        assert!(!some.origin_ok(Some("http://localhost:3001"), None));
+        assert!(!some.origin_ok(Some("http://evil.example"), None));
+        assert!(!some.origin_ok(Some("null"), None));
+    }
+
+    fn check_origin(
+        rules: Rules,
+        method: Method,
+        host: &str,
+        origin: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<(), Refusal> {
+        let mut request = headers(&[("host", host), ("origin", origin), ("x-api-key", KEY)]);
+        request.extend(headers(extra));
+        check(&rules, &method, &request, KEY, true)
+    }
+
+    #[test]
+    fn same_origin_post_is_allowed_when_the_host_is_ok() {
+        assert_eq!(
+            check_origin(
+                rules("127.0.0.1:9615", None, &[]),
+                Method::POST,
+                "LOCALHOST:9615",
+                "http://localhost:9615",
+                &[],
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_foreign_origin_is_still_refused() {
+        assert_eq!(
+            check_origin(
+                rules("127.0.0.1:9615", None, &[]),
+                Method::POST,
+                "127.0.0.1:9615",
+                "http://localhost:9615",
+                &[],
+            ),
+            Err(Refusal::Origin)
+        );
+    }
+
+    #[test]
+    fn an_origin_matching_a_rebound_host_is_refused_at_the_host_step() {
+        assert_eq!(
+            check_origin(
+                rules("127.0.0.1:9615", None, &[]),
+                Method::POST,
+                "unlisted.example:9615",
+                "http://unlisted.example:9615",
+                &[],
+            ),
+            Err(Refusal::Host)
+        );
+    }
+
+    #[test]
+    fn the_configured_origin_still_works() {
+        assert_eq!(
+            check_origin(
+                rules("127.0.0.1:9615", Some("https://panel.example"), &[]),
+                Method::POST,
+                "127.0.0.1:9615",
+                "https://panel.example",
+                &[],
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn same_origin_websocket_upgrade_is_allowed() {
+        assert_eq!(
+            check_origin(
+                rules("[::1]:9615", None, &[]),
+                Method::GET,
+                "[::1]:9615",
+                "http://[::1]:9615",
+                &[("upgrade", "websocket")],
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_https_origin_for_an_http_host_is_refused() {
+        assert_eq!(
+            check_origin(
+                rules("127.0.0.1:9615", None, &[]),
+                Method::POST,
+                "127.0.0.1:9615",
+                "https://127.0.0.1:9615",
+                &[],
+            ),
+            Err(Refusal::Origin)
+        );
     }
 
     #[test]
