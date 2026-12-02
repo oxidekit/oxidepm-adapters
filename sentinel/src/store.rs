@@ -63,9 +63,16 @@ impl LogEvidence {
         })
         .unwrap_or("[redacted]");
         Self {
-            id: format!("log:{app}:{}:{captured_ms}", line.seq),
-            captured_ms,
             snippet,
+            ..Self::redacted(app, line.seq, captured_ms)
+        }
+    }
+
+    pub(crate) fn redacted(app: u32, seq: u64, captured_ms: u64) -> Self {
+        Self {
+            id: format!("log:{app}:{seq}:{captured_ms}"),
+            captured_ms,
+            snippet: "[redacted]",
         }
     }
 }

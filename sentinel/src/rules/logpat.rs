@@ -23,6 +23,13 @@ const LOGIN: &str = r"(?i)\b(?:please log in|log in at|open (?:this|the followin
 const QUOTA: &str = r"(?i)\b(?:quota|429|rate[ -]limit(?:ed)?)\b";
 const PROMPT: &str =
     r"(?i)\b(?:waiting for input|prompt (?:stuck|timed out)|press enter to continue)\b";
+const SECRET_SHAPE: &str = concat!(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    r"|\bgh[pousr]_[A-Za-z0-9]{36,}\b",
+    r"|\bAKIA[0-9A-Z]{16}\b",
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b",
+    r"|\bsk-[A-Za-z0-9]{20,}\b",
+);
 pub(crate) const KEYRING_PROMPTS: [&str; 4] = [
     "unlock the keyring",
     "Failed to unlock",
@@ -55,6 +62,8 @@ pub struct RuleConfig {
     action: Action,
     #[serde(default = "default_hold_secs")]
     hold_secs: u64,
+    #[serde(skip)]
+    secret_shape: bool,
 }
 
 fn default_hold_secs() -> u64 {
@@ -69,6 +78,7 @@ pub enum PackRule {
     Quota,
     StuckPrompt,
     KeyringPrompt,
+    SecretShape,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +109,7 @@ impl PackRule {
             Self::Quota => ("quota", QUOTA.into(), 1),
             Self::StuckPrompt => ("stuck-prompt", PROMPT.into(), 1),
             Self::KeyringPrompt => ("keyring-prompt", KEYRING_PROMPTS.join("|"), 1),
+            Self::SecretShape => ("secret-shape", SECRET_SHAPE.into(), 1),
         };
         RuleConfig {
             name: name.into(),
@@ -110,6 +121,7 @@ impl PackRule {
             debounce_secs: 300,
             action: config.action,
             hold_secs: config.hold_secs,
+            secret_shape: self == Self::SecretShape,
         }
     }
 }
@@ -126,6 +138,7 @@ impl BreakerConfig {
             debounce_secs: self.hold_secs,
             action: Action::Breaker,
             hold_secs: self.hold_secs,
+            secret_shape: false,
         }
     }
 }
@@ -171,6 +184,7 @@ struct Rule {
     count: usize,
     action: Action,
     hold_secs: u64,
+    secret_shape: bool,
     progress: BTreeMap<String, Progress>,
 }
 
@@ -226,6 +240,7 @@ impl Rule {
             count: config.count,
             action: config.action,
             hold_secs: config.hold_secs,
+            secret_shape: config.secret_shape,
             progress: BTreeMap::new(),
         })
     }
@@ -238,7 +253,14 @@ impl Rule {
         });
     }
 
-    fn observe(&mut self, app: u32, label: &str, line: &LogLine, now: u64) -> Option<LogMatch> {
+    fn observe(
+        &mut self,
+        app: u32,
+        label: &str,
+        line: &LogLine,
+        now: u64,
+        redact: bool,
+    ) -> Option<LogMatch> {
         let captured_ms = u64::try_from(line.ts.timestamp_millis()).ok()?;
         if captured_ms > now
             || now - captured_ms > self.window_ms
@@ -257,9 +279,12 @@ impl Rule {
             return None;
         }
         progress.last_seq = line.seq;
-        progress
-            .hits
-            .push_back(LogEvidence::new(app, line, captured_ms));
+        let evidence = if redact {
+            LogEvidence::redacted(app, line.seq, captured_ms)
+        } else {
+            LogEvidence::new(app, line, captured_ms)
+        };
+        progress.hits.push_back(evidence);
         if progress.hits.len() < self.count {
             return None;
         }
@@ -331,17 +356,26 @@ impl LogRules {
         let Ok(batch) = serde_json::from_value::<LogBatchData>(Value::Object(event.data)) else {
             return Vec::new();
         };
+        let secret_shape = self
+            .0
+            .iter()
+            .find(|rule| rule.secret_shape && rule.apps.contains(&app.name));
+        let lines: Vec<_> = batch
+            .lines
+            .iter()
+            .filter(|line| line.untrusted && line.line.len() <= MAX_LINE_BYTES)
+            .map(|line| {
+                let redact = secret_shape.is_some_and(|rule| rule.pattern.matches(&line.line));
+                (line, redact)
+            })
+            .collect();
         let mut matches = Vec::new();
         for rule in &mut self.0 {
             rule.prune(now);
             if rule.apps.contains(&app.name) {
-                matches.extend(
-                    batch
-                        .lines
-                        .iter()
-                        .filter(|line| line.untrusted && line.line.len() <= MAX_LINE_BYTES)
-                        .filter_map(|line| rule.observe(app.id, &app.name, line, now)),
-                );
+                matches.extend(lines.iter().filter_map(|(line, redact)| {
+                    rule.observe(app.id, &app.name, line, now, *redact)
+                }));
             }
         }
         matches

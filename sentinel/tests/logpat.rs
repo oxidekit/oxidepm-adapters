@@ -240,3 +240,128 @@ fn rejects_invalid_log_rule_configuration() {
         assert!(LogRules::new(&config(pattern, count, 1, 0, "flag")).is_err());
     }
 }
+
+fn secret_shapes() -> [String; 5] {
+    [
+        ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat(),
+        ["gh", "p_", &"x".repeat(36)].concat(),
+        ["AK", "IA", &"X".repeat(16)].concat(),
+        ["xo", "xb-", &"0x-".repeat(4), "x"].concat(),
+        ["s", "k-", &"x".repeat(20)].concat(),
+    ]
+}
+
+fn secret_pack(action: &str) -> Config {
+    Config::parse(&format!(
+        "debounce_ms = 0\nrate_limit_secs = 0\n[log_pack.secret_shape]\n\
+         enabled = true\napps = ['worker']\naction = '{action}'\n"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn secret_shape_pack_is_off_by_default_and_listed() {
+    let line = &secret_shapes()[0];
+    let disabled = Config::parse("[log_pack.secret_shape]\napps = ['worker']\n").unwrap();
+    for config in [Config::default(), disabled] {
+        assert!(LogRules::new(&config)
+            .unwrap()
+            .batch(event(7, "worker", &[(1, NOW, line)]), NOW)
+            .is_empty());
+    }
+    assert!(include_str!("../README.md").contains("[log_pack.secret_shape]"));
+    let mut rules = LogRules::new(&secret_pack("flag")).unwrap();
+    assert_eq!(
+        rules.batch(event(7, "worker", &[(1, NOW, line)]), NOW)[0]
+            .key
+            .kind,
+        "log_pattern:secret-shape"
+    );
+    assert!(rules
+        .batch(event(7, "worker", &[(2, NOW + 1, line)]), NOW + 1)
+        .is_empty());
+}
+
+#[test]
+fn secret_shape_hits_carry_no_part_of_the_match() {
+    let config = Config::parse(
+        "debounce_ms = 0\nrate_limit_secs = 0\n\
+         [[log_rules]]\nname = 'auth'\nliteral = 'Waiting for authentication'\n\
+         apps = ['worker']\nwindow_secs = 60\ncount = 1\naction = 'flag'\n\
+         [log_pack.secret_shape]\nenabled = true\napps = ['worker']\naction = 'notify'\n",
+    )
+    .unwrap();
+    let secret = &secret_shapes()[1];
+    let mixed = format!("Waiting for authentication: {secret} other-private-text");
+    let hits = LogRules::new(&config)
+        .unwrap()
+        .batch(event(7, "worker", &[(1, NOW, &mixed)]), NOW);
+    assert_eq!(hits.len(), 2);
+    let state = tempfile::tempdir().unwrap();
+    let mut store = Store::open(state.path()).unwrap();
+    store
+        .write_log_evidence(hits.iter().flat_map(|hit| &hit.evidence))
+        .unwrap();
+    store
+        .update(NOW, config.policy(), |engine| {
+            for hit in &hits {
+                hit.observe(engine, NOW, config.policy(), None);
+            }
+        })
+        .unwrap();
+    let record = &store.records()[0];
+    assert_eq!(
+        record.alert.item.sample.evidence_ids,
+        [format!("log:7:1:{NOW}")]
+    );
+    for path in ["items.json", "sent.jsonl", "log-evidence.jsonl"] {
+        let content = fs::read_to_string(state.path().join(path)).unwrap();
+        for private_text in [
+            secret.as_str(),
+            "Waiting for authentication",
+            "other-private-text",
+        ] {
+            assert!(!content.contains(private_text), "unexpected text in {path}");
+        }
+    }
+    let evidence = fs::read_to_string(state.path().join("log-evidence.jsonl")).unwrap();
+    for line in evidence.lines() {
+        assert_eq!(
+            serde_json::from_str::<Value>(line).unwrap()["snippet"],
+            "[redacted]"
+        );
+    }
+}
+
+#[test]
+fn each_shape_matches_its_fixture_and_clean_text_does_not() {
+    let config = secret_pack("flag");
+    for shape in secret_shapes() {
+        let mut rules = LogRules::new(&config).unwrap();
+        assert!(rules
+            .batch(event(7, "worker", &[(1, NOW, "loaded key settings")]), NOW)
+            .is_empty());
+        assert!(rules
+            .batch(event(8, "other", &[(2, NOW, &shape)]), NOW)
+            .is_empty());
+        assert_eq!(
+            rules
+                .batch(event(7, "worker", &[(3, NOW, &shape)]), NOW)
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn a_pathological_line_finishes_fast() {
+    let mut rules = LogRules::new(&secret_pack("flag")).unwrap();
+    let line = format!("-----BEGIN {}", "A ".repeat(506));
+    let start = Instant::now();
+    for seq in 1..=128 {
+        assert!(rules
+            .batch(event(7, "worker", &[(seq, NOW, &line)]), NOW)
+            .is_empty());
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
