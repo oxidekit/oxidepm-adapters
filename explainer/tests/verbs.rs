@@ -263,3 +263,25 @@ fn wrong_quotes_the_original_mount_id_and_verifies_the_feedback_chain() {
         "feedback journal chain is broken",
     );
 }
+
+#[test]
+fn help_and_manifest_advertise_the_follow_up_verbs() {
+    let env = setup(None);
+    let run = env.cli_raw(&["explain", "help"]);
+    assert_eq!(run.code, 0, "{}", run.all());
+    for verb in [
+        "item ITEM_ID",
+        "for ITEM_ID",
+        "daily --items",
+        "wrong EXPLANATION_ID",
+    ] {
+        assert!(run.stdout.contains(verb), "{}", run.all());
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../manifest.json")).unwrap();
+    let verb = &manifest["provides"]["verbs"][0];
+    assert_eq!(
+        verb["args_summary"],
+        "status | bundle | run | item | for | daily | wrong | list | show | verify"
+    );
+}

@@ -26,6 +26,10 @@ const HELP: &str = "Usage: oxidepm explain COMMAND [ARGUMENTS]\n\
     bundle add BUNDLE_JSON\n\
     bundles [--after ID]\n\
     run BUNDLE_ID\n\
+    item ITEM_ID --items ITEMS_JSON [--async]\n\
+    for ITEM_ID\n\
+    daily --items ITEMS_JSON [--sent SENT_JSON] [--since 24h]\n\
+    wrong EXPLANATION_ID\n\
     list [--after ID]\n\
     show EXPLANATION_ID\n\
     verify\n";

@@ -13,13 +13,13 @@
     "verbs": [
       {
         "name": "explain",
-        "summary": "Build evidence bundles and request or inspect model suggestions.",
+        "summary": "Build evidence bundles, request or inspect suggestions, and compute a daily digest.",
         "tier": "caution",
         "mode": "relayed",
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 120,
-        "args_summary": "status | bundle build --items JSON [--machine JSON] | bundle add JSON | bundles | run ID | list | show ID | verify"
+        "args_summary": "status | bundle | run | item | for | daily | wrong | list | show | verify"
       }
     ]
   },
