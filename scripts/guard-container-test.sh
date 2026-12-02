@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 1 ]]; then
+    echo "Usage: $0 <private-results-directory>" >&2
+    exit 2
+fi
+
+read -r _ load_5m _ < /proc/loadavg
+if awk -v average="$load_5m" 'BEGIN { exit !(average > 30) }'; then
+    echo "Guard proof deferred: five-minute load is $load_5m (limit 30)." >&2
+    exit 75
+fi
+if ! systemctl --user is-active --quiet mei-mem-guard &&
+    ! systemctl is-active --quiet mei-mem-guard; then
+    echo "Guard proof deferred: mei-mem-guard is not running." >&2
+    exit 75
+fi
+
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+core=$(cd -- "$root/../oxidepm" && pwd)
+if [[ -n ${OXIDEPM_GUARD_RELEASE_TARGET_DIR:-} ]]; then
+    core_target=$OXIDEPM_GUARD_RELEASE_TARGET_DIR
+    adapter_target=$OXIDEPM_GUARD_RELEASE_TARGET_DIR/adapters
+else
+    core_target=${OXIDEPM_CORE_TARGET_DIR:?Set OXIDEPM_CORE_TARGET_DIR}/guard-proof
+    adapter_target=${CARGO_TARGET_DIR:?Set CARGO_TARGET_DIR}/guard-proof
+fi
+
+umask 077
+mkdir -p -- "$1" "$core_target" "$adapter_target"
+core_target=$(cd -- "$core_target" && pwd)
+adapter_target=$(cd -- "$adapter_target" && pwd)
+work=$(mktemp -d "$(cd -- "$1" && pwd)/guard-proof.XXXXXXXX")
+context=
+scenarios=(install floors holds gate-fairness gate-retry yield restart usage override status-file)
+
+branch=$(git -C "$root" branch --show-current)
+tag=$(printf '%s' "${branch:-local}" | LC_ALL=C tr -c 'a-zA-Z0-9_.-' '-' | cut -c 1-120)
+case "$tag" in [.-]*) tag=branch-$tag ;; esac
+image=oxidepm-guard-proof:$tag
+container_name=oxidepm-guard-proof-${work##*.}
+container_id=
+export CARGO_BUILD_JOBS=8
+
+cleanup() {
+    if [[ -n $container_id ]]; then
+        docker rm -f "$container_id" >/dev/null
+    fi
+    if [[ -n $context ]]; then
+        rm -rf -- "$context"
+    fi
+    local owner
+    owner=$(docker image inspect --format '{{index .Config.Labels "org.oxidepm.guard-proof.run"}}' \
+        "$image" 2>/dev/null) || return 0
+    if [[ $owner == "$container_name" ]]; then
+        docker image rm "$image" >/dev/null
+    fi
+}
+
+prepare_context() {
+    context=$(mktemp -d "$adapter_target/guard-context.XXXXXXXX") || return
+    mkdir -p "$context/bin" "$context/proof" "$context/package" || return
+    echo 'Building core release binaries'
+    (
+        cd "$core" &&
+        CARGO_TARGET_DIR="$core_target" cargo build --locked --offline --release \
+            -p oxidepm -p oxidepmd -p oxidepm-sandbox
+    ) > "$work/core-build.log" 2>&1 || {
+        echo "Core release build failed. See $work/core-build.log." >&2
+        return 1
+    }
+    echo 'Building Guard and the status schema checker'
+    (
+        cd "$root" &&
+        CARGO_TARGET_DIR="$adapter_target" cargo test --locked --offline --release \
+            -p oxidepm-adapter-guard --test schema --no-run --message-format=json
+    ) > "$work/guard-build.jsonl" 2> "$work/guard-build.log" || {
+        echo "Guard release build failed. See $work/guard-build.log and $work/guard-build.jsonl." >&2
+        return 1
+    }
+    local checker
+    checker=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and
+        .target.name == "schema" and .profile.test and .executable != null)]
+        | if length == 1 then .[0].executable else error("expected one schema test binary") end' \
+        "$work/guard-build.jsonl") || return
+    install -m 0755 -t "$context/bin" "$core_target/release/"{oxidepm,oxidepmd,oxidepm-sandbox} \
+        "$root/guard/tools/guard-run" || return
+    install -m 0755 "$checker" "$context/bin/guard-status-schema-test" || return
+    install -m 0755 "$adapter_target/release/oxidepm-guard" "$context/package/oxidepm-guard" || return
+    install -m 0644 "$root/guard/manifest.json" "$context/package/manifest.json" || return
+    tar -czf "$context/proof/guard.tar.gz" -C "$context/package" manifest.json oxidepm-guard || return
+    rm -r -- "$context/package" || return
+    install -m 0644 -t "$context/proof" "$root/guard/presets/unreal-conflict.retry" \
+        "$root/guard/tests/container/"{run-scenarios.sh,common.sh} || return
+    cp -R -- "$root/guard/tests/container/scenarios" "$context/proof/scenarios" || return
+    chmod -R a+rX "$context"
+}
+
+run_container() {
+    local base=${GUARD_PROOF_BASE_IMAGE:-ubuntu:26.04}
+    if docker image inspect "$image" >/dev/null 2>&1; then
+        echo "Image $image already exists. Choose another branch or remove your old image." >&2
+        return 1
+    fi
+    if ! docker image inspect "$base" >/dev/null 2>&1; then
+        docker pull --platform linux/amd64 "$base" || return
+    fi
+    # The label gives this run its own image ID, even on a build cache hit.
+    docker build --platform linux/amd64 --tag "$image" \
+        --label "org.oxidepm.guard-proof.run=$container_name" \
+        --build-arg "BASE_IMAGE=$base" -f "$root/scripts/guard-container-test.Dockerfile" "$context" ||
+        return
+    container_id=$(docker create --platform linux/amd64 --name "$container_name" \
+        --init --network none "$image") || return
+    timeout --kill-after=10s 300s docker start --attach "$container_id"
+}
+
+container_results() {
+    local log=$1 name line rc=0
+    for name in "${scenarios[@]}"; do
+        line=$(awk -v name="$name" '$0 == "PASS " name || index($0, "FAIL " name ": ") == 1' "$log")
+        case "$line" in
+            *$'\n'*) printf 'FAIL %s: multiple results\n' "$name"; rc=1 ;;
+            'PASS '*) printf '%s\n' "$line" ;;
+            'FAIL '*) printf '%s\n' "$line"; rc=1 ;;
+            '') printf 'FAIL %s: no result (see %s)\n' "$name" "$log"; rc=1 ;;
+        esac
+    done
+    return "$rc"
+}
+
+main() {
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    local log=$work/container.log rc=0
+    echo "Results: $work/results.log"
+    echo 'aarch64: SKIPPED (emulated build not run on a shared machine)'
+    : > "$log"
+    if [[ $(uname -m) != x86_64 || $(docker info --format '{{.Architecture}}') != x86_64 ]]; then
+        echo 'A native x86_64 host and Docker engine are required.' >&2
+        rc=1
+    elif ! prepare_context; then
+        echo 'Could not prepare the Docker build context.' >&2
+        rc=1
+    else
+        echo 'Running Guard proof on linux/amd64'
+        if ! run_container > "$log" 2>&1; then
+            echo "Container phase failed. See $log." >&2
+            rc=1
+        fi
+    fi
+    container_results "$log" || rc=1
+    return "$rc"
+}
+
+main 2>&1 | tee "$work/results.log"

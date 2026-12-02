@@ -97,6 +97,15 @@ fn check_snapshot(value: &Value) {
     check(value).unwrap_or_else(|error| panic!("{error}"));
 }
 
+#[test]
+#[ignore = "requires a status file supplied by the container proof"]
+fn supplied_status_file_matches_the_schema() {
+    let path = std::env::var_os("GUARD_STATUS_FILE").expect("set GUARD_STATUS_FILE");
+    let bytes = fs::read(path).expect("read the status file");
+    let value = serde_json::from_slice(&bytes).expect("the status file is JSON");
+    check_snapshot(&value);
+}
+
 fn call(env: &Env, args: &[&str], code: i32) -> Run {
     let run = env.cli(args);
     assert_eq!(run.code, code, "{}", run.all());
