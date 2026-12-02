@@ -252,6 +252,69 @@ and allocated bytes otherwise. Protected, active, unknown, unreachable, and
 still-scanning lanes contribute zero. An orphan that contains a configured
 lane also contributes zero.
 
+### Cleanup safety
+
+Choose dedicated build directories for cleanup in `config.toml`.
+
+```toml
+[ledger.clean]
+allowed_parents = ["/srv/build/lanes"]
+min_age_days = 7
+allowed_states = ["merged", "superseded"]
+```
+
+Each planned lane must have a single root directly below an allowed parent.
+Parents must be absolute paths at least three components deep. Use dedicated
+directories outside the OxidePM home and your login home. Cleanup defaults to
+merged and superseded lanes that are at least seven days old.
+
+A person runs each cleanup stage as a separate Guard command.
+
+1. Run `oxidepm guard ledger clean` to save a dry-run plan. It prints the
+   path of each item, the estimated byte total, the plan ID, and its SHA-256
+   digest. Guard retains the five newest plans. Add `--json` for structured
+   output.
+2. Run `oxidepm guard ledger clean --request PLANID` to request a ten-minute
+   approval. Read the full path list printed by Guard. Use
+   `oxidepm approvals show ID` and compare its digest with the plan digest
+   before running `oxidepm approvals approve ID` at the main-socket terminal.
+3. Run `oxidepm guard ledger clean --apply PLANID --approval ID`. Guard
+   checks the saved plan against its approval and uses that approval once.
+   It prints a job ID and runs the cleanup in the background. Run
+   `oxidepm guard ledger clean --status JOBID` for progress and the final
+   report. Omit the ID to see the latest job. Guard runs one job at a time
+   and keeps the five most recent job records.
+
+Put `--dry-run` before `guard` to preview these commands without saving a plan,
+posting an approval, or starting a job. Cleanup also stays a dry run when the daemon lacks the approval API or the package
+lacks an enforced write grant for a planned parent. The shipped package's
+write access is limited to its state directory. Run
+`oxidepm guard ledger clean --grant` to print the exact
+`permissions.fs.write` list for a local package. Adding those parents lets
+Guard remove anything beneath them that a plan names. With the filesystem
+sandbox enforced, Guard can write only beneath the listed parents and in its
+private state directory. Import and accept the local package fingerprint as
+described in [Granting access to lane roots](#granting-access-to-lane-roots).
+
+The OxidePM home, active lanes, protected paths and names, directories
+matching a protected device and inode, and nested mounts are kept. Guard
+unlinks symlinks as entries and leaves their targets intact. It checks the
+whole plan for protected content before removing anything, then rechecks
+policy and directory identity during removal. A permission failure stops
+further work in that parent.
+
+A failed or interrupted job can leave a partly removed lane. Inspect the
+report and item audit before making a fresh plan for another attempt. Jobs are recorded in
+`clean-jobs.json` and an interrupted job stays stopped after a restart.
+The append-only `clean-audit.jsonl` records each item and its before-and-after
+free space, with one previous file retained after rotation at 5 MiB. Shared
+btrfs extents and concurrent filesystem activity can make measured reclaim
+lower than the plan's estimate.
+
+A process with the daemon's Linux UID can impersonate the operator on the
+main socket, so isolate automated clients by UID or give them access only to
+the agent socket.
+
 ## Floors and hysteresis
 
 Guard samples immediately on startup and then at the configured interval.
