@@ -10,9 +10,12 @@ use oxidepm_adapter_explainer::{
     Machine, Outcome, RawItem, ScriptedProvider, Severity, SkipReason, Stats, DEFAULT_ENDPOINT,
 };
 use oxidepm_adapter_sentinel::delta::{Feedback, Item};
+use oxidepm_adapter_sentinel::store::Record;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
+
+use crate::daily::{self, Digest};
 
 const MAX_ARGS: usize = 200 * 1024;
 
@@ -74,6 +77,7 @@ impl From<ConfigError> for Refusal {
 pub enum Invocation {
     Answer(Reply),
     Run(Run),
+    Daily(DailyRun),
     Queue(PendingRun),
 }
 
@@ -83,6 +87,17 @@ pub fn prepare(
     argv: &[String],
     actor_class: &str,
     dry_run: bool,
+) -> Result<Invocation, Refusal> {
+    prepare_at(state, config, argv, actor_class, dry_run, now_ms())
+}
+
+fn prepare_at(
+    state: &Path,
+    config: Config,
+    argv: &[String],
+    actor_class: &str,
+    dry_run: bool,
+    now: u64,
 ) -> Result<Invocation, Refusal> {
     let args: Vec<_> = argv.iter().map(String::as_str).collect();
     let reply = match args.as_slice() {
@@ -114,7 +129,7 @@ pub fn prepare(
         ["item", id, "--items", items, mode @ ..] if mode.is_empty() || *mode == ["--async"] => {
             require_item_id(id)?;
             require_human(actor_class)?;
-            let bundle = item_bundle(id, items)?;
+            let bundle = item_bundle(id, items, now)?;
             if dry_run {
                 preview_bundle(state, &config, &bundle)?
             } else {
@@ -129,6 +144,9 @@ pub fn prepare(
                     Invocation::Queue(pending)
                 });
             }
+        }
+        ["daily", args @ ..] => {
+            return prepare_daily(state, config, args, actor_class, dry_run, now)
         }
         ["for", id] => for_item(state, id)?,
         ["list"] => list(state, None)?,
@@ -185,10 +203,57 @@ fn status(state: &Path, config: &Config) -> Result<Reply, Refusal> {
 }
 
 #[derive(Deserialize)]
-struct SentinelItem {
+pub(crate) struct SentinelItem {
     #[serde(flatten)]
-    item: Item,
-    feedback: Option<Feedback>,
+    pub(crate) item: Item,
+    pub(crate) feedback: Option<Feedback>,
+}
+
+impl SentinelItem {
+    fn add(&self, builder: &mut Builder) {
+        builder.item(RawItem::from_sentinel(&self.item, None));
+        if let Some(feedback) = self.feedback {
+            builder.verdict(&self.item.id, feedback, self.item.last_seen);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ItemInput {
+    Relayed {
+        result: ItemSet,
+        machine: Option<Machine>,
+    },
+    Direct(ItemSet),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ItemSet {
+    List(Vec<SentinelItem>),
+    WithMachine {
+        items: Vec<SentinelItem>,
+        machine: Option<Machine>,
+    },
+}
+
+fn sentinel_items(input: &str) -> Result<(Vec<SentinelItem>, Option<Machine>), Refusal> {
+    let (set, outer_machine) = match parse(input, "expected a JSON list of sentinel items")? {
+        ItemInput::Relayed { result, machine } => (result, machine),
+        ItemInput::Direct(set) => (set, None),
+    };
+    Ok(match set {
+        ItemSet::List(items) => (items, outer_machine),
+        ItemSet::WithMachine { items, machine } => (items, machine.or(outer_machine)),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SentInput {
+    Relayed { result: Vec<Record> },
+    Direct(Vec<Record>),
 }
 
 fn parse<T: DeserializeOwned>(input: &str, message: &str) -> Result<T, Refusal> {
@@ -214,11 +279,8 @@ fn bundle_build(
             "expected a machine readings JSON object",
         )?);
     }
-    for SentinelItem { item, feedback } in items {
-        builder.item(RawItem::from_sentinel(&item, None));
-        if let Some(feedback) = feedback {
-            builder.verdict(&item.id, feedback, item.last_seen);
-        }
+    for entry in items {
+        entry.add(&mut builder);
     }
     save_bundle(state, &builder.build(now_ms()), dry_run)
 }
@@ -275,19 +337,133 @@ fn check_args(bytes: usize) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn item_bundle(id: &str, input: &str) -> Result<Bundle, Refusal> {
+fn item_bundle(id: &str, input: &str, now: u64) -> Result<Bundle, Refusal> {
     check_args(id.len() + input.len())?;
-    let items: Vec<SentinelItem> = parse(input, "expected a JSON list of sentinel items")?;
+    let (items, _) = sentinel_items(input)?;
     let selected = items
         .into_iter()
         .find(|entry| entry.item.id == id && entry.item.key.id() == id)
         .ok_or_else(|| Refusal::denied("no such item in the items you passed"))?;
     let mut builder = Builder::new();
-    builder.item(RawItem::from_sentinel(&selected.item, None));
-    if let Some(feedback) = selected.feedback {
-        builder.verdict(id, feedback, selected.item.last_seen);
+    selected.add(&mut builder);
+    Ok(builder.build(now))
+}
+
+fn prepare_daily(
+    state: &Path,
+    config: Config,
+    args: &[&str],
+    actor_class: &str,
+    dry_run: bool,
+    now: u64,
+) -> Result<Invocation, Refusal> {
+    check_args(args.iter().map(|arg| arg.len()).sum())?;
+    let mut items = None;
+    let mut sent = None;
+    let mut since = None;
+    let mut flags = args.chunks_exact(2);
+    for flag in &mut flags {
+        let target = match flag[0] {
+            "--items" => &mut items,
+            "--sent" => &mut sent,
+            "--since" => &mut since,
+            _ => return Err(Refusal::usage(HELP.trim_end())),
+        };
+        if target.replace(flag[1]).is_some() {
+            return Err(Refusal::usage("daily options may only be given once"));
+        }
     }
-    Ok(builder.build(now_ms()))
+    if !flags.remainder().is_empty() {
+        return Err(Refusal::usage(HELP.trim_end()));
+    }
+    let items = items.ok_or_else(|| Refusal::usage("daily needs --items ITEMS_JSON"))?;
+    let since = daily::hours(since.unwrap_or("24h"))
+        .ok_or_else(|| Refusal::usage("--since needs a duration from 1h to 30d"))?;
+    let (items, machine) = sentinel_items(items)?;
+    let sent = match sent {
+        None => Vec::new(),
+        Some(input) => match parse(input, "expected a JSON list of sent sentinel records")? {
+            SentInput::Relayed { result } | SentInput::Direct(result) => result,
+        },
+    };
+    let digest = Digest::new(&items, &sent, machine.clone(), now, since);
+    let reply = Reply {
+        text: digest.render(),
+        data: json!(digest),
+    };
+    if !config.provider.enabled || dry_run {
+        return Ok(Invocation::Answer(reply));
+    }
+    require_human(actor_class)?;
+    let mut builder = Builder::new();
+    if let Some(machine) = machine {
+        builder.machine(machine);
+    }
+    for entry in items.iter().filter(|entry| entry.feedback.is_none()) {
+        entry.add(&mut builder);
+    }
+    let pending = PendingRun {
+        state: state.into(),
+        config,
+        bundle: builder.build(now),
+    };
+    match pending.store() {
+        Ok(run) => Ok(Invocation::Daily(DailyRun { reply, run })),
+        Err(error) => Ok(Invocation::Answer(without_suggestion(
+            reply,
+            "unavailable",
+            &error.message,
+        ))),
+    }
+}
+
+pub struct DailyRun {
+    reply: Reply,
+    run: Run,
+}
+
+impl DailyRun {
+    pub async fn execute(mut self) -> Reply {
+        let result = match self.run.foreground_outcome().await {
+            Ok(Outcome::Stored(record)) => Ok(record),
+            Ok(Outcome::Skipped(SkipReason::AlreadyExplained, Some(id))) => {
+                explanation_record(&self.run.state, &id)
+                    .map_err(|error| ("unavailable", error.message))
+            }
+            Ok(Outcome::Skipped(reason, _)) => {
+                let message = match reason {
+                    SkipReason::Disabled => "explanations are off".into(),
+                    SkipReason::EmptyBundle => "the evidence bundle has no items".into(),
+                    SkipReason::AlreadyExplained => {
+                        "the stored explanation id is unavailable".into()
+                    }
+                    SkipReason::Denied(error) => error.to_string(),
+                };
+                Err((reason.label(), message))
+            }
+            Ok(Outcome::Rejected(error)) => Err((error.code(), error.to_string())),
+            Ok(Outcome::Failed(error)) => Err(("failed", error.to_string())),
+            Err(error) => Err(("unavailable", error.message)),
+        };
+        match result {
+            Ok(record) => {
+                self.reply.text.push('\n');
+                self.reply.text.push_str(&format_explanation(&record));
+                self.reply.data["model_suggestion"] = json!({
+                    "label": LABEL, "explanation_id": record.explanation_id,
+                    "bundle_id": record.bundle_id, "answer": record.answer,
+                });
+                self.reply
+            }
+            Err((reason, message)) => without_suggestion(self.reply, reason, &message),
+        }
+    }
+}
+
+fn without_suggestion(mut reply: Reply, reason: &str, message: &str) -> Reply {
+    writeln!(reply.text, "\nModel suggestion unavailable: {message}.").expect("write to string");
+    reply.data["model_skip"] = json!({"reason": reason, "message": message});
+    reply
 }
 
 fn bundle_add(state: &Path, input: &str, dry_run: bool) -> Result<Reply, Refusal> {
@@ -448,12 +624,16 @@ impl Drop for InFlight<'_> {
 
 impl Run {
     pub async fn execute(self) -> Result<Reply, Refusal> {
+        self.reply(self.foreground_outcome().await?)
+    }
+
+    async fn foreground_outcome(&self) -> Result<Outcome, Refusal> {
         // Keep two concurrent requests from both spending on the same bundle.
         static ACTIVE_RUN: Mutex<()> = Mutex::const_new(());
         let _guard = ACTIVE_RUN
             .try_lock()
             .map_err(|_| Refusal::denied("an explanation is already in progress"))?;
-        self.reply(self.outcome().await?)
+        self.outcome().await
     }
 
     pub(crate) async fn outcome(&self) -> Result<Outcome, Refusal> {
@@ -532,14 +712,17 @@ fn explanation_reply(record: &Explanation) -> Reply {
     }
 }
 
-fn show(state: &Path, id: &str) -> Result<Reply, Refusal> {
+fn explanation_record(state: &Path, id: &str) -> Result<Explanation, Refusal> {
     require_explanation_id(id)?;
-    let record = ExplanationStore::open(state)?
+    ExplanationStore::open(state)?
         .list()?
         .into_iter()
         .find(|record| record.explanation_id == id)
-        .ok_or_else(|| Refusal::denied("the explanation id is not in the journal"))?;
-    Ok(explanation_reply(&record))
+        .ok_or_else(|| Refusal::denied("the explanation id is not in the journal"))
+}
+
+fn show(state: &Path, id: &str) -> Result<Reply, Refusal> {
+    Ok(explanation_reply(&explanation_record(state, id)?))
 }
 
 fn for_item(state: &Path, id: &str) -> Result<Reply, Refusal> {
@@ -668,5 +851,67 @@ mod tests {
         assert!(text.contains("Summary: Low disk space\n"));
         assert!(text.contains("Next check: Check disk usage.\n"));
         assert!(text.contains("Evidence ids: disk:1\n"));
+    }
+
+    #[test]
+    fn daily_is_byte_stable_with_an_injected_clock_and_filters_the_window() {
+        let args = [
+            "daily",
+            "--items",
+            include_str!("../tests/fixtures/daily-items.json"),
+            "--sent",
+            include_str!("../tests/fixtures/daily-sent.json"),
+            "--since",
+            "24h",
+        ]
+        .map(str::to_owned);
+        let clock = 200_000_000;
+        let run = || match prepare_at(
+            Path::new("unused"),
+            Config::default(),
+            &args,
+            "human",
+            false,
+            clock,
+        ) {
+            Ok(Invocation::Answer(reply)) => reply,
+            Err(error) => panic!("{}", error.message),
+            _ => panic!("expected an immediate digest"),
+        };
+        let first = run();
+        let second = run();
+        let expected = include_str!("../tests/fixtures/daily-expected.json");
+        let expected = serde_json::from_str::<Value>(expected).unwrap();
+        assert_eq!(first.data, expected);
+        assert_eq!(
+            first.text,
+            include_str!("../tests/fixtures/daily-expected.txt")
+        );
+        assert_eq!(
+            serde_json::to_vec(&first.data).unwrap(),
+            serde_json::to_vec(&second.data).unwrap()
+        );
+        assert_eq!(first.text.as_bytes(), second.text.as_bytes());
+    }
+
+    #[test]
+    fn three_hundred_kib_of_arguments_are_refused() {
+        let huge = " ".repeat(300 * 1024);
+        for args in [
+            &["item", "disk:1", "--items", &huge][..],
+            &["daily", "--items", &huge][..],
+        ] {
+            let argv: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let result = prepare(
+                Path::new("unused"),
+                Config::default(),
+                &argv,
+                "human",
+                false,
+            );
+            assert!(
+                matches!(result, Err(Refusal { code: 2, message }) if message.contains("200 KiB"))
+            );
+        }
     }
 }

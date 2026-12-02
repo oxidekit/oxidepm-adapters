@@ -1,0 +1,150 @@
+{
+  "items": [
+    {
+      "id": "crash_loop:2",
+      "kind": "crash_loop",
+      "subject": 2,
+      "severity": "critical",
+      "feedback": null,
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "label": "operator-only label",
+      "value": 9,
+      "evidence_ids": [
+        "probe:1"
+      ]
+    },
+    {
+      "id": "stuck:2",
+      "kind": "stuck",
+      "subject": 2,
+      "severity": "warning",
+      "feedback": null,
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "label": "operator-only label",
+      "value": 9,
+      "evidence_ids": [
+        "probe:1"
+      ]
+    },
+    {
+      "id": "crash_loop:3",
+      "kind": "crash_loop",
+      "subject": 3,
+      "severity": "critical",
+      "feedback": null,
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "label": "operator-only label",
+      "value": 9,
+      "evidence_ids": [
+        "probe:1"
+      ]
+    },
+    {
+      "id": "stuck:4",
+      "kind": "stuck",
+      "subject": 4,
+      "severity": "warning",
+      "feedback": null,
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "label": "operator-only label",
+      "value": 9,
+      "evidence_ids": [
+        "probe:1"
+      ]
+    },
+    {
+      "id": "stuck:5",
+      "kind": "stuck",
+      "subject": 5,
+      "severity": "warning",
+      "feedback": null,
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "label": "operator-only label",
+      "value": 9,
+      "evidence_ids": [
+        "probe:1"
+      ]
+    },
+    {
+      "id": "stuck:6",
+      "kind": "stuck",
+      "subject": 6,
+      "severity": "warning",
+      "feedback": null,
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "label": "operator-only label",
+      "value": 9,
+      "evidence_ids": [
+        "probe:1"
+      ]
+    },
+    {
+      "id": "stuck:7",
+      "kind": "stuck",
+      "subject": 7,
+      "severity": "warning",
+      "feedback": null,
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "label": "operator-only label",
+      "value": 9,
+      "evidence_ids": [
+        "probe:1"
+      ]
+    },
+    {
+      "id": "stuck:8",
+      "kind": "stuck",
+      "subject": 8,
+      "severity": "warning",
+      "feedback": "wrong",
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "label": "operator-only label",
+      "value": 9,
+      "evidence_ids": [
+        "probe:1"
+      ]
+    },
+    {
+      "id": "stuck:9",
+      "kind": "stuck",
+      "subject": 9,
+      "severity": "warning",
+      "feedback": "resolved",
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "label": "operator-only label",
+      "value": 9,
+      "evidence_ids": [
+        "probe:1"
+      ]
+    },
+    {
+      "id": "load:host",
+      "kind": "load",
+      "subject": "host",
+      "severity": "warning",
+      "feedback": null,
+      "first_seen": 1000,
+      "last_seen": 2000,
+      "label": "operator-only label",
+      "value": 9,
+      "evidence_ids": [
+        "probe:1"
+      ]
+    }
+  ],
+  "machine": {
+    "load_centi": 420,
+    "mem_used_pct": 58,
+    "swap_used_pct": null,
+    "disk_free_mib": 700
+  }
+}

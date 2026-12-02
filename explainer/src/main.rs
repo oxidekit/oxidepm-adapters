@@ -1,6 +1,7 @@
 //! Resident explainer entry point.
 
 mod background;
+mod daily;
 mod verbs;
 
 use std::path::PathBuf;
@@ -59,6 +60,7 @@ impl Service for ExplainerService {
         let reply = match tokio::task::spawn_blocking(move || self.prepare(&call)).await {
             Ok(Ok(verbs::Invocation::Answer(reply))) => Ok(reply),
             Ok(Ok(verbs::Invocation::Run(run))) => run.execute().await,
+            Ok(Ok(verbs::Invocation::Daily(daily))) => Ok(daily.execute().await),
             Ok(Ok(verbs::Invocation::Queue(_))) => {
                 unreachable!("the service handles queue requests during preparation")
             }

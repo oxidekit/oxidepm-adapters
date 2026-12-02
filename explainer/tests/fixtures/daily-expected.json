@@ -1,0 +1,52 @@
+{
+  "by_kind": {
+    "crash_loop": 2,
+    "load": 1,
+    "stuck": 7
+  },
+  "by_severity": {
+    "critical": 2,
+    "warning": 8
+  },
+  "feedback": {
+    "open": 8,
+    "resolved": 1,
+    "wrong": 1
+  },
+  "generated_at": 200000000,
+  "label": "computed from sentinel data, no model",
+  "machine": {
+    "disk_free_mib": 700,
+    "load_centi": 420,
+    "mem_used_pct": 58,
+    "swap_used_pct": null
+  },
+  "since_hours": 24,
+  "top_apps": [
+    {
+      "app": "app:2",
+      "open": 2
+    },
+    {
+      "app": "app:3",
+      "open": 1
+    },
+    {
+      "app": "app:4",
+      "open": 1
+    },
+    {
+      "app": "app:5",
+      "open": 1
+    },
+    {
+      "app": "app:6",
+      "open": 1
+    }
+  ],
+  "transitions": {
+    "new": 1,
+    "resolved": 1,
+    "worsening": 1
+  }
+}

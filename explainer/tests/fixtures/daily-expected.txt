@@ -1,0 +1,10 @@
+Daily digest
+computed from sentinel data, no model
+Generated at 200000000 ms since the Unix epoch
+Sentinel transitions in the past 24 h
+Severity: critical 2, warning 8
+Kinds: crash_loop 2, load 1, stuck 7
+Items: open 8, resolved 1, wrong 1
+Transitions: new 1, resolved 1, worsening 1
+Apps with the most open items: app:2 2, app:3 1, app:4 1, app:5 1, app:6 1
+Machine: load (hundredths) 420, memory used (%) 58, disk free (MiB) 700
