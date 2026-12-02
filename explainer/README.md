@@ -122,7 +122,8 @@ write to it. Files are written with an atomic rename. The newest 128 bundles are
 A reader gets a bundle only through `BundleStore::read`, which accepts only ids of the exact
 bundle form, refuses links, bounds the bytes read, checks the manifest checksum, rejects unknown
 fields and validates the whole bundle again, including that the id matches the content.
-Validation does not trust the writer.
+Validation does not trust the writer. Original mount IDs are kept in separate,
+owner-only state for the feedback command to print.
 
 ## Building from sentinel
 
@@ -139,6 +140,43 @@ The command prints the stored bundle id. Use `oxidepm explain bundle add BUNDLE_
 an existing bundle whose id matches its content. `oxidepm explain bundles` lists stored ids.
 Use `oxidepm explain run BUNDLE_ID --dry-run` to preview the request body size and destination.
 A preview makes zero calls and spends zero budget.
+
+## Using explanations
+
+Pass the Sentinel items you want Explainer to use, then ask for a suggestion about one item.
+
+```sh
+items=$(oxidepm sentinel items --json | jq -c '.result')
+oxidepm explain item crash_loop:7 --items "$items"
+oxidepm explain for crash_loop:7
+```
+
+Add `--async` to `explain item` to return the bundle id as soon as the job is queued.
+The service runs up to four background jobs at once and refuses extra jobs with
+`busy, try again`. Jobs use the settings in effect when queued and have a deadline of
+the provider timeout plus five seconds. A service shutdown drops unfinished jobs and
+their budget reservations still count. Dry runs make no model calls and queue no jobs.
+The [follow-up script](../examples/explainer/follow-up.sh) can run from a timer to ask
+about open critical items. The explainer never touches alerts.
+
+Explanations are suggestions for a person to check. They carry the label
+“Model suggestion, unverified.” Use `explain wrong` to record that a suggestion was
+wrong. It prints the Sentinel commands you can run separately to mark the associated
+items. Mount IDs that were hashed in earlier or imported bundles may be unavailable.
+
+```sh
+oxidepm explain wrong EXPLANATION_ID
+```
+
+The daily digest counts Sentinel items, feedback and recent transitions even when
+the model is off. Use `--since` to set the transition window from `1h` to `30d`. The
+default is `24h`. An enabled provider may also attach a suggestion about the open
+items, within the same budget. Keep the combined arguments under the daemon’s 128 KiB relay limit.
+
+```sh
+sent=$(oxidepm sentinel sent --json | jq -c '.result')
+oxidepm explain daily --items "$items" --sent "$sent" --since 24h
+```
 
 ## What it can not do
 
@@ -168,5 +206,5 @@ accepted, the provider errors and the reasons for skipping.
 A call is counted before it is made, under a file lock, so two processes cannot pass the cap
 together. The real usage replaces the estimate when the server reports it. The same set of
 items is explained at most once per cooldown. An explanation is kept per bundle id, so asking
-again for the same bundle costs nothing. A bundle with no items is never sent. Only one model
-run may be in progress at a time.
+again for the same bundle costs nothing. A bundle with no items is never sent. Only one synchronous
+model run may be in progress at a time.
