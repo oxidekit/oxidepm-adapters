@@ -2,6 +2,8 @@
 //! name server or an external host.
 #![allow(dead_code)]
 
+pub mod service;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};

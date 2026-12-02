@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_explainer::{
@@ -11,6 +13,8 @@ use oxidepm_adapter_sentinel::delta::{Feedback, Item};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
+
+const MAX_ARGS: usize = 200 * 1024;
 
 const HELP: &str = "Usage: oxidepm explain COMMAND [ARGUMENTS]\n\
     status\n\
@@ -69,6 +73,7 @@ impl From<ConfigError> for Refusal {
 pub enum Invocation {
     Answer(Reply),
     Run(Run),
+    Queue(PendingRun),
 }
 
 pub fn prepare(
@@ -94,11 +99,7 @@ pub fn prepare(
         ["bundles", "--after", id] => bundles(state, Some(id))?,
         ["run", id] => {
             require_bundle_id(id)?;
-            if actor_class != "human" {
-                return Err(Refusal::denied(
-                    "only a human actor may request an explanation",
-                ));
-            }
+            require_human(actor_class)?;
             if dry_run {
                 preview(state, &config, id)?
             } else {
@@ -107,6 +108,25 @@ pub fn prepare(
                     config,
                     id: (*id).into(),
                 }));
+            }
+        }
+        ["item", id, "--items", items, mode @ ..] if mode.is_empty() || *mode == ["--async"] => {
+            require_item_id(id)?;
+            require_human(actor_class)?;
+            let bundle = item_bundle(id, items)?;
+            if dry_run {
+                preview_bundle(state, &config, &bundle)?
+            } else {
+                let pending = PendingRun {
+                    state: state.into(),
+                    config,
+                    bundle,
+                };
+                return Ok(if mode.is_empty() {
+                    Invocation::Run(pending.store()?)
+                } else {
+                    Invocation::Queue(pending)
+                });
             }
         }
         ["list"] => list(state, None)?,
@@ -201,6 +221,73 @@ fn bundle_build(
     save_bundle(state, &builder.build(now_ms()), dry_run)
 }
 
+fn require_human(actor_class: &str) -> Result<(), Refusal> {
+    if actor_class != "human" {
+        return Err(Refusal::denied(
+            "only a human actor may request an explanation",
+        ));
+    }
+    Ok(())
+}
+
+fn require_item_id(id: &str) -> Result<(), Refusal> {
+    if !is_item_id(id) {
+        return Err(Refusal::usage("expected a sentinel item id"));
+    }
+    Ok(())
+}
+
+fn is_item_id(id: &str) -> bool {
+    let token = |value: &str| {
+        !value.is_empty()
+            && value.len() <= oxidepm_adapter_explainer::MAX_TOKEN
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    if let Some(path) = id
+        .strip_prefix("disk:")
+        .filter(|path| path.starts_with('/'))
+    {
+        return path.len() < 4096 && !path.chars().any(char::is_control);
+    }
+    let Some((kind, subject)) = id.rsplit_once(':') else {
+        return false;
+    };
+    if let Some(name) = kind.strip_prefix("log_pattern:") {
+        return (1..=48).contains(&name.len())
+            && name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+            })
+            && subject
+                .parse::<u32>()
+                .is_ok_and(|number| number.to_string() == subject);
+    }
+    token(kind) && token(subject)
+}
+
+fn check_args(bytes: usize) -> Result<(), Refusal> {
+    if bytes > MAX_ARGS {
+        return Err(Refusal::usage("the arguments exceed 200 KiB"));
+    }
+    Ok(())
+}
+
+fn item_bundle(id: &str, input: &str) -> Result<Bundle, Refusal> {
+    check_args(id.len() + input.len())?;
+    let items: Vec<SentinelItem> = parse(input, "expected a JSON list of sentinel items")?;
+    let selected = items
+        .into_iter()
+        .find(|entry| entry.item.id == id && entry.item.key.id() == id)
+        .ok_or_else(|| Refusal::denied("no such item in the items you passed"))?;
+    let mut builder = Builder::new();
+    builder.item(RawItem::from_sentinel(&selected.item, None));
+    if let Some(feedback) = selected.feedback {
+        builder.verdict(id, feedback, selected.item.last_seen);
+    }
+    Ok(builder.build(now_ms()))
+}
+
 fn bundle_add(state: &Path, input: &str, dry_run: bool) -> Result<Reply, Refusal> {
     let bundle = parse(input, "expected evidence bundle JSON")?;
     save_bundle(state, &bundle, dry_run)
@@ -283,12 +370,20 @@ fn preview(state: &Path, config: &Config, id: &str) -> Result<Reply, Refusal> {
         return Err(Refusal::denied("explanations are off"));
     }
     let bundle = BundleStore::open(state)?.read(id)?;
+    preview_bundle(state, config, &bundle)
+}
+
+fn preview_bundle(state: &Path, config: &Config, bundle: &Bundle) -> Result<Reply, Refusal> {
+    if !config.provider.enabled {
+        return Err(Refusal::denied("explanations are off"));
+    }
+    let id = &bundle.bundle_id;
     let endpoint = endpoint_address(&config.endpoint()?);
     let already_explained = ExplanationStore::open(state)?.find(id)?.is_some();
     let bytes = if bundle.items.is_empty() || already_explained {
         0
     } else {
-        let request = build_request(&bundle, config.provider.max_output_tokens, config.timeout());
+        let request = build_request(bundle, config.provider.max_output_tokens, config.timeout());
         ChatClient::request_body(&config.provider.model, &request)
             .to_string()
             .len()
@@ -299,10 +394,54 @@ fn preview(state: &Path, config: &Config, id: &str) -> Result<Reply, Refusal> {
     })
 }
 
-pub struct Run {
+pub struct PendingRun {
     state: PathBuf,
     config: Config,
-    id: String,
+    bundle: Bundle,
+}
+
+impl PendingRun {
+    pub(crate) fn store(self) -> Result<Run, Refusal> {
+        let id = BundleStore::open(&self.state)?.write_for_explanation(&self.bundle)?;
+        Ok(Run {
+            state: self.state,
+            config: self.config,
+            id,
+        })
+    }
+}
+
+pub struct Run {
+    pub(crate) state: PathBuf,
+    pub(crate) config: Config,
+    pub(crate) id: String,
+}
+
+static ACTIVE_BUNDLES: LazyLock<StdMutex<HashSet<String>>> =
+    LazyLock::new(|| StdMutex::new(HashSet::new()));
+
+struct InFlight<'a>(&'a str);
+
+impl<'a> InFlight<'a> {
+    fn enter(bundle: &'a str) -> Result<Self, Refusal> {
+        if !ACTIVE_BUNDLES
+            .lock()
+            .expect("active bundle lock")
+            .insert(bundle.into())
+        {
+            return Err(Refusal::denied("an explanation is already in progress"));
+        }
+        Ok(Self(bundle))
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        ACTIVE_BUNDLES
+            .lock()
+            .expect("active bundle lock")
+            .remove(self.0);
+    }
 }
 
 impl Run {
@@ -312,11 +451,16 @@ impl Run {
         let _guard = ACTIVE_RUN
             .try_lock()
             .map_err(|_| Refusal::denied("an explanation is already in progress"))?;
+        self.reply(self.outcome().await?)
+    }
+
+    pub(crate) async fn outcome(&self) -> Result<Outcome, Refusal> {
+        let _guard = InFlight::enter(&self.id)?;
         let bundles = BundleStore::open(&self.state)?;
         let store = ExplanationStore::open(&self.state)?;
         let config = &self.config;
         let now = now_ms();
-        let outcome = if config.provider.enabled {
+        Ok(if config.provider.enabled {
             let client = ChatClient::new(
                 &config.endpoint()?,
                 &config.provider.model,
@@ -334,7 +478,10 @@ impl Run {
                 &self.id,
             )
             .await
-        };
+        })
+    }
+
+    fn reply(&self, outcome: Outcome) -> Result<Reply, Refusal> {
         match outcome {
             Outcome::Stored(record) => Ok(explanation_reply(&record)),
             Outcome::Skipped(SkipReason::AlreadyExplained, Some(id)) => show(&self.state, &id),

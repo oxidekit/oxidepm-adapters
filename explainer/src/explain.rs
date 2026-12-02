@@ -207,6 +207,7 @@ pub struct Stats {
     pub rejected: BTreeMap<String, u64>,
     pub provider_errors: BTreeMap<String, u64>,
     pub skipped: BTreeMap<String, u64>,
+    pub background_errors: BTreeMap<String, u64>,
 }
 
 impl Stats {
@@ -216,6 +217,15 @@ impl Stats {
             .flatten()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
+    }
+
+    pub fn record_background_error(state: &Path, reason: &str) {
+        Self::update(state, |stats| {
+            *stats
+                .background_errors
+                .entry(reason.to_owned())
+                .or_default() += 1;
+        });
     }
 
     fn update(state: &Path, change: impl FnOnce(&mut Stats)) {

@@ -1,5 +1,6 @@
 //! Resident explainer entry point.
 
+mod background;
 mod verbs;
 
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use serde_json::json;
 struct ExplainerService {
     state: PathBuf,
     config: Mutex<Config>,
+    background: background::Background,
 }
 
 impl ExplainerService {
@@ -32,13 +34,20 @@ impl ExplainerService {
             *loaded = Config::load(&self.state)?;
             loaded.clone()
         };
-        verbs::prepare(
+        let invocation = verbs::prepare(
             &self.state,
             config,
             &call.argv,
             &call.actor.class,
             call.dry_run,
-        )
+        )?;
+        match invocation {
+            verbs::Invocation::Queue(pending) => self
+                .background
+                .queue(pending)
+                .map(verbs::Invocation::Answer),
+            invocation => Ok(invocation),
+        }
     }
 }
 
@@ -50,6 +59,9 @@ impl Service for ExplainerService {
         let reply = match tokio::task::spawn_blocking(move || self.prepare(&call)).await {
             Ok(Ok(verbs::Invocation::Answer(reply))) => Ok(reply),
             Ok(Ok(verbs::Invocation::Run(run))) => run.execute().await,
+            Ok(Ok(verbs::Invocation::Queue(_))) => {
+                unreachable!("the service handles queue requests during preparation")
+            }
             Ok(Err(error)) => Err(error),
             Err(_) => Err(verbs::Refusal::denied(
                 "the explainer command could not finish",
@@ -73,7 +85,9 @@ impl Service for ExplainerService {
         }
     }
 
-    async fn shutdown(self: Arc<Self>) {}
+    async fn shutdown(self: Arc<Self>) {
+        self.background.shutdown().await;
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -81,7 +95,11 @@ async fn main() {
     let exit = run_with_host("explainer", env!("CARGO_PKG_VERSION"), |init, _| {
         let state = PathBuf::from(&init.paths.state);
         let config = Mutex::new(Config::load(&state).unwrap_or_default());
-        ExplainerService { state, config }
+        ExplainerService {
+            state,
+            config,
+            background: background::Background::new(),
+        }
     })
     .await;
     if let Exit::Refused(reason) = exit {

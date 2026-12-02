@@ -30,6 +30,8 @@ struct Entry {
     sha256: String,
     bytes: u64,
     created: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_id: Option<String>,
 }
 
 /// Writer and reader for the bundle directory. The directory is private to the owner.
@@ -56,10 +58,36 @@ impl BundleStore {
     /// Validate and write a bundle, then record its checksum. Old bundles beyond the
     /// retention limit are removed.
     pub fn write(&self, bundle: &Bundle) -> Result<(), Error> {
+        self.write_inner(bundle, None).map(|_| ())
+    }
+
+    /// Reuse a stored snapshot of the same evidence, even if the request time changed.
+    pub fn write_for_explanation(&self, bundle: &Bundle) -> Result<String, Error> {
+        let mut content = bundle.clone();
+        content.created = 0;
+        self.write_inner(bundle, Some(content.compute_id()))
+    }
+
+    fn write_inner(&self, bundle: &Bundle, content_id: Option<String>) -> Result<String, Error> {
         bundle.validate()?;
         let _lock = Lock::exclusive(&self.dir.join(LOCK))?;
         let bytes = bundle.to_bytes();
         let mut manifest = self.manifest()?;
+        if let Some(content_id) = &content_id {
+            if let Some(entry) = manifest
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| entry.content_id.as_ref() == Some(content_id))
+            {
+                let mut stored = self.read_entry(entry)?;
+                stored.created = 0;
+                if &stored.compute_id() != content_id {
+                    return Err(invalid("bundle content does not match the manifest"));
+                }
+                return Ok(entry.id.clone());
+            }
+        }
         self.put(&format!("{}.json", bundle.bundle_id), &bytes)?;
         manifest
             .entries
@@ -69,6 +97,7 @@ impl BundleStore {
             sha256: hex(&Sha256::digest(&bytes)),
             bytes: bytes.len() as u64,
             created: bundle.created,
+            content_id,
         });
         manifest
             .entries
@@ -84,7 +113,7 @@ impl BundleStore {
                 Err(err) => return Err(err.into()),
             }
         }
-        Ok(())
+        Ok(bundle.bundle_id.clone())
     }
 
     /// Ids in the manifest, oldest first.
