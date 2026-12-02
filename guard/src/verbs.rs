@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::path::Path;
@@ -16,9 +17,10 @@ use oxidepm_adapter_guard::ledger::leftovers::{self, ReclaimRow};
 use oxidepm_adapter_guard::ledger::{self, Report as LedgerReport};
 use oxidepm_adapter_guard::publish::{reason_token, PublicGate, PublicWaiter};
 use oxidepm_adapter_guard::space::{usage, Reports, SYSFS_ROOT};
+use oxidepm_adapter_guard::usage::{Percent, UsageStatus};
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::Output;
-use oxidepm_core::validate::check_tag;
+use oxidepm_core::validate::{check_app_name, check_tag};
 use serde_json::{json, Value};
 use tokio::{task, time};
 
@@ -29,6 +31,8 @@ const FORECAST_USAGE: &str = "       oxidepm guard ledger --forecast [--json]";
 const SPACE_USAGE: &str = "Usage: oxidepm guard space [--json] | space --discover";
 const HOLD_USAGE: &str =
     "Usage: oxidepm guard hold add TAG --reason REASON --until RFC3339 | list | lift TAG";
+const METER_USAGE: &str =
+    "Usage: oxidepm guard usage set LABEL=PERCENT [LABEL=PERCENT ...] | show [--json]";
 const GATE_USAGE: &str = "Usage: oxidepm guard gate acquire --project P --class C [--weight N] [--tag T]... [--lane L] [--label TEXT] [--log PATH] [--lease SECONDS] [--retry NAME] [--mutex KEY]\n       oxidepm guard gate release ID [--exit CODE [--conflict [--next-log PATH]]]\n       oxidepm guard gate renew ID --lease SECONDS\n       oxidepm guard gate cancel ID\n       oxidepm guard gate queue [--json]";
 const YIELD_USAGE: &str = "Usage: oxidepm guard yield start PROJECT --slots N [--until done|RFC3339]\n       oxidepm guard yield off [PROJECT]\n       oxidepm guard yield list";
 
@@ -47,6 +51,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 status["app_holds"] = json!(holds.app_holds);
                 status["hold_issues"] = json!(holds.hold_issues);
                 status["hold_sync_error"] = json!(holds.hold_sync_error);
+                status["usage"] = json!(public.usage);
                 status["public"] = json!(public);
                 out.stdout(format!("{status}\n"));
                 return InvokeResult {
@@ -155,6 +160,13 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                     Err(error) => refuse(out, error),
                 };
             }
+            ("guard", ["usage", args @ ..]) => match guard.usage_command(args, &call.actor, call.dry_run).await {
+                Ok((text, result)) => {
+                    out.stdout(text);
+                    return InvokeResult { exit_code: 0, result: Some(result) };
+                }
+                Err(error) => error,
+            },
             ("guard", ["space", args @ ..]) => match guard.space_command(args).await {
                 Ok((text, result)) => {
                     out.stdout(text);
@@ -162,7 +174,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 }
                 Err(error) => error,
             },
-            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant | space [--json|--discover] | yield start|off|list".to_string(),
+            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant | space [--json|--discover] | yield start|off|list | usage set|show".to_string(),
         };
     refuse(out, message)
 }
@@ -390,13 +402,102 @@ impl Guard {
     }
 
     fn active_holds(&self) -> Vec<HoldRule> {
-        self.store
-            .state
-            .lock()
-            .unwrap()
-            .active_holds(Utc::now())
-            .cloned()
-            .collect()
+        self.store.active_holds(Utc::now())
+    }
+
+    async fn usage_command(
+        &self,
+        args: &[&str],
+        actor: &ActorView,
+        dry_run: bool,
+    ) -> Result<(String, Value), String> {
+        match args {
+            ["show"] | ["show", "--json"] => {
+                let usage = self.store.usage_status(Utc::now());
+                let result = json!({ "usage": usage });
+                let text = if args == ["show", "--json"] {
+                    format!("{result}\n")
+                } else {
+                    usage_text(&usage)
+                };
+                Ok((text, result))
+            }
+            ["set", ..] if actor.class != "human" => {
+                Err("only a person may submit Guard usage readings".into())
+            }
+            ["set", first, rest @ ..] => {
+                let mut readings = BTreeMap::new();
+                for arg in std::iter::once(first).chain(rest) {
+                    let (label, percent) = arg.split_once('=').ok_or(METER_USAGE)?;
+                    check_app_name(label)
+                        .map_err(|error| format!("invalid usage label: {error}"))?;
+                    let percent: Percent = percent
+                        .parse()
+                        .map_err(|error| format!("{label}: {error}"))?;
+                    if readings.insert(label.to_owned(), percent).is_some() {
+                        return Err(format!("repeated usage meter {label:?}"));
+                    }
+                }
+                let mut text = if dry_run {
+                    "Would record usage readings:\n".to_owned()
+                } else {
+                    "Recorded usage readings:\n".to_owned()
+                };
+                for (label, percent) in &readings {
+                    let _ = writeln!(text, "{label} {percent}%");
+                }
+                let permit = if dry_run {
+                    None
+                } else {
+                    Some(self.wait_for_writer().await?)
+                };
+                let store = self.store.clone();
+                let change = task::spawn_blocking(move || {
+                    let _permit = permit;
+                    store.set_usage(readings, dry_run)
+                })
+                .await
+                .map_err(|error| format!("usage command stopped: {error}"))??;
+                if !dry_run {
+                    self.wake.notify_one();
+                    self.gate.wake.notify_one();
+                }
+                for event in &change.events {
+                    let _ = writeln!(text, "{} {}", event.label, event.level);
+                }
+                if dry_run {
+                    for rule in &change.holds {
+                        match change
+                            .previous_holds
+                            .iter()
+                            .find(|old| old.owner == rule.owner && old.tag == rule.tag)
+                        {
+                            Some(old) if old == rule => {}
+                            Some(_) => {
+                                let _ = write!(text, "Would renew {}", rule_line(rule));
+                            }
+                            None => {
+                                let _ = write!(text, "Would add {}", rule_line(rule));
+                            }
+                        }
+                    }
+                    for rule in &change.lifted {
+                        let _ = write!(text, "Would lift {}", rule_line(rule));
+                    }
+                }
+                Ok((
+                    text,
+                    json!({
+                        "usage": change.status,
+                        "new_events": change.events,
+                        "automatic_holds": change.holds,
+                        "lifted_holds": change.lifted,
+                        "dry_run": dry_run,
+                    }),
+                ))
+            }
+            _ => Err(METER_USAGE.into()),
+        }
     }
 
     async fn hold_command(
@@ -496,6 +597,24 @@ impl Guard {
         .map_err(|_| "Guard is still starting. Try again shortly.")?
         .map_err(|_| "Guard could not open its state for writing".into())
     }
+}
+
+fn usage_text(usage: &UsageStatus) -> String {
+    if usage.meters.is_empty() {
+        return "No usage meters configured.\n".into();
+    }
+    let mut text = String::new();
+    for (label, reading) in &usage.meters {
+        match (reading.percent, reading.age_seconds) {
+            (Some(percent), Some(age)) => {
+                let _ = writeln!(text, "{label} {percent}% ({age}s old, {})", reading.level);
+            }
+            _ => {
+                let _ = writeln!(text, "{label} no reading ({})", reading.level);
+            }
+        }
+    }
+    text
 }
 
 pub(crate) enum YieldCommand {

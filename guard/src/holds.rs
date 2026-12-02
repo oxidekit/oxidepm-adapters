@@ -18,6 +18,10 @@ pub struct HoldRule {
 }
 
 impl HoldRule {
+    pub fn is_usage_owned(&self) -> bool {
+        self.owner.class == "system" && self.owner.label.starts_with("usage:")
+    }
+
     pub fn validate(&self, now: DateTime<Utc>) -> io::Result<()> {
         if self.expires_at <= now {
             return Err(invalid("hold expiry must be in the future"));

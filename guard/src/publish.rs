@@ -20,6 +20,7 @@ use crate::holds::HoldRule;
 use crate::ledger::forecast::Forecast;
 use crate::sample::MetricValue;
 use crate::space::Reports;
+use crate::usage::UsageStatus;
 
 /// File name inside the state directory. A breaking change needs a new name.
 pub const FILE_NAME: &str = "status.v1.json";
@@ -52,6 +53,8 @@ pub struct PublicStatus {
     pub space: Option<Box<Reports>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paused_lanes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub usage: UsageStatus,
 }
 
 /// Slot numbers of one pool. `limit` is the number `guard gate` prints.
@@ -209,6 +212,7 @@ impl PublicStatus {
             forecast: status.forecast.clone(),
             space: (!status.space.is_empty()).then(|| Box::new(status.space.clone())),
             paused_lanes: status.paused_lanes.clone(),
+            usage: UsageStatus::default(),
             slots: status
                 .slots
                 .iter()
@@ -236,6 +240,11 @@ impl PublicStatus {
                 })
                 .collect(),
         }
+    }
+
+    pub fn with_usage(mut self, usage: UsageStatus) -> Self {
+        self.usage = usage;
+        self
     }
 
     pub fn with_gate(mut self, gate: PublicGate) -> Self {
@@ -267,10 +276,15 @@ impl PublicStatus {
         self
     }
 
-    /// True when everything except the write time matches.
+    /// Compare snapshots without counting elapsed time as a change.
     pub fn same_content(&self, other: &Self) -> bool {
         let mut other = other.clone();
         other.written_at = self.written_at;
+        for (label, meter) in &mut other.usage.meters {
+            if let Some(previous) = self.usage.meters.get(label) {
+                meter.age_seconds = previous.age_seconds;
+            }
+        }
         *self == other
     }
 }
@@ -414,6 +428,7 @@ mod tests {
             forecast: BTreeMap::new(),
             space: None,
             paused_lanes: BTreeMap::new(),
+            usage: UsageStatus::default(),
             slots: BTreeMap::from([(
                 "build".to_owned(),
                 PoolSlots {

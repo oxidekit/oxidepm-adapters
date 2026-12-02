@@ -208,9 +208,9 @@ impl GateService {
         let live = self.scheduler.lock().unwrap();
         let now = Utc::now();
         let machine = self.machine.borrow();
-        let state = self.store.state.lock().unwrap();
-        let holds = state.active_holds(now).cloned().collect::<Vec<_>>();
+        let (holds, usage) = self.store.rules_and_usage(now);
         PublicStatus::new(&machine.status, &holds, self.interval_seconds, now)
+            .with_usage(usage)
             .with_gate(PublicGate::new(live.gate.snapshot(), now))
             .with_yields(live.active_yields(now).active())
     }
@@ -238,14 +238,7 @@ impl GateService {
             (live.yields.clone(), expired)
         };
         let project_caps = yields.project_caps();
-        let holds: Vec<_> = self
-            .store
-            .state
-            .lock()
-            .unwrap()
-            .active_holds(now)
-            .cloned()
-            .collect();
+        let (holds, usage) = self.store.rules_and_usage(now);
         let hold_reason = |ticket: &Ticket| {
             holds
                 .iter()
@@ -297,6 +290,7 @@ impl GateService {
         }
         let published = if fresh {
             let public = PublicStatus::new(&machine.status, &holds, self.interval_seconds, now)
+                .with_usage(usage)
                 .with_gate(PublicGate::new(live.gate.snapshot(), now))
                 .with_yields(yields.active());
             let mut publisher = self.publisher.lock().unwrap();

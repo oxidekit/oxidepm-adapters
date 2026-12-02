@@ -169,6 +169,37 @@ impl State {
         Ok(lifted)
     }
 
+    /// Reconcile the meter-owned rules without changing any other rule.
+    pub fn sync_usage_holds(
+        &mut self,
+        state_dir: &Path,
+        desired: &[HoldRule],
+        now: DateTime<Utc>,
+    ) -> io::Result<bool> {
+        for rule in desired {
+            rule.validate(now)?;
+            if !rule.is_usage_owned() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a usage hold rule",
+                ));
+            }
+        }
+        let existing = self
+            .holds
+            .active
+            .iter()
+            .filter(|rule| rule.is_usage_owned());
+        if existing.eq(desired) {
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        next.holds.active.retain(|rule| !rule.is_usage_owned());
+        next.holds.active.extend_from_slice(desired);
+        self.commit(state_dir, next)?;
+        Ok(true)
+    }
+
     pub fn app_holds(&self) -> &BTreeMap<u32, AppHold> {
         &self.holds.apps
     }

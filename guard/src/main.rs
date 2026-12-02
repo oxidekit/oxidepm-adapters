@@ -1,5 +1,6 @@
 mod admission;
 mod gate_service;
+mod usage_service;
 mod verbs;
 
 use std::fs::File;
@@ -27,6 +28,7 @@ use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
 use tokio::sync::{mpsc as async_mpsc, watch, Notify};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, MissedTickBehavior};
+use usage_service::{audit_usage, UsageService};
 
 struct SystemClock;
 
@@ -46,6 +48,7 @@ struct Monitor {
     scans: async_mpsc::UnboundedReceiver<LaneSample>,
     forecast: ForecastConfig,
     host: Host,
+    hold_wake: Arc<Notify>,
 }
 
 struct LaneSample {
@@ -158,6 +161,11 @@ impl Monitor {
         let crossings = self
             .evaluator
             .refresh_readings(&SystemClock, readings.as_ref());
+        match self.store.refresh_usage() {
+            Ok(true) => self.hold_wake.notify_one(),
+            Ok(false) => {}
+            Err(error) => eprintln!("guard: {error}"),
+        }
         let now = Utc::now();
         if self.status.borrow().sampled_at.is_none() {
             for (mount, free_bytes) in self.evaluator.fresh_disk_readings() {
@@ -235,6 +243,7 @@ struct Guard {
     monitor: Mutex<Option<JoinHandle<()>>>,
     monitor_stop: watch::Sender<bool>,
     admission: JoinHandle<()>,
+    usage_audit: JoinHandle<()>,
     ledger: watch::Receiver<LedgerReport>,
     ledger_roots: Vec<String>,
     protection: Arc<Protection>,
@@ -262,6 +271,7 @@ impl Service for Guard {
         self.ledger_stop.lock().unwrap().take();
         self.gate_timer.abort();
         self.admission.abort();
+        self.usage_audit.abort();
         self.monitor_stop.send_replace(true);
         let monitor = self.monitor.lock().unwrap().take();
         if let Some(monitor) = monitor {
@@ -298,9 +308,14 @@ async fn main() {
         let ledger_period = Duration::from_secs(u64::from(ledger_config.tick_seconds));
         let evaluator = Evaluator::new(&config, state.snapshot(), &SystemClock)
             .unwrap_or_else(|error| refuse(error));
+        let (notes, usage_notes) = async_mpsc::unbounded_channel();
+        let usage = UsageService::new(std::mem::take(&mut config.usage), state_dir, notes)
+            .unwrap_or_else(|error| refuse(error));
+        let usage_audit = tokio::spawn(audit_usage(host.clone(), usage_notes));
         let store = Store {
             dir: state_dir.to_owned(),
             state: Arc::new(Mutex::new(state)),
+            usage: Arc::new(usage),
         };
         let (sender, status) = watch::channel(Arc::new(Machine {
             status: evaluator.status(),
@@ -319,6 +334,7 @@ async fn main() {
         let (scan_sender, scans) = async_mpsc::unbounded_channel();
         let (monitor_stop, stop) = watch::channel(false);
         let space = Arc::new(SpaceSampler::new(&config));
+        let wake = Arc::new(Notify::new());
         let monitor = Monitor {
             space: space.clone(),
             sampler: ProcSampler::new(std::mem::take(&mut config.mounts)),
@@ -329,11 +345,11 @@ async fn main() {
             scans,
             forecast: config.forecast,
             host: host.clone(),
+            hold_wake: wake.clone(),
         };
         let period = Duration::from_secs(u64::from(config.sample_interval_seconds));
         let hold_period = Duration::from_millis(u64::from(config.hold_sync_interval_ms));
         let (hold_status, holds) = watch::channel(HoldStatus::default());
-        let wake = Arc::new(Notify::new());
         let admission = Admission {
             host,
             store: store.clone(),
@@ -397,6 +413,7 @@ async fn main() {
             wake,
             monitor: Mutex::new(Some(tokio::spawn(monitor.run(period, stop)))),
             monitor_stop,
+            usage_audit,
             admission: tokio::spawn(async move {
                 match admission.acquire_state().await {
                     Ok(Some(lock)) => {
@@ -405,8 +422,15 @@ async fn main() {
                             eprintln!("guard: could not load gate.json: {error}");
                             return;
                         }
+                        if let Err(error) = admission.store.usage.reload(&admission.store.dir) {
+                            eprintln!("guard: {error}");
+                            return;
+                        }
+                        if let Err(error) = admission.store.refresh_usage() {
+                            eprintln!("guard: {error}");
+                        }
                         write_permit.send_replace(Some(Arc::new(lock)));
-                        admission.run(hold_period).await;
+                        admission.run(hold_period, gate).await;
                     }
                     Ok(None) => {}
                     Err(error) => eprintln!("guard: could not open state for writing: {error}"),

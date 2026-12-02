@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
 use tokio::time::{self, Instant, MissedTickBehavior};
 
+use crate::gate_service::GateService;
+use crate::usage_service::UsageService;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const RATE_LIMIT_DELAY: Duration = Duration::from_secs(12);
 const LEASE_LIMIT: TimeDelta = TimeDelta::hours(24);
@@ -23,6 +26,7 @@ const OTHER_OWNER: &str = "active hold belongs to another actor";
 pub struct Store {
     pub dir: PathBuf,
     pub state: Arc<Mutex<State>>,
+    pub(crate) usage: Arc<UsageService>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -138,15 +142,31 @@ impl Admission {
         }
     }
 
-    pub async fn run(self, interval: Duration) {
+    pub async fn run(self, interval: Duration, gate: Arc<GateService>) {
         let mut timer = time::interval(interval);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut view = HoldStatus::default();
         let mut retry_at = Instant::now();
+        let mut usage_error = None;
         loop {
             tokio::select! {
                 _ = timer.tick() => {},
                 _ = self.wake.notified() => {},
+            }
+            let error = match self.store.refresh_usage() {
+                Ok(changed) => {
+                    if changed {
+                        gate.wake.notify_one();
+                    }
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            if error != usage_error {
+                if let Some(error) = &error {
+                    eprintln!("guard: {error}");
+                }
+                usage_error = error;
             }
             if Instant::now() < retry_at {
                 continue;
@@ -170,16 +190,14 @@ impl Admission {
 
     async fn sync(&self, view: &mut HoldStatus) -> Result<(), String> {
         let now = Utc::now();
-        let (rules, tracked) = {
+        let tracked = {
             let mut state = self.store.state.lock().unwrap();
             state
                 .expire_holds(&self.store.dir, now)
                 .map_err(|err| err.to_string())?;
-            (
-                state.active_holds(now).cloned().collect::<Vec<_>>(),
-                state.app_holds().clone(),
-            )
+            state.app_holds().clone()
         };
+        let rules = self.store.active_holds(now);
         if rules.is_empty() && tracked.is_empty() && view.hold_issues.is_empty() {
             view.app_holds.clear();
             return Ok(());
