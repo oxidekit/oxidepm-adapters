@@ -10,8 +10,8 @@ on Linux.
 
 | Grant | Value | Used for |
 | --- | --- | --- |
-| fs read | the directory a command is run from, and the adapter state directory | hashing artifact files and resolving paths for `protect check` |
-| fs write | the adapter state directory and the directory a command is started from | the manifests, the protected paths list and their histories, and quarantine and restore |
+| fs read | the directory a command is run from, and the adapter state directory | hashing artifact files, checking run results and resolving paths for `protect check` |
+| fs write | the adapter state directory and the directory a command is started from | manifests, judgements, protected paths and their histories, and quarantine and restore |
 | network | none | the sandbox must enforce this |
 | spawn | none | the sandbox must enforce this |
 | host | read, opted-in apps only | ask for and use approval to remove a protection rule or apply a prune plan |
@@ -247,3 +247,79 @@ A runner writes a UTF-8 JSON file that follows
 | `notes` | Optional single line without control characters. |
 
 Omit optional fields whose values are unknown. Extra fields are refused.
+
+## Judge commands
+
+| Command | Result |
+| --- | --- |
+| `oxidepm artifacts judge RESULT.json --rules judge.toml [--root NAME] [--dry-run]` | Compare a run with its rules. Live invocations record the verdict. |
+| `oxidepm artifacts judge history [--suite S] [--after N]` | Check the chain and show up to 100 records in sequence order. Continue with the returned `next_after` when present. |
+| `oxidepm artifacts judge verify` | Check the record checksums, sequence, links and saved head. |
+
+Judging exits 0 for pass, 1 for fail, 5 for inconclusive and 2 for a usage error.
+Result and rules paths are relative to the working directory. The judge opens
+regular files beneath that directory and refuses symbolic links. Live
+invocations require a human actor. The daemon refuses the artifacts verb on
+the agent socket.
+
+Save the plain verdict JSON for another program with
+`oxidepm artifacts judge run-result.json --rules judge.toml > judge-result.json`.
+With the global `--json` flag, the verdict is under `result` in OxidePM's
+response envelope.
+
+The verdict has `verdict`, `reasons`, `proof_class`, `evidence_ids` and
+`judgement_sha256`. Each reason has a stable `code` and fixed `text`. A live
+verdict with a saved record gives its sequence in `evidence_ids` and its
+record checksum in `judgement_sha256`. Use that checksum in a ledger
+evidence object with `kind` set to `gate` and a reference such as
+`artifacts/judge/42`. Dry runs and verdicts without a saved record return
+an empty `evidence_ids` array and a null checksum.
+
+The journal is `judge/judgements.jsonl` in the adapter state directory.
+Each record includes the SHA-256 of the result JSON and rules TOML bytes that
+were read. A digest is null when the corresponding input could not be read
+within its size limit. Records use the parsed result suite or, when
+unavailable, the parsed rules suite. The suite is null when both inputs
+could not be parsed.
+
+## Judge rules
+
+The UTF-8 rules file is TOML and can be at most 16 KiB. Its decoded fields
+follow [the judge rules schema](schemas/judge-rules.schema.json). Set
+`suite` and `max_proof_class` on every rules file.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `suite` | Required | The result must name this suite. |
+| `results_file_required` | `false` | A missing per-test results file makes the verdict inconclusive. |
+| `results_newer_than_start` | `false` | Requires the per-test file and fails the run if its modification time is earlier than `started`. |
+| `max_failed`, `max_errors` | `0` | Fail the run when the corresponding count exceeds the limit, including on a zero exit code. |
+| `min_total` | Unset | Fail the run if its total is below this number. Every run needs a positive test total. |
+| `no_drop_below_last_pass` | `true` | Compare the total to the last recorded pass for this suite. |
+| `allow_drop_percent` | `0` | Allow a decrease of up to this whole percentage of the last passing total, from 0 through 100. |
+| `no_survivors` | `false` | Require an explicit survivor count. A positive count fails a run whenever it is reported. |
+| `required_manifest_entries` | `[]` | Require files at these root-relative paths with the hashes recorded in the named manifest. |
+| `max_proof_class` | Required | Cap the proof class carried by the verdict. |
+
+For required manifest entries, supply `--root NAME` and run from a directory
+whose grant covers the entries, such as the bound root. The judge opens the
+manifest read-only. Missing entries and hash mismatches fail the run.
+
+After the job ends, a runner can call `oxidepm reap APP --list --json` and
+count the distinct PIDs in `jobs[].pids` to fill `survivors`. When the
+listing fails, omit the count. The judge uses the count supplied in the
+result file.
+
+## What a pass means
+
+The runner executes the tests and records their results. The judge reads those
+results and checks that the stated counts, exit status and required file facts
+meet the rules. Assess test quality and coverage separately.
+
+The baseline compares each run’s total with its suite’s last recorded pass
+to catch dropped tests. Only a recorded pass supplies a new baseline.
+
+Machine proof classes are ordered `bot-proven`, `compiled`, `unit`,
+`integration`, `container`. The judge can keep or lower the stated class.
+A result claiming `player-seen` or `owner-seen` receives an inconclusive
+verdict with `human_proof_class_not_judged` and a null proof class.
