@@ -297,3 +297,37 @@ fn the_follow_up_example_is_valid_posix_shell() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn the_agent_socket_refuses_item_daily_and_wrong() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let server = model("disk:1", "Disk space is low.");
+    let env = setup(Some(&config(&server, true, 20)));
+    for args in [
+        json!(["item", "disk:1", "--items", "[]", "--async"]),
+        json!(["daily", "--items", "[]"]),
+        json!(["wrong", "e-0123456789abcdef"]),
+    ] {
+        let mut socket = UnixStream::connect(env.home.join("agent.sock")).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let request = json!({
+            "protocol": 2, "request_id": "explain", "actor": "ai:builder",
+            "request": {"type":"adapter", "op":"invoke", "verb":"explain",
+                "cwd": env.project(), "argv": args},
+        });
+        writeln!(socket, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            response["response"]["code"], "E_POLICY_DENIED",
+            "{response}"
+        );
+    }
+    assert_eq!(server.connections(), 0);
+}
