@@ -306,11 +306,7 @@ impl<'a> Snapshot<'a> {
         }
         let orphan = item.state == CleanState::Orphan;
         let listed = if orphan {
-            ledger
-                .orphans
-                .parents
-                .iter()
-                .any(|parent| *parent == item.parent)
+            ledger.orphans.parents.contains(&item.parent)
         } else {
             ledger
                 .lanes
@@ -568,7 +564,7 @@ impl Walk<'_> {
             return Err(Problem::Protected(path));
         }
         let dir = frame.entries.fd().map_err(error_at)?;
-        let seen = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(error_at)?;
+        let seen = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(error_at)?;
         let is_dir = FileType::from_raw_mode(seen.st_mode) == FileType::Directory;
         if is_dir
             && self
@@ -584,9 +580,9 @@ impl Walk<'_> {
             return Ok(None);
         }
         let entry = if is_dir {
-            open_directory(&dir, name_path, OFlags::RDONLY)
+            open_directory(dir, name_path, OFlags::RDONLY)
         } else {
-            open_entry(&dir, name_path)
+            open_entry(dir, name_path)
         };
         let fd = match entry {
             Ok(fd) => fd,
