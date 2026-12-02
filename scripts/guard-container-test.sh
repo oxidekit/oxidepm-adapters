@@ -33,7 +33,8 @@ core_target=$(cd -- "$core_target" && pwd)
 adapter_target=$(cd -- "$adapter_target" && pwd)
 work=$(mktemp -d "$(cd -- "$1" && pwd)/guard-proof.XXXXXXXX")
 context=
-scenarios=(install floors holds gate-fairness gate-retry yield restart usage override status-file)
+scenarios=(install floors holds gate-fairness gate-retry yield restart usage override status-file
+    ledger-btrfs space-btrfs clean-btrfs sudoers negative-ai negative-protected negative-crash negative-grant)
 
 branch=$(git -C "$root" branch --show-current)
 tag=$(printf '%s' "${branch:-local}" | LC_ALL=C tr -c 'a-zA-Z0-9_.-' '-' | cut -c 1-120)
@@ -45,7 +46,9 @@ export CARGO_BUILD_JOBS=8
 
 cleanup() {
     if [[ -n $container_id ]]; then
-        docker rm -f "$container_id" >/dev/null
+        # Give the fixture time to unmount and detach its devices.
+        docker stop --time 30 "$container_id" >/dev/null
+        docker rm "$container_id" >/dev/null
     fi
     if [[ -n $context ]]; then
         rm -rf -- "$context"
@@ -92,12 +95,13 @@ prepare_context() {
     tar -czf "$context/proof/guard.tar.gz" -C "$context/package" manifest.json oxidepm-guard || return
     rm -r -- "$context/package" || return
     install -m 0644 -t "$context/proof" "$root/guard/presets/unreal-conflict.retry" \
-        "$root/guard/tests/container/"{run-scenarios.sh,common.sh} || return
+        "$root/guard/manifest.json" \
+        "$root/guard/tests/container/"{run-scenarios.sh,common.sh,btrfs.sh,cleanup-checks.sh} || return
     cp -R -- "$root/guard/tests/container/scenarios" "$context/proof/scenarios" || return
     chmod -R a+rX "$context"
 }
 
-run_container() {
+build_image() {
     local base=${GUARD_PROOF_BASE_IMAGE:-ubuntu:26.04}
     if docker image inspect "$image" >/dev/null 2>&1; then
         echo "Image $image already exists. Choose another branch or remove your old image." >&2
@@ -109,16 +113,58 @@ run_container() {
     # The label gives this run its own image ID, even on a build cache hit.
     docker build --platform linux/amd64 --tag "$image" \
         --label "org.oxidepm.guard-proof.run=$container_name" \
-        --build-arg "BASE_IMAGE=$base" -f "$root/scripts/guard-container-test.Dockerfile" "$context" ||
-        return
-    container_id=$(docker create --platform linux/amd64 --name "$container_name" \
-        --init --network none "$image") || return
-    timeout --kill-after=10s 300s docker start --attach "$container_id"
+        --build-arg "BASE_IMAGE=$base" -f "$root/scripts/guard-container-test.Dockerfile" "$context"
+}
+
+run_container() {
+    local phase=$1 rc=0
+    shift
+    container_id=$(docker create --platform linux/amd64 --name "$container_name-$phase" \
+        --init --network none "$@" "$image" "$phase") || return
+    timeout --kill-after=10s 420s docker start --attach "$container_id" || rc=$?
+    if [[ $(docker inspect --format '{{.State.Running}}' "$container_id") == true ]]; then
+        docker stop --time 30 "$container_id" || return
+        rc=1
+    fi
+    docker rm "$container_id" >/dev/null || return
+    container_id=
+    return "$rc"
+}
+
+run_suite() {
+    run_container baseline &&
+    run_container btrfs --privileged --user root \
+        --mount "type=bind,src=$work/btrfs,dst=/proof-work" &&
+    run_container negative
+}
+
+check_host() {
+    local fixture=$work/btrfs
+    losetup -a > "$work/host-loops.log" || return
+    findmnt --raw --noheadings --output SOURCE,TARGET > "$work/host-mounts.log" || return
+    if awk -v fixture="$fixture/" 'index($0, fixture) { print; leaked = 1 } END { exit !leaked }' \
+        "$work/host-loops.log" "$work/host-mounts.log"; then
+        echo 'A proof loop device or mount is still present on the host.' >&2
+        return 1
+    fi
+    if [[ -e $fixture/loops ]] && awk '
+        NR == FNR { devices[$1] = 1; next }
+        $1 in devices { print; leaked = 1 }
+        END { exit !leaked }
+    ' "$fixture/loops" "$work/host-mounts.log"; then
+        echo 'A proof loop device is still mounted on the host.' >&2
+        return 1
+    fi
+    echo 'Host loop and mount checks passed.'
 }
 
 container_results() {
     local log=$1 name line rc=0
     for name in "${scenarios[@]}"; do
+        if [[ $name == sudoers ]]; then
+            printf '14 sudoers SKIPPED (%s)\n' "${GUARD_PROOF_SUDOERS_NOTE:-separate proof}"
+            continue
+        fi
         line=$(awk -v name="$name" '$0 == "PASS " name || index($0, "FAIL " name ": ") == 1' "$log")
         case "$line" in
             *$'\n'*) printf 'FAIL %s: multiple results\n' "$name"; rc=1 ;;
@@ -144,13 +190,18 @@ main() {
     elif ! prepare_context; then
         echo 'Could not prepare the Docker build context.' >&2
         rc=1
+    elif ! build_image > "$log" 2>&1; then
+        echo "Could not build the Docker image. See $log." >&2
+        rc=1
     else
         echo 'Running Guard proof on linux/amd64'
-        if ! run_container > "$log" 2>&1; then
+        mkdir -m 0700 "$work/btrfs"
+        if ! run_suite >> "$log" 2>&1; then
             echo "Container phase failed. See $log." >&2
             rc=1
         fi
     fi
+    check_host || rc=1
     container_results "$log" || rc=1
     return "$rc"
 }

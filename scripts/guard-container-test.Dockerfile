@@ -2,7 +2,7 @@ ARG BASE_IMAGE=ubuntu:26.04
 FROM ${BASE_IMAGE}
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends jq util-linux && \
+    apt-get install -y --no-install-recommends btrfs-progs jq util-linux && \
     rm -rf /var/lib/apt/lists/* && useradd --create-home proof
 
 COPY bin/ /usr/local/bin/

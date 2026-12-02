@@ -96,7 +96,7 @@ enable_guard() {
 }
 
 import_guard() {
-    local bundle=/proof/guard.tar.gz hash info
+    local bundle=${1:-/proof/guard.tar.gz} hash info
     hash=$(sha256sum "$bundle")
     oxidepm adapter import "$bundle" --sha256 "${hash%% *}" --allow-reserved-name </dev/null > grant.txt
     info=$(oxidepm --json adapter info guard)
@@ -105,8 +105,18 @@ import_guard() {
 }
 
 install_guard() {
-    import_guard
+    import_guard "$@"
     enable_guard
+}
+
+guard_bundle() {
+    local reads=$1 writes=$2
+    mkdir "$PROOF_WORK/package"
+    jq --argjson reads "$reads" --argjson writes "$writes" '
+        .permissions.fs.read += $reads | .permissions.fs.write += $writes
+    ' /proof/manifest.json > "$PROOF_WORK/package/manifest.json"
+    tar -xzf /proof/guard.tar.gz -C "$PROOF_WORK/package" oxidepm-guard
+    tar -czf "$PROOF_WORK/guard.tar.gz" -C "$PROOF_WORK/package" manifest.json oxidepm-guard
 }
 
 configure() {
