@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Judge rules",
+  "description": "The decoded contents of a UTF-8 TOML file of at most 16 KiB. Manifest paths are relative to the named artifact root and limited to 1024 UTF-8 bytes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "suite",
+    "max_proof_class"
+  ],
+  "properties": {
+    "suite": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,64}(?![\\s\\S])"
+    },
+    "results_file_required": {
+      "type": "boolean",
+      "default": false
+    },
+    "results_newer_than_start": {
+      "type": "boolean",
+      "default": false
+    },
+    "max_failed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807,
+      "default": 0
+    },
+    "max_errors": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807,
+      "default": 0
+    },
+    "min_total": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "no_drop_below_last_pass": {
+      "type": "boolean",
+      "default": true
+    },
+    "allow_drop_percent": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "default": 0
+    },
+    "no_survivors": {
+      "type": "boolean",
+      "default": false
+    },
+    "required_manifest_entries": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 1024,
+        "pattern": "^(?!\\.(?:/\\.)*$)(?!\\.\\.(?:/|$))[^/\\u0000]+(?:/(?!\\.\\.(?:/|$))[^/\\u0000]+)*(?![\\s\\S])"
+      },
+      "default": []
+    },
+    "max_proof_class": {
+      "type": "string",
+      "enum": [
+        "bot-proven",
+        "compiled",
+        "unit",
+        "integration",
+        "container",
+        "player-seen",
+        "owner-seen"
+      ]
+    }
+  }
+}

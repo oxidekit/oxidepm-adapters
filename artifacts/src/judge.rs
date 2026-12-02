@@ -1,5 +1,9 @@
 //! Check a runner's result against the conditions for accepting it.
 
+mod rules;
+
+pub use rules::JudgeRules;
+
 use serde::{Deserialize, Deserializer};
 
 use crate::manifest::rows::{normalize_path, token};
