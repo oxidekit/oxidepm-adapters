@@ -55,6 +55,8 @@ for scenario in /proof/scenarios/[0-9][0-9]-*.sh; do
             reason=$(< "$PROOF_WORK/failure")
         fi
         for log in "$PROOF_WORK/scenario.log" "$PROOF_WORK/daemon.log" \
+            "$PROOF_WORK/home/audit/audit-security.jsonl" \
+            "$PROOF_WORK/home/adapters/state/guard/clean-jobs.json" \
             "$PROOF_WORK/home/adapters/state/guard/jobs.jsonl" \
             "$PROOF_WORK/home/adapter-logs/guard/stderr.log"; do
             if [[ -s $log ]]; then

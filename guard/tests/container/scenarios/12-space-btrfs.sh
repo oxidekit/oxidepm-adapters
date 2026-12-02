@@ -61,6 +61,10 @@ EOF
 guard_bundle "$(jq -cn --arg mount "$mount" '[$mount]')" '[]'
 start_daemon
 install_guard "$PROOF_WORK/guard.tar.gz"
+info=$(oxidepm --json adapter info guard)
+assert_json 'Guard must lack permission to launch the suggested command' "$info" '
+    .grant.spawn.mode == "none" and (.enforced.enforced | index("spawn") != null)
+'
 wait_for 10000 'the unallocated space alert' public_matches '
     .state == "freeze" and .metrics["btrfs_unallocated_bytes.fixture"].state == "freeze"
 '
