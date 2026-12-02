@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+recipe=false
+if [[ ${1:-} == --recipe ]]; then
+    recipe=true
+    shift
+fi
 if [[ $# != 1 ]]; then
-    echo "Usage: $0 <private-results-directory>" >&2
+    echo "Usage: $0 [--recipe] <private-results-directory>" >&2
     exit 2
 fi
 
@@ -184,7 +189,9 @@ main() {
     echo "Results: $work/results.log"
     printf 'Adapters commit %s\n' "$(git -C "$root" rev-parse HEAD)"
     printf 'Core commit %s\n' "$(git -C "$core" rev-parse HEAD)"
-    echo 'aarch64: SKIPPED (emulated build not run on a shared machine)'
+    if ! "$recipe"; then
+        echo 'aarch64: SKIPPED (emulated build not run on a shared machine)'
+    fi
     : > "$log"
     if [[ $(uname -m) != x86_64 || $(docker info --format '{{.Architecture}}') != x86_64 ]]; then
         echo 'A native x86_64 host and Docker engine are required.' >&2
@@ -195,6 +202,9 @@ main() {
     elif ! build_image > "$log" 2>&1; then
         echo "Could not build the Docker image. See $log." >&2
         rc=1
+    elif "$recipe"; then
+        "$root/scripts/doc-commands-test.sh" "$image"
+        return
     else
         echo 'Running Guard proof on linux/amd64'
         mkdir -m 0700 "$work/btrfs"
@@ -202,6 +212,9 @@ main() {
             echo "Container phase failed. See $log." >&2
             rc=1
         fi
+    fi
+    if "$recipe"; then
+        return "$rc"
     fi
     check_host || rc=1
     container_results "$log" || rc=1
