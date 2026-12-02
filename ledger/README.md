@@ -59,8 +59,8 @@ oxidepm ledger verify release
 See [the row schema](schemas/ledger-row.schema.json) for field types. Names and
 row IDs use up to 64 ASCII letters, digits, hyphens or underscores and start
 with a letter or digit. Timestamps use Unix milliseconds. Encoded rows are
-limited to 64 KiB. The caller supplies update metadata. The `depends_on` and
-`feeder` fields are stored as metadata.
+limited to 64 KiB. The caller supplies update metadata. The `feeder` field
+selects an optional source for live counts.
 
 ## Rules of the ledger
 
@@ -247,6 +247,68 @@ reports 0% for an empty roadmap.
   1 and the denominator by 7. The new value is `6/14`, or **43%**. The
   original rows retain all their progress.
 
+## Live feeders
+
+A row's `feeder` field names a feeder within its ledger. Define one with
+`oxidepm ledger feeder set NAME FEEDER_ID SPEC_JSON` and remove one with
+`oxidepm ledger feeder remove NAME FEEDER_ID`. Both commands require a human
+actor and support `--dry-run`. Use `oxidepm ledger feeder list NAME` to see
+the configured IDs and kinds, or add the global `--json` flag to see their
+full definitions. Feeder IDs use the same rules as row IDs. A ledger can
+hold up to 32 definitions, with a combined limit of 192 KiB.
+
+A file feeder reads UTF-8 JSON from a drop box at
+`<OXIDEPM_HOME>/adapters/state/ledger/feeds/`. Give the file a plain name
+of 1–64 ASCII letters, digits, dots, underscores or hyphens, with the first
+character other than a dot. The directory must be private. Files must be
+regular, owned by the daemon user, and have permissions of 0600 or stricter.
+The drop box rejects symlinks and hard-linked files. The limit is 64 KiB. Use JSON pointers for `done` and `total`. Both values
+must be unsigned integers with `done <= total <= 1000000000`. Age comes
+from the file's modification time.
+
+```sh
+oxidepm ledger feeder set release build-progress \
+  '{"kind":"file","file":"build-progress.json","done":"/done","total":"/total","max_age_secs":600}'
+```
+
+Run a script like this from your build or timer with the numbers as
+arguments. It writes the new document and renames it into place.
+
+```sh
+#!/bin/sh
+set -eu
+umask 077
+feeds="${OXIDEPM_HOME:-$HOME/.oxidepm}/adapters/state/ledger/feeds"
+mkdir -p -- "$feeds"
+staged=$(mktemp "$feeds/.build-progress.XXXXXX")
+trap 'rm -f -- "$staged"' EXIT
+printf '{"done":%d,"total":%d}\n' "$1" "$2" > "$staged"
+mv -fT -- "$staged" "$feeds/build-progress.json"
+```
+
+A status feeder counts how many of a list of distinct, exact app names are
+`running` in a fresh daemon status snapshot. The total is the length of
+the list. A missing app counts toward the total and marks the reading
+stale with `app_missing`. Status feeders share one snapshot per call under
+Ledger's read grant.
+
+```sh
+oxidepm ledger feeder set release workers \
+  '{"kind":"status","apps":["worker-1","worker-2"],"count":"running","max_age_secs":120}'
+```
+
+Both kinds take a `max_age_secs` from 10 to 86400. Status is sampled at
+read time. `show` and `export` share a five-second budget per call and read
+at most the first 16 distinct configured feeders in the selected rows.
+Use `--after` with a row ID to refresh later rows. Feeder readings are temporary.
+A feeder shows a number. Only row commands move dots.
+
+In `show` JSON, `live` contains `done`, `total`, `at` (Unix milliseconds),
+`stale`, and `reason`. The timestamp is the file's modification time or
+the time of the status reply for readings with counts. A reading without
+counts uses the refresh time and null counts. Rows without a feeder or
+beyond the refresh limit have null `live`.
+
 ## Exports
 
 ```sh
@@ -295,14 +357,16 @@ global `--json` flag puts the public JSON page in `result`.
   `weight`, `depends_on` (row IDs), `detail_public`, `stale`, `evidence`, and
   `live`. In JSON, public text fields retain their stored values. A stale row
   has `since_days` (whole days since movement) and `after_days` (the threshold).
-  Other rows have a null `stale`. `live` is reserved and currently null.
+  Other rows have a null `stale`. `live` contains `done`, `total`, `stale`,
+  and `reason` from a feeder reading, or is null when no feeder was refreshed.
 - Evidence contains `kind` and `ref`. A commit or decision reference is kept
   if it is 1–64 characters from `A–Z`, `a–z`, `0–9`, `.`, `_`, `:`, or `-`.
   Every other structured evidence reference is null.
 
 Exports omit `detail_private`, `locked`, `updated_by`, raw row timestamps
-and stale settings, feeder names, legacy evidence strings, evidence checksums
-and verification status, gate and manifest references, road approvers, and the
+and stale settings, feeder IDs, file names, app names and reading timestamps,
+legacy evidence strings, evidence checksums and verification status, gate and
+manifest references, road approvers, and the
 ledger's archived rows and history.
 
 ### Command widget
@@ -349,6 +413,8 @@ owner-only. A shared or exclusive lock on `ledger.lock` coordinates access.
   the SHA-256 of the previous complete line, including its line ending.
   An undo appends a record with both row states. A road record holds the archived rows, the new rows, both percentages, the reason and the approver. Stage sign-off records share
   the same sequence and checksum chain.
+- `feeders.json` stores feeder definitions and is atomically replaced by the
+  feeder commands.
 - `decisions.jsonl` uses the same checksums for decision additions and
   supersessions. `decisions.head.json` records the latest sequence and checksum.
 - [`roads/1.json`](schemas/ledger-road.schema.json) records the initial road
