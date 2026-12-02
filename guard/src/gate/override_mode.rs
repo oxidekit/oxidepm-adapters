@@ -253,13 +253,22 @@ impl Overrides {
     }
 
     pub fn gate_env<'a>(&self, mut env: Env<'a>, status: &'a Status, now: OverrideTime) -> Env<'a> {
-        if env.frozen && self.active(now).is_some() {
-            if let Some(slots) = status.freeze_override_slots() {
+        if env.frozen {
+            if let Some(slots) = self.active_slots(status, now) {
                 env.frozen = false;
                 env.slots = slots;
             }
         }
         env
+    }
+
+    pub fn active_slots<'a>(
+        &self,
+        status: &'a Status,
+        now: OverrideTime,
+    ) -> Option<&'a BTreeMap<String, u32>> {
+        self.active(now)?;
+        status.freeze_override_slots()
     }
 }
 

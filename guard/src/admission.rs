@@ -15,6 +15,7 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::gate_service::GateService;
 use crate::usage_service::UsageService;
+use crate::{explain, Guard};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const RATE_LIMIT_DELAY: Duration = Duration::from_secs(12);
@@ -48,6 +49,7 @@ struct AppStatus {
     name: String,
     hold_reason: Option<String>,
     hold_until: Option<DateTime<Utc>>,
+    wait_reason: Option<String>,
 }
 
 impl AppStatus {
@@ -99,7 +101,7 @@ enum Change {
 pub struct Admission {
     pub host: Host,
     pub store: Store,
-    pub tags: BTreeMap<String, Vec<String>>,
+    pub tags: Arc<BTreeMap<String, Vec<String>>>,
     pub wake: Arc<Notify>,
     pub status: watch::Sender<HoldStatus>,
 }
@@ -203,8 +205,8 @@ impl Admission {
             return Ok(());
         }
 
-        let details: Vec<AppDetails> = self.apps("status").await?;
-        let snapshot: Vec<AppStatus> = self.apps("status_snapshot").await?;
+        let details: Vec<AppDetails> = apps(&self.host, "status").await?;
+        let snapshot: Vec<AppStatus> = apps(&self.host, "status_snapshot").await?;
         let mut details: BTreeMap<_, _> = details
             .into_iter()
             .filter(|app| app.spec.instance_id.is_none())
@@ -255,14 +257,7 @@ impl Admission {
         rules: &'a [HoldRule],
         issues: &mut BTreeMap<u32, HoldIssue>,
     ) -> Option<&'a HoldRule> {
-        let configured = self.tags.get(&app.name);
-        let rule = rules
-            .iter()
-            .filter(|rule| {
-                spec.tags.contains(&rule.tag)
-                    || configured.is_some_and(|tags| tags.contains(&rule.tag))
-            })
-            .max_by_key(|rule| rule.expires_at)?;
+        let rule = matching_rule(spec, &self.tags, rules)?;
         let refusal = if spec.protected {
             "app is protected"
         } else if !spec.adapters.contains_key("guard") {
@@ -374,21 +369,140 @@ impl Admission {
             .map_err(|error| error.to_string())
     }
 
-    async fn apps<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>, String> {
-        let response = self.request(json!({"type":kind})).await?;
-        if response["type"] != kind {
-            return Err(format!("could not read daemon {kind}"));
-        }
-        serde_json::from_value::<Apps<T>>(response)
-            .map(|response| response.apps)
-            .map_err(|error| format!("invalid daemon {kind}: {error}"))
-    }
-
     async fn request(&self, request: Value) -> Result<Value, String> {
-        time::timeout(REQUEST_TIMEOUT, self.host.request(request))
-            .await
-            .map_err(|_| "daemon request timed out".to_owned())?
-            .map_err(|error| error.to_string())
+        request_host(&self.host, request).await
+    }
+}
+
+async fn apps<T: serde::de::DeserializeOwned>(host: &Host, kind: &str) -> Result<Vec<T>, String> {
+    let response = request_host(host, json!({"type":kind})).await?;
+    if response["type"] != kind {
+        return Err(format!("could not read daemon {kind}"));
+    }
+    serde_json::from_value::<Apps<T>>(response)
+        .map(|response| response.apps)
+        .map_err(|error| format!("invalid daemon {kind}: {error}"))
+}
+
+async fn request_host(host: &Host, request: Value) -> Result<Value, String> {
+    time::timeout(REQUEST_TIMEOUT, host.request(request))
+        .await
+        .map_err(|_| "daemon request timed out".to_owned())?
+        .map_err(|error| error.to_string())
+}
+
+fn matching_rule<'a>(
+    spec: &AppSpec,
+    tags: &BTreeMap<String, Vec<String>>,
+    rules: &'a [HoldRule],
+) -> Option<&'a HoldRule> {
+    let configured = tags.get(&spec.name);
+    rules
+        .iter()
+        .filter(|rule| {
+            spec.tags.contains(&rule.tag) || configured.is_some_and(|tags| tags.contains(&rule.tag))
+        })
+        .max_by_key(|rule| rule.expires_at)
+}
+
+impl Guard {
+    pub(crate) async fn explain_app(&self, name: &str) -> Result<String, String> {
+        let snapshot: Vec<AppStatus> = apps(&self.host, "status_snapshot").await?;
+        let app = snapshot
+            .iter()
+            .find(|app| app.name == name)
+            .ok_or_else(|| {
+                format!("E_GUARD_APP_NOT_FOUND: no app named {name:?} is visible to Guard")
+            })?;
+        let details: Vec<AppDetails> = apps(&self.host, "status").await?;
+        let detail = details
+            .iter()
+            .find(|item| item.state.app_id == app.id && item.spec.name == app.name);
+        let parent = detail.and_then(|item| {
+            let instance = item.spec.instance_id?;
+            let parent = item.spec.name.strip_suffix(&format!("-{instance}"))?;
+            details
+                .iter()
+                .find(|item| item.spec.name == parent && item.spec.instance_id.is_none())
+        });
+        let tracked = self.store.state.lock().unwrap();
+        let guard_hold = [Some(app.id), parent.map(|item| item.state.app_id)]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| tracked.app_holds().get(&id))
+            .find(|hold| app.shows(hold))
+            .cloned();
+        drop(tracked);
+        let rules = self.store.active_holds(Utc::now());
+        if let Some(hold) = guard_hold {
+            // An applied hold can outlive a lifted rule until the next admission sync.
+            let applied = rules
+                .iter()
+                .filter(|rule| {
+                    rule.tag == hold.tag
+                        && rule.reason == hold.reason
+                        && rule.expires_at >= hold.expires_at
+                })
+                .max_by_key(|rule| rule.expires_at);
+            if let Some(rule) = applied {
+                let mut text = format!("App {name} is held.\n{}", explain::rule(rule));
+                if hold.expires_at < rule.expires_at {
+                    text.push_str(&format!(
+                        "Guard renews the daemon hold while the rule is active. The current lease expires {}.\n",
+                        explain::timestamp(hold.expires_at)
+                    ));
+                }
+                return Ok(text);
+            }
+            return Ok(format!(
+                "App {name} is held for tag {}.\n{}\nEnds when Guard clears the daemon hold or its lease expires at {}.\n",
+                hold.tag, hold.reason, explain::timestamp(hold.expires_at)
+            ));
+        }
+        if let Some(reason) = &app.hold_reason {
+            let end = app.hold_until.map_or_else(
+                || "Ends when the owning actor clears the hold.".into(),
+                |until| {
+                    format!(
+                        "Ends when the owning actor clears the hold or on expiry at {}.",
+                        explain::timestamp(until)
+                    )
+                },
+            );
+            return Ok(format!(
+                "App {name} is held by another actor.\n{reason}\n{end}\n"
+            ));
+        }
+        if let Some(reason) = &app.wait_reason {
+            let end = if reason == "Startup delay" {
+                "Launch can continue when the startup delay ends."
+            } else {
+                "Launch can continue when the dependency is ready."
+            };
+            return Ok(format!("App {name} is waiting.\n{reason}\n{end}\n"));
+        }
+        let holds = self.holds.borrow();
+        if let Some(issue) = holds
+            .hold_issues
+            .get(&app.id)
+            .filter(|issue| issue.name == app.name)
+        {
+            return Ok(format!(
+                "App {name} has an admission issue.\n{}\n",
+                issue.message
+            ));
+        }
+        if let Some(rule) = parent
+            .or(detail)
+            .filter(|item| !item.spec.protected && item.spec.adapters.contains_key("guard"))
+            .and_then(|item| matching_rule(&item.spec, &self.tags, &rules))
+        {
+            return Ok(format!(
+                "App {name} matches a rule awaiting admission sync.\n{}",
+                explain::rule(rule)
+            ));
+        }
+        Ok(format!("App {name} has no active launch hold or wait.\n"))
     }
 }
 

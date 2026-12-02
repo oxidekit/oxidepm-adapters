@@ -29,8 +29,9 @@ use oxidepm_core::validate::{check_app_name, check_tag};
 use serde_json::{json, Value};
 use tokio::{task, time};
 
-use crate::Guard;
+use crate::{explain, Guard};
 
+const EXPLAIN_USAGE: &str = "Usage: oxidepm guard explain [--app NAME | --ticket ID | --tag TAG]";
 const LEDGER_USAGE: &str = "Usage: oxidepm guard ledger [--lane NAME] [--json] | --grant | --leftovers [--json]\n       oxidepm guard ledger lane-state NAME=STATE [NAME=STATE...] | --list\n       oxidepm guard ledger protect-check PATH";
 const FORECAST_USAGE: &str = "       oxidepm guard ledger --forecast [--json]";
 const SPACE_USAGE: &str = "Usage: oxidepm guard space [--json] | space --discover";
@@ -47,6 +48,10 @@ const OVERRIDE_ACTIVE: &str = "E_GUARD_OVERRIDE_ACTIVE: a freeze override is alr
 pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> InvokeResult {
     let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
     let message = match (call.verb.as_str(), args.as_slice()) {
+            ("guard", ["help" | "--help"]) => {
+                out.stdout(help_text());
+                return InvokeResult { exit_code: 0, result: None };
+            }
             ("guard", ["status"] | ["status", "--json"]) => {
                 let public = match guard.gate.public().await {
                     Ok(public) => public,
@@ -91,8 +96,24 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                     result: None,
                 };
             }
-            ("guard", ["gate", ..]) if call.actor.class != "human" => {
+            ("guard", ["gate", ..] | ["explain", "--ticket", _]) if call.actor.class != "human" => {
                 "only a person may use Guard build tickets".into()
+            }
+            ("guard", ["explain", args @ ..]) => {
+                let answer = match args {
+                    ["--help" | "help"] => Ok(format!("{EXPLAIN_USAGE}\n")),
+                    ["--app", name] => guard.explain_app(name).await,
+                    ["--ticket", id] => guard.gate.explain_ticket(id.to_string()).await,
+                    ["--tag", tag] => explain::tag(&guard.active_holds(), tag),
+                    _ => Err(format!("E_GUARD_EXPLAIN_USAGE: invalid selector\n{EXPLAIN_USAGE}")),
+                };
+                return match answer {
+                    Ok(text) => {
+                        out.stdout(text);
+                        InvokeResult { exit_code: 0, result: None }
+                    }
+                    Err(error) => refuse(out, error),
+                };
             }
             ("guard", ["gate"] | ["gate", "--json"]) => {
                 let public = match guard.gate.public().await {
@@ -197,6 +218,29 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
             _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant | space [--json|--discover] | yield start|off|list | usage set|show | override request|apply|list|cancel".to_string(),
         };
     refuse(out, message)
+}
+
+fn help_text() -> String {
+    [
+        "Usage: oxidepm guard help",
+        "oxidepm guard status [--json]",
+        EXPLAIN_USAGE,
+        "oxidepm guard gate [--json]",
+        GATE_USAGE,
+        HOLD_USAGE,
+        LEDGER_USAGE,
+        FORECAST_USAGE,
+        crate::cleanup::USAGE,
+        SPACE_USAGE,
+        YIELD_USAGE,
+        METER_USAGE,
+        OVERRIDE_USAGE,
+        "",
+        "Use --dry-run before guard to preview changes.",
+        "Exit codes are 0 for success, 10 for a queued acquire, and 2 for usage errors or refusals.",
+        "",
+    ]
+    .join("\n")
 }
 
 pub(crate) fn refuse(out: Output, message: String) -> InvokeResult {

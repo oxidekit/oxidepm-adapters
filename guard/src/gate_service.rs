@@ -10,12 +10,14 @@ use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::{GuardLevel, Status};
 use oxidepm_adapter_guard::gate::override_mode::{OverrideTime, Overrides};
 use oxidepm_adapter_guard::gate::{Env, Gate, JobLog, Ticket, Yields};
+use oxidepm_adapter_guard::holds::HoldRule;
 use oxidepm_adapter_guard::publish::{PublicGate, PublicStatus, Publisher};
 use tokio::sync::{watch, Notify};
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
 
 use crate::admission::Store;
+use crate::explain;
 use crate::verbs::{GateCommand, GateReply, YieldCommand};
 
 /// The shortest interval between periodic status writes. Gate changes publish immediately.
@@ -24,6 +26,14 @@ const PUBLISH_PERIOD: Duration = Duration::from_secs(1);
 pub(crate) struct Machine {
     pub status: Status,
     pub sampled_at: Option<Instant>,
+}
+
+impl Machine {
+    fn is_fresh(&self, interval_seconds: u32) -> bool {
+        let max_age = Duration::from_secs(3 * u64::from(interval_seconds));
+        self.sampled_at
+            .is_some_and(|sampled| sampled.elapsed() <= max_age)
+    }
 }
 
 pub(crate) struct GateService {
@@ -236,6 +246,26 @@ impl GateService {
         .map_err(|error| format!("E_GUARD_OVERRIDE_STATE: override command stopped: {error}"))?
     }
 
+    pub async fn explain_ticket(self: &Arc<Self>, id: String) -> Result<String, String> {
+        let service = self.clone();
+        task::spawn_blocking(move || {
+            let live = service.scheduler.lock().unwrap();
+            let now = OverrideTime::now();
+            let machine = service.machine.borrow();
+            let slots = if !machine.is_fresh(service.interval_seconds) {
+                None
+            } else if machine.status.state == GuardLevel::Freeze {
+                live.overrides.active_slots(&machine.status, now)
+            } else {
+                Some(&machine.status.slots)
+            };
+            let holds = service.store.active_holds(now.wall);
+            explain::ticket(&id, live.gate.snapshot(), slots, &holds)
+        })
+        .await
+        .map_err(|error| format!("E_GUARD_GATE_UNAVAILABLE: could not read ticket: {error}"))?
+    }
+
     pub async fn public(self: &Arc<Self>) -> Result<PublicStatus, String> {
         let service = self.clone();
         task::spawn_blocking(move || service.snapshot())
@@ -264,9 +294,7 @@ impl GateService {
         // Serialize state commits and publication so an older snapshot cannot replace a newer one.
         let mut live = self.scheduler.lock().unwrap();
         let machine = self.machine.borrow().clone();
-        let fresh = machine.sampled_at.is_some_and(|sampled| {
-            sampled.elapsed() <= Duration::from_secs(3 * u64::from(self.interval_seconds))
-        });
+        let fresh = machine.is_fresh(self.interval_seconds);
         if !dry_run && machine.sampled_at.is_none() && command.is_none() {
             return Ok(None);
         }
@@ -282,12 +310,8 @@ impl GateService {
         };
         let project_caps = yields.project_caps();
         let (holds, usage) = self.store.rules_and_usage(now);
-        let hold_reason = |ticket: &Ticket| {
-            holds
-                .iter()
-                .find(|rule| ticket.tags.contains(&rule.tag))
-                .map(|rule| rule.reason.clone())
-        };
+        let hold_reason =
+            |ticket: &Ticket| ticket_hold(&holds, ticket).map(|rule| rule.reason.clone());
         let lane_hold_reason =
             |lane: &str| machine.status.paused_lanes.get(lane).map(String::as_str);
         let no_slots = BTreeMap::new();
@@ -364,4 +388,8 @@ impl GateService {
         }
         reply.transpose()
     }
+}
+
+pub(crate) fn ticket_hold<'a>(holds: &'a [HoldRule], ticket: &Ticket) -> Option<&'a HoldRule> {
+    holds.iter().find(|rule| ticket.tags.contains(&rule.tag))
 }

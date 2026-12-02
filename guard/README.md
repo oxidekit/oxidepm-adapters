@@ -3,25 +3,64 @@
 Guard is a Linux service adapter that monitors machine resources, applies
 launch holds by tag, and schedules builds that ask for a turn.
 
-- `oxidepm guard status` prints a JSON object with `schema_version` set to 2.
-  It includes the combined `state`, a `metrics` object keyed by metric name,
-  the `slots` map keyed by pool name, and the latest changes in `slot_reasons`.
-  It also carries a `public` object, the same snapshot Guard writes to
-  `status.v1.json`. See [Reading slot counts without a command](#reading-slot-counts-without-a-command).
-  With `--json`, the CLI places the status object under `result`.
-- `oxidepm guard explain` prints one reason per metric, including the last
-  value and the applicable threshold when available.
-- `oxidepm guard gate` prints one pool name and slot count per line. With
-  `--json`, the CLI returns the counts under `result.slots` and waiting
-  tickets under `result.queue`. See [Build-gate](#build-gate).
+Use `oxidepm guard help` to list commands. For integrations, see
+[Reading slot counts without a command](#reading-slot-counts-without-a-command).
 
-- `oxidepm guard ledger [--lane NAME] [--json]` prints the disk ledger. See
-  [Disk ledger](#disk-ledger). `ledger --grant` lists the lane roots and orphan
-  parents that need read grants. `ledger --leftovers` reports estimated
-  reclaimable space by lane.
+## Commands
 
-- `oxidepm guard space [--json]` reports btrfs allocation and headroom.
-  `oxidepm guard space --discover` lists filesystem UUIDs, labels, and devices.
+Prefix each usage line with `oxidepm guard`. Put the global `--dry-run` flag
+before `guard`. A successful preview returns `0`, including a preview of
+an acquire that would queue. Usage errors and Guard refusals return `2`.
+
+| Usage | With `--dry-run` | Exit codes |
+| --- | --- | --- |
+| `help` | Shows usage | 0, 2 |
+| `status [--json]` | Shows status | 0, 2 |
+| `explain [--app NAME \| --ticket ID \| --tag TAG]` | Shows reasons | 0, 2 |
+| `explain help` | Shows selector usage | 0, 2 |
+| `gate [--json]` | Shows pool limits | 0, 2 |
+| `gate help` | Shows ticket command usage | 0, 2 |
+| `gate acquire --project P --class C [--weight N] [--tag T]… [--lane L] [--label TEXT] [--log PATH] [--lease SECONDS] [--retry NAME] [--mutex KEY]` | Previews a grant or queue position | 0 granted, 10 queued, 2 |
+| `gate release ID [--exit CODE [--conflict [--next-log PATH]]]` | Previews release, withdrawal, or retry | 0, 2 |
+| `gate renew ID --lease SECONDS` | Previews lease extension | 0, 2 |
+| `gate cancel ID` | Previews withdrawal | 0, 2 |
+| `gate queue [--json]` | Lists tickets and simulates the next scheduler tick | 0, 2 |
+| `hold add TAG --reason REASON --until RFC3339` | Previews adding a rule | 0, 2 |
+| `hold list` | Lists active rules | 0, 2 |
+| `hold lift TAG` | Counts matching rules without lifting them | 0, 2 |
+| `ledger [--lane NAME] [--json]` | Shows scan results | 0, 2 |
+| `ledger --grant` | Lists paths for the read grant | 0, 2 |
+| [Ledger reclaim report command](#ledger-reclaim-report) | Estimates reclaimable space | 0, 2 |
+| `ledger lane-state NAME=STATE [NAME=STATE…]` | Previews updates | 0, 2 |
+| `ledger lane-state --list` | Lists saved states | 0, 2 |
+| `ledger protect-check PATH` | Checks configured protection | 0, 2 |
+| `ledger --forecast [--json]` | Shows disk forecasts | 0, 2 |
+| `ledger clean [--plan] [--json]` | Builds a plan without saving it | 0, 2 |
+| `ledger clean --request PLANID` | Shows the plan without requesting approval | 0, 2 |
+| `ledger clean --apply PLANID --approval ID` | Shows the plan without starting a job | 0, 2 |
+| `ledger clean --status [JOBID]` | Shows recorded job status | 0, 2 |
+| `ledger clean --grant` | Lists paths for the write grant | 0, 2 |
+| `ledger help` or `ledger clean help` | Shows usage | 0, 2 |
+| `space [--json]` | Reads btrfs usage | 0, 2 |
+| `space --discover` | Lists btrfs filesystems | 0, 2 |
+| `yield start PROJECT --slots N [--until done\|RFC3339]` | Previews a yield | 0, 2 |
+| `yield off [PROJECT]` | Previews ending matching yields | 0, 2 |
+| `yield list [--json]` | Lists active yields | 0, 2 |
+| `yield help` | Shows yield command usage | 0, 2 |
+| `usage set LABEL=PERCENT [LABEL=PERCENT …]` | Previews readings, crossings, and hold changes | 0, 2 |
+| `usage show [--json]` | Shows meter readings and levels | 0, 2 |
+| `override request --minutes N --reason TEXT` | Checks input without requesting approval | 0, 2 |
+| `override apply ID` | Checks approval ID syntax without applying the override | 0, 2 |
+| `override list [--json]` | Shows the active override | 0, 2 |
+| `override cancel` | Previews cancellation | 0, 2 |
+| `override help` | Shows override command usage | 0, 2 |
+
+`explain` without a selector lists resource reasons, forecasts, and holds.
+Use `--app NAME` for an app's launch hold or wait, `--ticket ID` for a gate
+ticket, or `--tag TAG` for active rules on an exact tag. A queued ticket
+shows its current blocker, its position in arrival order, and how much
+capacity is free in its pool. Clearing the reported blocker makes Guard
+recheck the ticket against the other admission rules.
 
 ## Configuration
 
@@ -217,6 +256,8 @@ if you want the report to estimate space separately for build outputs.
 Run `oxidepm guard ledger protect-check /srv/build/evidence/result` to see
 whether a path matches and why. The check resolves parent directories and
 examines a final symlink as an entry in its own right.
+
+<a id="ledger-reclaim-report"></a>
 
 ### Leftovers report
 

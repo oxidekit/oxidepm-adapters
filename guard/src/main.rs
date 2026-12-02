@@ -1,9 +1,11 @@
 mod admission;
 mod cleanup;
+mod explain;
 mod gate_service;
 mod usage_service;
 mod verbs;
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
@@ -239,7 +241,8 @@ struct Guard {
     gate: Arc<GateService>,
     gate_timer: JoinHandle<()>,
     approval: ApprovalLink,
-    cleanup_host: Host,
+    host: Host,
+    tags: Arc<BTreeMap<String, Vec<String>>>,
     cleanup: Cleanup,
     override_commands: AsyncMutex<()>,
     store: Store,
@@ -358,10 +361,11 @@ async fn main() {
         let period = Duration::from_secs(u64::from(config.sample_interval_seconds));
         let hold_period = Duration::from_millis(u64::from(config.hold_sync_interval_ms));
         let (hold_status, holds) = watch::channel(HoldStatus::default());
+        let tags = Arc::new(std::mem::take(&mut config.tags));
         let admission = Admission {
             host: host.clone(),
             store: store.clone(),
-            tags: std::mem::take(&mut config.tags),
+            tags: tags.clone(),
             wake: wake.clone(),
             status: hold_status,
         };
@@ -410,7 +414,8 @@ async fn main() {
             gate: gate.clone(),
             gate_timer,
             approval: ApprovalLink::new(host.clone()),
-            cleanup_host: host,
+            host,
+            tags,
             cleanup: Cleanup::default(),
             override_commands: AsyncMutex::new(()),
             ledger: ledger_status,

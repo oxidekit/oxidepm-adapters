@@ -18,7 +18,7 @@
         "mode": "relayed",
         "dry_run": true,
         "writes": true,
-        "args_summary": "status | explain | gate | hold | ledger | ledger clean [--plan|--request|--apply|--status|--grant] | space | yield"
+        "args_summary": "status|explain|gate|hold|ledger|ledger clean [--plan|--request|--apply|--status|--grant]|space|yield|usage|override|help"
       }
     ]
   },

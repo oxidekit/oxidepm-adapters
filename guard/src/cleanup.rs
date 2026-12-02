@@ -251,11 +251,8 @@ impl Guard {
         dry_run: bool,
     ) -> Result<(String, Value), String> {
         if actor.class != "human" {
-            if let Err(error) = audit(
-                &self.cleanup_host,
-                "Guard cleanup refused a non-human actor".into(),
-            )
-            .await
+            if let Err(error) =
+                audit(&self.host, "Guard cleanup refused a non-human actor".into()).await
             {
                 eprintln!("guard: {error}");
             }
@@ -335,7 +332,7 @@ impl Guard {
                         plan.plan_id,
                         plan.items.len()
                     );
-                    if let Err(error) = audit(&self.cleanup_host, note).await {
+                    if let Err(error) = audit(&self.host, note).await {
                         eprintln!("guard: {error}");
                     }
                 }
@@ -410,7 +407,7 @@ impl Guard {
             return Err(approval_error(ApprovalError::Conflict));
         }
         ApprovalError::require_approved(approval.state).map_err(approval_error)?;
-        check_grant(&self.cleanup_host, &plan).await?;
+        check_grant(&self.host, &plan).await?;
         if Plan::load(dir, &plan.plan_id).map_err(state_error)? != plan {
             return Err(approval_error(ApprovalError::Conflict));
         }
@@ -445,7 +442,7 @@ impl Guard {
         let mut protection = (*self.protection).clone();
         protection.refresh(&[home.to_owned()], &[]);
         let worker = Worker {
-            host: self.cleanup_host.clone(),
+            host: self.host.clone(),
             dir: dir.clone(),
             home: home.to_owned(),
             protection,
