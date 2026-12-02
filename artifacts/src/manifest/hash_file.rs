@@ -93,7 +93,7 @@ pub(super) fn hash(
     hash_open_file(&mut file, &before, within_time)
 }
 
-fn open(root: &File, path: &str, flags: OFlags) -> Result<File, Failure> {
+pub(super) fn open(root: &File, path: &str, flags: OFlags) -> Result<File, Failure> {
     fd::openat2(
         root,
         path,

@@ -165,3 +165,79 @@ fn retention_rule_changes_require_a_human_and_validate_bounds() {
         32
     );
 }
+
+#[path = "common/history.rs"]
+mod history;
+
+use oxidepm_adapter_artifacts::{protect, store::Store};
+use oxidepm_adapter_ledger::journal::hash;
+
+#[test]
+fn prune_defaults_to_a_preview_and_omits_protected_artifacts() {
+    let fx = Fixture::new();
+    for (path, options) in [
+        ("free", &[][..]),
+        ("marked", &["--protected"][..]),
+        ("protected-path", &[][..]),
+        ("player", &["--proof", "player-seen"][..]),
+        ("owner", &["--proof", "owner-seen"][..]),
+    ] {
+        fs::write(fx.root.join(path), b"fixture").unwrap();
+        let mut command = vec!["add", path, "--class", "cache"];
+        command.extend_from_slice(options);
+        fx.run("human", false, &command).unwrap();
+    }
+    let root_state = fx.state.join("manifests/project");
+    history::age_manifest(&root_state);
+    let actor = ActorView {
+        class: "human".into(),
+        label: "operator".into(),
+    };
+    let absolute = fx.root.join("protected-path");
+    protect::add(
+        &Store::open(&fx.state),
+        &actor,
+        false,
+        &[absolute.to_str().unwrap(), "--reason", "keep"],
+    )
+    .unwrap();
+    fx.run(
+        "human",
+        false,
+        &["retention", "set", "cache", "--min-age-days", "1"],
+    )
+    .unwrap();
+    let before = history::tree_checksum(fx._dir.path());
+    let reply = fx.run("human", false, &["prune"]).unwrap();
+    assert_eq!(reply.data["dry_run"], true);
+    assert_eq!(reply.data["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(reply.data["entries"][0]["path"], "free");
+    assert_eq!(reply.data["entries"][0]["size"], 7);
+    assert_eq!(reply.data["entries"][0]["rule"], "cache");
+    assert!(reply.data["entries"][0]["age_days"].as_u64().unwrap() > 1);
+    assert_eq!(reply.data["total"], json!({"files": 1, "bytes": 7}));
+    assert_eq!(reply.data["classes"]["cache"], reply.data["total"]);
+    assert!(reply.text.contains("7 bytes"), "{}", reply.text);
+    assert_eq!(before, history::tree_checksum(fx._dir.path()));
+    assert_eq!(
+        fx.run("human", true, &["prune", "plan"]).unwrap().data["entries"],
+        reply.data["entries"],
+    );
+    assert_eq!(before, history::tree_checksum(fx._dir.path()));
+
+    let plan = fx.run("human", false, &["prune", "plan"]).unwrap();
+    let id = plan.data["plan_id"].as_str().unwrap();
+    let path = root_state.join("plans").join(format!("{id}.json"));
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(id, format!("p-{}", &hash(&bytes)[..12]));
+    let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved["root"], "project");
+    assert_eq!(saved["canonical_root"], fx.root.to_str().unwrap());
+    assert_eq!(saved["entries"].as_array().unwrap().len(), 1);
+    let entry = &saved["entries"][0];
+    assert_eq!(entry["path"], "free");
+    assert_eq!(entry["sha256"], hash(b"fixture"));
+    assert_eq!(entry["size"], 7);
+    assert!(entry["dev"].is_u64() && entry["ino"].is_u64());
+    assert!(entry["mtime"].is_i64());
+}

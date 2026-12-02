@@ -3,6 +3,7 @@
 mod add;
 mod hash_file;
 mod inspect;
+mod plan;
 mod retention;
 mod roots;
 mod rows;
@@ -34,7 +35,8 @@ const HELP: &str = "Usage: oxidepm artifacts COMMAND\n\
     verify --root NAME [--lane L] [--after PATH] [--budget-secs N]\n\
     retention set CLASS --min-age-days N [--keep-last K] [--kind K] --root NAME\n\
     retention list --root NAME\n\
-    retention remove CLASS --root NAME\n";
+    retention remove CLASS --root NAME\n\
+    prune [plan] --root NAME\n";
 
 pub fn execute(
     state: &Path,
@@ -84,6 +86,16 @@ pub fn execute(
         ["retention", rest @ ..] => {
             let args = Arguments::parse(rest, &["--min-age-days", "--keep-last", "--kind"], &[])?;
             retention::execute(CommandContext::new(state, cwd, args, dry_run)?, actor)
+        }
+        ["prune", rest @ ..] => {
+            let args = Arguments::parse(rest, &[], &[])?;
+            match args.paths.as_slice() {
+                [] | ["plan"] => {
+                    let save = !args.paths.is_empty();
+                    plan::create(CommandContext::new(state, cwd, args, dry_run)?, state, save)
+                }
+                _ => Err(usage("use prune or prune plan")),
+            }
         }
         _ => Err(usage(HELP)),
     }

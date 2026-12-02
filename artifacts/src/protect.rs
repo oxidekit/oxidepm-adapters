@@ -255,7 +255,7 @@ fn find_rule(list: &List, id: &str) -> io::Result<Rule> {
 
 /// Rules prepared for matching. A rule that names a path is also matched under the real path
 /// it resolves to, so a second route to the same directory is covered.
-struct Judge<'a> {
+pub(crate) struct Judge<'a> {
     rules: Vec<Prepared<'a>>,
 }
 
@@ -273,7 +273,7 @@ pub struct Hit<'a> {
 }
 
 impl<'a> Judge<'a> {
-    fn new(list: &'a List) -> io::Result<Self> {
+    pub(crate) fn new(list: &'a List) -> io::Result<Self> {
         let mut rules = Vec::new();
         for rule in list.rules.values() {
             let alias = (!rule.is_glob())
@@ -289,7 +289,7 @@ impl<'a> Judge<'a> {
         Ok(Self { rules })
     }
 
-    fn find(&self, path: &Resolved) -> Option<Hit<'a>> {
+    pub(crate) fn find(&self, path: &Resolved) -> Option<Hit<'a>> {
         self.rules.iter().find_map(|prepared| {
             let matches = |candidate: &Path| {
                 prepared.compiled.matches(candidate)

@@ -244,7 +244,7 @@ impl Store {
         Ok(record)
     }
 
-    fn read_shared(&self) -> io::Result<List> {
+    pub(crate) fn read_shared(&self) -> io::Result<List> {
         let Some(_lock) = self.lock(false, false)? else {
             return Ok(List::default());
         };

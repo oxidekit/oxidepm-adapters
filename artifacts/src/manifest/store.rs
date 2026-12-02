@@ -117,6 +117,10 @@ impl Manifest {
         })
     }
 
+    pub fn dir(&self) -> &PrivateDir {
+        &self.dir
+    }
+
     pub fn into_rows(self) -> BTreeMap<String, Row> {
         self.snapshot.rows
     }
