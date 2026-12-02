@@ -14,14 +14,14 @@ use oxidepm_adapter_sdk::{Host, Output, Service};
 use oxidepm_adapter_sentinel::config::Config;
 use oxidepm_adapter_sentinel::probes::Linux;
 use oxidepm_adapter_sentinel::rules::logpat::{Action, LogMatch, LogRules};
-use oxidepm_adapter_sentinel::rules::{self, heartbeat, AppPoll};
+use oxidepm_adapter_sentinel::rules::{self, heartbeat, keyring, AppPoll};
 use oxidepm_adapter_sentinel::store::Store;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::verbs::{Command, Reply, Source};
+use crate::verbs::{Command, PollStatus, Reply, Source};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_QUEUE: usize = 64;
@@ -98,8 +98,11 @@ impl Service for Sentinel {
                 let mut store = Store::preview(&self.path)?;
                 command.run(
                     &mut store,
-                    Source::Waiting,
-                    config.poll_interval_secs,
+                    PollStatus {
+                        source: Source::Waiting,
+                        interval: config.poll_interval_secs,
+                        keyring: None,
+                    },
                     now_ms(),
                     config.policy(),
                     true,
@@ -193,7 +196,19 @@ async fn run(
     let mut tick = tokio::time::interval(Duration::from_secs(u64::from(config.poll_interval_secs)));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tick.reset();
-    let mut request = Some(Box::pin(status(host.clone())));
+    let mut keyring_history = keyring::History::default();
+    let mut keyring_reading = None;
+    let keyring_enabled = config.rules.keyring.enabled;
+    let bus_path = keyring_enabled
+        .then(|| std::env::var_os(keyring::BUS_ENV).map(PathBuf::from))
+        .flatten();
+    let keyring_interval = Duration::from_secs(u64::from(config.rules.keyring.interval_secs));
+    let mut keyring_polled_at = Instant::now();
+    let mut request = Some(Box::pin(poll(
+        host.clone(),
+        keyring_enabled,
+        bus_path.as_deref(),
+    )));
     let mut changed_during_poll = BTreeSet::new();
     let mut last_poll = Instant::now();
     let mut heartbeat_raised = false;
@@ -233,35 +248,57 @@ async fn run(
                     }
                     Some(Input::Invoke { command, reply }) => {
                         let view = command.run(
-                            &mut store, source, config.poll_interval_secs, now_ms(), policy, false,
+                            &mut store,
+                            PollStatus {
+                                source,
+                                interval: config.poll_interval_secs,
+                                keyring: keyring_reading.as_ref(),
+                            },
+                            now_ms(),
+                            policy,
+                            false,
                         )?;
                         let _ = reply.send(view);
                     }
                     None => return Ok(()),
                 }
             }
-            result = async { request.as_mut().expect("pending poll").await }, if request.is_some() => {
+            (snapshot, keyring_state) = async { request.as_mut().expect("pending poll").await }, if request.is_some() => {
                 request = None;
                 let now = now_ms();
-                let complete = result.as_ref().is_some_and(AppPoll::complete);
+                let complete = snapshot.as_ref().is_some_and(AppPoll::complete);
                 source = if complete { Source::Ready } else { Source::Unavailable };
                 if complete {
                     last_poll = Instant::now();
                     heartbeat_raised = false;
                 }
+                let reading = keyring_state.map(|state| keyring_history.record(state, now));
                 store.update_with_options(now, policy, |engine, options| {
-                    if let Some(snapshot) = result {
+                    if let Some(snapshot) = snapshot {
                         snapshot.apply(engine, options, &config.rules, &changed_during_poll, now, policy);
                     }
                     rules::host::observe(&Linux, &config.rules, engine, now, policy);
+                    if let Some(observation) = reading.as_ref().and_then(keyring::Reading::observation) {
+                        observation.apply(engine, now, policy);
+                    }
+                    if !keyring_enabled {
+                        keyring::clear().apply(engine, now, policy);
+                    }
                     if complete || heartbeat_threshold.is_none() || heartbeat_raised {
                         heartbeat::observation(&config, last_poll.elapsed(), now).apply(engine, now, policy);
                     }
                 })?;
+                if reading.is_some() {
+                    keyring_reading = reading;
+                }
             }
             _ = tick.tick(), if request.is_none() => {
                 changed_during_poll.clear();
-                request = Some(Box::pin(status(host.clone())));
+                let due = keyring_enabled && keyring_polled_at.elapsed() >= keyring_interval;
+                if due {
+                    keyring_polled_at = Instant::now();
+                }
+                request = Some(Box::pin(poll(host.clone(), due, bus_path.as_deref())));
             }
             _ = async {
                 tokio::time::sleep_until(heartbeat_deadline.expect("heartbeat deadline")).await;
@@ -313,6 +350,20 @@ async fn run(
             }
         }
     }
+}
+
+async fn poll(
+    host: Host,
+    probe_keyring: bool,
+    bus_path: Option<&Path>,
+) -> (Option<AppPoll>, Option<keyring::State>) {
+    tokio::join!(status(host), async {
+        if probe_keyring {
+            Some(keyring::probe(bus_path).await)
+        } else {
+            None
+        }
+    })
 }
 
 async fn status(host: Host) -> Option<AppPoll> {

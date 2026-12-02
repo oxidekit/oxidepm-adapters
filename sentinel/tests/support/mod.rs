@@ -5,6 +5,11 @@ use serde_json::{json, Value};
 
 pub fn install(config: &str) -> (Env, String) {
     let env = Env::bare(&[]);
+    let fingerprint = import(&env, config);
+    (env, fingerprint)
+}
+
+pub fn import(env: &Env, config: &str) -> String {
     let adapter = Adapter::new(
         env!("CARGO_MANIFEST_DIR"),
         env!("CARGO_BIN_EXE_oxidepm-sentinel"),
@@ -22,7 +27,7 @@ pub fn install(config: &str) -> (Env, String) {
     assert_eq!(imported.code, 0, "{}", imported.all());
     let path = env.adapter_state_dir("sentinel");
     fs::write(path.join("config.toml"), config).unwrap();
-    (env, package.fingerprint)
+    package.fingerprint
 }
 
 pub fn enable(env: &Env, fingerprint: &str, host_args: &[&str]) -> bool {

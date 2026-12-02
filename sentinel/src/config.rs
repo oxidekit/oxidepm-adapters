@@ -108,6 +108,11 @@ impl Config {
                 "rules.stale_heartbeat.threshold is too large",
             ));
         }
+        if config.rules.keyring.interval_secs < 10 {
+            return Err(io::Error::other(
+                "rules.keyring.interval_secs must be at least 10",
+            ));
+        }
         config.rules.disk.validate()?;
         config.outputs.validate()?;
         Ok(config)
@@ -178,6 +183,23 @@ pub struct Rules {
     pub load: Rule,
     pub swap: Rule,
     pub disk: DiskRule,
+    pub keyring: KeyringRule,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeyringRule {
+    pub enabled: bool,
+    pub interval_secs: u32,
+}
+
+impl Default for KeyringRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: 60,
+        }
+    }
 }
 
 #[derive(Deserialize)]

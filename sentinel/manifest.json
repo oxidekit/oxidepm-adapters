@@ -26,7 +26,8 @@
   "permissions": {
     "host": {"level": "lifecycle", "scope": "opted-in", "admission": true},
     "events": ["lifecycle", "log"],
-    "env_pass": [],
+    "env_pass": ["OXIDEPM_SESSION_BUS"],
+    "connect_env_socket": ["OXIDEPM_SESSION_BUS"],
     "network": {"mode": "none"},
     "fs": {"read": ["$STATE", "/proc/loadavg", "/proc/meminfo"], "write": ["$STATE"]},
     "spawn": {"mode": "none"},

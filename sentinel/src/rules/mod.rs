@@ -8,6 +8,7 @@ use crate::delta::{Engine, Key, Policy, Reading, Sample, Severity, Subject};
 
 pub mod heartbeat;
 pub mod host;
+pub mod keyring;
 pub mod lifecycle;
 pub mod logpat;
 mod status;

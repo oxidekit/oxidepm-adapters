@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use oxidepm_adapter_proto::messages::InvokeResult;
 use oxidepm_adapter_sdk::Output;
 use oxidepm_adapter_sentinel::delta::{Feedback, Item, Policy};
+use oxidepm_adapter_sentinel::rules::keyring;
 use oxidepm_adapter_sentinel::store::{RuleStats, Store};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -42,6 +43,12 @@ impl Source {
     }
 }
 
+pub struct PollStatus<'a> {
+    pub source: Source,
+    pub interval: u32,
+    pub keyring: Option<&'a keyring::Reading>,
+}
+
 impl Command {
     pub fn parse(args: Vec<String>) -> Result<Self, Reply> {
         match args.as_slice() {
@@ -67,12 +74,16 @@ impl Command {
     pub fn run(
         self,
         store: &mut Store,
-        source: Source,
-        interval: u32,
+        status: PollStatus<'_>,
         now: u64,
         policy: Policy,
         dry_run: bool,
     ) -> std::io::Result<Reply> {
+        let PollStatus {
+            source,
+            interval,
+            keyring,
+        } = status;
         Ok(match self {
             Self::Status => {
                 let open = store
@@ -80,20 +91,30 @@ impl Command {
                     .items()
                     .filter(|(_, feedback)| feedback.is_none())
                     .count();
-                Reply::ok(
-                    format!(
-                        "Daemon status: {} (polls every {interval}s)\nOpen items: {open}\nLedger entries: {} (would publish)\nOutput errors: {}\nDropped by rate: {}\n",
-                        source.as_str(),
-                        store.records().len(),
-                        store.output_errors(),
-                        store.dropped_by_rate(),
-                    ),
-                    json!({
-                        "source": source, "poll_interval_secs": interval, "open_items": open,
-                        "ledger_entries": store.records().len(), "disposition": "would_publish",
-                        "output_errors": store.output_errors(), "dropped_by_rate": store.dropped_by_rate()
-                    }),
-                )
+                let mut text = format!(
+                    "Daemon status: {} (polls every {interval}s)\nOpen items: {open}\nLedger entries: {} (would publish)\nOutput errors: {}\nDropped by rate: {}\n",
+                    source.as_str(),
+                    store.records().len(),
+                    store.output_errors(),
+                    store.dropped_by_rate(),
+                );
+                let mut data = json!({
+                    "source": source, "poll_interval_secs": interval, "open_items": open,
+                    "ledger_entries": store.records().len(), "disposition": "would_publish",
+                    "output_errors": store.output_errors(), "dropped_by_rate": store.dropped_by_rate()
+                });
+                if let Some(reading) = keyring {
+                    let value = reading.state.as_str();
+                    write!(text, "Keyring health is {value}").expect("write to string");
+                    if let Some(detail) = &reading.detail {
+                        write!(text, " ({detail})").expect("write to string");
+                    }
+                    text.push('\n');
+                    data["keyring"] = json!({
+                        "value": value, "detail": reading.detail, "evidence_ids": [reading.evidence_id]
+                    });
+                }
+                Reply::ok(text, data)
             }
             Self::Bar => match store.bar() {
                 Ok(doc) => Reply::ok(format!("{doc}\n"), doc),
@@ -235,6 +256,8 @@ fn reading(item: &Item) -> String {
         "load" => format!("{}.{:02} load", value / 100, value % 100),
         "swap" => format!("{value}% swap used"),
         "disk" => format!("{value} MiB below floor"),
+        "keyring" if value == 1 => "locked".into(),
+        "keyring" if value == 2 => "absent".into(),
         _ => value.to_string(),
     }
 }
@@ -304,8 +327,11 @@ mod tests {
         let reply = command
             .run(
                 &mut store,
-                Source::Ready,
-                60,
+                PollStatus {
+                    source: Source::Ready,
+                    interval: 60,
+                    keyring: None,
+                },
                 0,
                 Config::default().policy(),
                 false,
@@ -357,8 +383,11 @@ mod tests {
         let reply = Command::Stats
             .run(
                 &mut store,
-                Source::Ready,
-                60,
+                PollStatus {
+                    source: Source::Ready,
+                    interval: 60,
+                    keyring: None,
+                },
                 0,
                 Config::default().policy(),
                 false,

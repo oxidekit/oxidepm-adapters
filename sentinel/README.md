@@ -90,6 +90,53 @@ Each failed host probe produces an `unknown` item with the error kind. Disk item
 the number of MiB below the configured floor. Set `enabled = true` in `[rules.load]` or
 `[rules.swap]` to turn those probes on.
 
+## Keyring health
+
+Sentinel can check whether the session's Secret Service is running and whether its
+default collection is locked. The rule is disabled by default.
+
+Give the OxidePM daemon the absolute path to the session bus socket. For the systemd
+user service, run `systemctl --user edit oxidepmd.service` and add this drop-in.
+
+```ini
+[Service]
+Environment=OXIDEPM_SESSION_BUS=%t/bus
+```
+
+Restart with `systemctl --user restart oxidepmd.service`. For example, the value can
+be `/run/user/1000/bus`. The daemon checks that the socket exists, belongs to the
+daemon user and is outside the OxidePM home when Sentinel starts.
+
+Enable the check in Sentinel's `config.toml`.
+
+```toml
+[rules.keyring]
+enabled = true
+interval_secs = 60
+```
+
+The minimum interval is 10 seconds. Sentinel checks on the first poll and again on
+the next regular poll after the interval elapses. Accept the updated Sentinel
+permission fingerprint to pass the variable and allow connections to that one
+socket.
+
+Sentinel uses four read-only D-Bus calls. It calls `Hello` and `NameHasOwner` on
+the bus daemon, `ReadAlias("default")` on the Secret Service, and
+`org.freedesktop.DBus.Properties.Get` for the collection's `Locked` property.
+The calls do not request service activation.
+
+- `locked` raises a warning for the default collection.
+- `absent` raises a warning when the Secret Service or its default collection is
+  missing. A checked service that was previously present can report that it stopped.
+- `unlocked` clears the warning.
+- `unknown` appears in `oxidepm sentinel status` for a failed check, with the
+  error kind or `bus not configured`. It leaves existing warnings in place and
+  raises no new alert.
+
+Sentinel never reads, prompts for, stores or types a password or any secret. It
+never calls `Unlock`, `GetSecret`, `SearchItems` or any write method. The person
+enters the password directly in the keyring's own prompt when needed.
+
 ## Live log rules
 
 Add `[[log_rules]]` entries to the same `config.toml`. Select exact app names and supply

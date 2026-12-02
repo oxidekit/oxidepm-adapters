@@ -1,4 +1,5 @@
 pub mod config;
+pub mod dbus;
 pub mod delta;
 mod out;
 pub mod probes;
