@@ -1,6 +1,7 @@
 //! Runs work under caps and keeps an append-only run record.
 
 pub mod caps;
+pub mod exec;
 mod files;
 pub mod line_judge;
 pub mod record;
