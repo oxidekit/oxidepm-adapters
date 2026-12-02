@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "suite": "workspace.tests",
+  "started": 1000,
+  "finished": 2000,
+  "exit_code": 0,
+  "tests": {"total": 120, "passed": 120, "failed": 0, "errors": 0, "skipped": 0},
+  "results_file": "out/results.xml",
+  "survivors": 0,
+  "proof_class": "integration",
+  "notes": "Workspace test run"
+}

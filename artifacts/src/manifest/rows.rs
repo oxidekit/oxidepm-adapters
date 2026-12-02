@@ -21,7 +21,7 @@ pub(super) enum Kind {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) enum ProofClass {
+pub enum ProofClass {
     BotProven,
     #[default]
     Compiled,
@@ -65,7 +65,7 @@ pub(super) fn valid_hash(hash: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-pub(super) fn token(value: &str, label: &str, limit: usize) -> io::Result<()> {
+pub(crate) fn token(value: &str, label: &str, limit: usize) -> io::Result<()> {
     if value.is_empty()
         || value.len() > limit
         || !value
@@ -93,7 +93,7 @@ pub(super) fn check_note(note: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn normalize_path(raw: &str) -> io::Result<String> {
+pub(crate) fn normalize_path(raw: &str) -> io::Result<String> {
     if raw.len() > MAX_PATH_BYTES {
         return Err(usage(format!(
             "a path must be at most {MAX_PATH_BYTES} bytes"

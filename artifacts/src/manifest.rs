@@ -7,7 +7,7 @@ mod plan;
 mod quarantine;
 mod retention;
 mod roots;
-mod rows;
+pub(crate) mod rows;
 mod store;
 mod verify;
 

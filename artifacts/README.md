@@ -227,3 +227,23 @@ Quarantined files retain their relative paths under
 `.oxidepm-quarantine/PLAN_ID/`. Quarantine uses the same disk space as the
 original files. Space is reclaimed only when a person removes the
 quarantined files by hand.
+
+## Run result files
+
+A runner writes a UTF-8 JSON file that follows
+[the run result schema](schemas/run-result.schema.json). The file can be at most
+256 KiB. It contains these fields.
+
+| Field | Value |
+| --- | --- |
+| `schema` | The integer `1`. |
+| `suite` | 1 to 64 ASCII letters, digits, dots, hyphens or underscores. |
+| `started`, `finished` | Unix milliseconds. `finished` must be at least `started`. |
+| `exit_code` | The runner's signed 32-bit exit status. |
+| `tests` | Nonnegative integers `total`, `passed`, `failed`, `errors` and `skipped`. The four outcome counts must sum to `total`. |
+| `results_file` | Optional path to the per-test results file, relative to the working directory. The path follows the manifest path rules. |
+| `survivors` | Optional nonnegative count of surviving processes. |
+| `proof_class` | The class claimed by the runner. Use `bot-proven`, `compiled`, `unit`, `integration` or `container`. |
+| `notes` | Optional single line without control characters. |
+
+Omit optional fields whose values are unknown. Extra fields are refused.
