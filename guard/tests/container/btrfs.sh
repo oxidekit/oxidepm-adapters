@@ -4,6 +4,10 @@ umask 077
 
 btrfs_cleanup() {
     local status=$? index failed=0
+    if [[ -n ${check_pid:-} ]]; then
+        kill -TERM "$check_pid" 2>/dev/null || :
+        wait "$check_pid" || :
+    fi
     for ((index=${#mounts[@]}-1; index>=0; index--)); do
         if mountpoint -q -- "${mounts[index]}"; then
             umount -- "${mounts[index]}" || failed=1

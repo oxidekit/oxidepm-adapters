@@ -3,12 +3,26 @@ if [[ ${1:-} != mounted ]]; then
     source /proof/btrfs.sh
     btrfs_fixture 512
     mkdir -p "$mount/lanes/"{clone,nested/foreign,protected,swap} "$mount/keep"
+    chown proof:proof "$mount/lanes" "$mount/lanes/"{clone,nested,nested/foreign,protected,swap} "$mount/keep"
+    runuser -u proof -- bash "$0" mounted "$mount" &
+    check_pid=$!
+    # The ledger excludes lanes that already contain a mount. Add one after
+    # the plan so the apply step must check the boundary again.
+    while [[ ! -e $PROOF_WORK/nested.requested ]]; do
+        if ! kill -0 "$check_pid" 2>/dev/null; then
+            wait "$check_pid"
+            exit 1
+        fi
+        sleep 0.05
+    done
     btrfs_nested_mount "$mount/lanes/nested/foreign"
     printf 'nested mount\n' > "$mount/lanes/nested/foreign/marker"
     chmod a+r "$mount/lanes/nested/foreign/marker"
-    chown proof:proof "$mount/lanes" "$mount/lanes/"{clone,nested,protected,swap} "$mount/keep"
-    runuser -u proof -- bash "$0" mounted "$mount"
-    exit
+    touch "$PROOF_WORK/nested.ready"
+    status=0
+    wait "$check_pid" || status=$?
+    check_pid=
+    exit "$status"
 fi
 
 source /proof/common.sh
@@ -50,6 +64,8 @@ wait_for 10000 'the cleanup ledger scan' ledger_ready
 guard_result 0 ledger lane-state clone=merged nested=merged >/dev/null
 plan=$(cleanup_plan clone nested)
 approval=$(approve_cleanup "$plan")
+touch "$PROOF_WORK/nested.requested"
+wait_for 10000 'the nested mount to be installed' test -e "$PROOF_WORK/nested.ready"
 result=$(apply_cleanup "$(jq -er .plan_id <<< "$plan")" "$approval")
 assert_json 'cleanup must report reclaim and record the skipped mount' "$result" \
     --arg foreign "$lanes/nested/foreign" --argjson du "$du_bytes" '

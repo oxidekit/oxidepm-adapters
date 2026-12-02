@@ -182,6 +182,8 @@ main() {
     trap 'exit 143' TERM
     local log=$work/container.log rc=0
     echo "Results: $work/results.log"
+    printf 'Adapters commit %s\n' "$(git -C "$root" rev-parse HEAD)"
+    printf 'Core commit %s\n' "$(git -C "$core" rev-parse HEAD)"
     echo 'aarch64: SKIPPED (emulated build not run on a shared machine)'
     : > "$log"
     if [[ $(uname -m) != x86_64 || $(docker info --format '{{.Architecture}}') != x86_64 ]]; then

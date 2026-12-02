@@ -8,11 +8,16 @@ if [[ ${1:-} != mounted ]]; then
         btrfs filesystem usage -b "$mount" > "$PROOF_WORK/usage"
         awk '
             function bytes(value) { sub(/B$/, "", value); return value }
+            function used(line) {
+                sub(/^.*Used:[[:space:]]*/, "", line)
+                sub(/[^0-9].*$/, "", line)
+                return line
+            }
             /Device size:/ { print "device_total_bytes", bytes($NF) }
             /Device allocated:/ { print "allocated_bytes", bytes($NF) }
             /Device unallocated:/ { print "unallocated_bytes", bytes($NF) }
-            /^[[:space:]]*Data,single:/ { print "data_used_bytes", bytes($NF) }
-            /^[[:space:]]*Metadata,DUP:/ { print "metadata_used_bytes", bytes($NF) }
+            /^[[:space:]]*Data,single:/ { print "data_used_bytes", used($0) }
+            /^[[:space:]]*Metadata,DUP:/ { print "metadata_used_bytes", used($0) }
         ' "$PROOF_WORK/usage"
     }
     for ((index=1; index<=28; index++)); do

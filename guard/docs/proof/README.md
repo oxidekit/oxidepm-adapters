@@ -20,9 +20,18 @@ local Cargo cache and eight build jobs.
 The runtime image defaults to `ubuntu:26.04`. Use `GUARD_PROOF_BASE_IMAGE` to
 select another apt-based glibc image with a runtime compatible with the
 host-built binaries. The image build needs the base image and apt packages for
-jq and util-linux. The suite runs in a fresh unprivileged container with Docker
+btrfs-progs, jq, and util-linux. The suite uses fresh containers with Docker
 networking disabled. A compatible host kernel must support Guard's sandbox
-grant. The suite reports aarch64 as skipped.
+grant and btrfs. The suite reports aarch64 and the separate sudoers check as
+skipped.
+
+Only the ledger, space, and cleanup btrfs scenarios use a privileged
+container. They attach disposable images to the host kernel's loop devices.
+Keep the results directory private. Docker mounts its btrfs fixture
+subdirectory with private propagation. The fixture starts one image at a time,
+unmounts its nested mounts and filesystem, and detaches the device it
+recorded. The runner checks the host for remaining proof mounts and loop
+attachments and saves both listings.
 
 Each scenario starts a real daemon in a new private `OXIDEPM_HOME` and imports
 the local Guard archive by SHA-256. The install scenario checks the grant
@@ -43,3 +52,14 @@ log has one successful record per job. The override scenario
 uses the main socket and a local pseudoterminal to enter the approval
 confirmation. The status-file scenario passes the live file to the same
 schema checker used by the Rust integration tests.
+
+The ledger compares own and shared bytes with `btrfs filesystem du --raw`
+within one filesystem block. The space fixture compares all five byte
+readings with `btrfs filesystem usage -b` and checks the alert and balance
+suggestion while the filesystem has little unallocated space. The cleanup
+fixture confirms approval at a pseudoterminal, then checks the filesystem
+and the job report for actual reclaim, skipped mounts, and refused targets.
+
+The unprivileged access checks exercise actor denials and their audit records,
+protected paths and names, Guard process loss during active work, and lane
+roots outside the installed filesystem grant.
