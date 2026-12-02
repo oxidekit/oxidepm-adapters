@@ -1,7 +1,7 @@
 //! The adapter's service: the `unreal` verb (run one program and report) and the runtime.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -165,7 +165,7 @@ fn invoke_blocking(call: InvokeParams, state: &Path, out: &Output) -> InvokeResu
         Err(why) => return fail(out, 2, format!("{why}\n{USAGE}")),
     };
     let result = if req.kind == Kind::Game {
-        run::run(&req).map(GatedResult::from)
+        run::run(&req, &STOPPING).map(GatedResult::from)
     } else {
         gate::run_gated(&req, &opts, out, &STOPPING)
     };
@@ -232,7 +232,9 @@ fn invoke_blocking(call: InvokeParams, state: &Path, out: &Output) -> InvokeResu
 #[async_trait]
 impl Service for Adapter {
     async fn event(self: Arc<Self>, _: EventParams) {}
-    async fn shutdown(self: Arc<Self>) {}
+    async fn shutdown(self: Arc<Self>) {
+        STOPPING.store(true, Ordering::Relaxed);
+    }
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
         let blocking =

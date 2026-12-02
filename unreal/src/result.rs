@@ -26,6 +26,8 @@ pub struct RunResult {
     pub engine_version: Option<String>,
     pub kind: String,
     pub timed_out: bool,
+    #[serde(skip)]
+    pub stopped: bool,
     pub dry_run: bool,
     /// The program and its arguments, as started.
     pub argv: Vec<String>,
@@ -137,6 +139,7 @@ mod tests {
             engine_version: Some("5.5.0".into()),
             kind: "ubt".into(),
             timed_out: false,
+            stopped: false,
             dry_run: false,
             argv: vec!["Build.sh".into()],
             warnings: vec![],

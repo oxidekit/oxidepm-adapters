@@ -36,8 +36,8 @@ inside the directory the command is run in; a path with `..` or a link that lead
 
 The program runs in its own process group, with no input and a small environment of its own
 (`PATH=/usr/bin:/bin`, and `HOME` and `TMPDIR` under the work directory); nothing of the adapter's or the
-daemon's environment is passed on. At the end (or at the time limit) the whole group is ended, so
-nothing the program started stays behind. The exit code of the command is `0` when the program succeeded
+daemon's environment is passed on. The adapter ends the whole group when the program exits, hits
+its time limit or the adapter shuts down. The exit code of the command is `0` when the program succeeded
 (or for a dry run), `1` when it failed, timed out or ran out of wait time, and `2` when the request was refused.
 
 ### Result

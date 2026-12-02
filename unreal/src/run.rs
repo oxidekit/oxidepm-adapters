@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_unreal::parse::Parser;
@@ -28,8 +28,9 @@ static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone)]
 pub struct Request {
     pub kind: Kind,
-    /// The directory the verb was invoked in: the project, and the only place written to.
+    /// The project directory the verb was invoked in.
     pub cwd: PathBuf,
+    /// The adapter state directory shared by command invocations.
     pub state: PathBuf,
     pub engine: Option<PathBuf>,
     pub exe: Option<PathBuf>,
@@ -241,7 +242,7 @@ fn kill_group(pid: u32) {
 }
 
 /// Run `req`. `Err` means nothing was started.
-pub fn run(req: &Request) -> Result<RunResult, Refused> {
+pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
     let stamp = {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -263,6 +264,7 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
         engine_version: prepared.engine_version.clone(),
         kind: req.kind.name().to_string(),
         timed_out: false,
+        stopped: false,
         dry_run: req.dry_run,
         argv,
         warnings: prepared.warnings.clone(),
@@ -331,7 +333,13 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
 
     let deadline = started + req.timeout;
     let mut timed_out = false;
+    let mut stopped = false;
     let status = loop {
+        if stop.load(Ordering::Relaxed) {
+            stopped = true;
+            kill_group(pid);
+            break child.wait().ok();
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() >= deadline => {
@@ -353,10 +361,11 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
 
     let exit_code = status.and_then(|s| s.code());
     let mut result = base;
-    result.ok = !timed_out && exit_code == Some(0);
+    result.ok = !timed_out && !stopped && exit_code == Some(0);
     result.exit_code = exit_code;
     result.wall_s = (wall_s * 1000.0).round() / 1000.0;
     result.timed_out = timed_out;
+    result.stopped = stopped;
     result.key_lines = scan.key_lines;
     result.parsed = parsed;
     if result.engine_version.is_none() {
@@ -368,6 +377,11 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(req: &Request) -> Result<RunResult, Refused> {
+        super::run(req, &AtomicBool::new(false))
+    }
+
     use std::os::unix::fs::symlink;
 
     fn fixtures() -> PathBuf {
@@ -759,5 +773,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_engine_version(&fake.engine), None);
+    }
+
+    #[test]
+    fn stopping_ends_the_running_program_group() {
+        let fake = Fake::with("hang", "", "sleep 30 &");
+        let mut req = fake.request(Kind::Ubt);
+        req.timeout = Duration::from_secs(4);
+        let logs = fake.project.join(&req.work).join("logs");
+        let stop = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let run = scope.spawn(|| super::run(&req, &stop).unwrap());
+            let ready = oxidepm_runtime_testkit::wait_for(3, || {
+                fs::read_dir(&logs).is_ok_and(|mut files| {
+                    files.any(|file| {
+                        file.ok()
+                            .and_then(|file| fs::read_to_string(file.path()).ok())
+                            .is_some_and(|text| text.contains("FAKE_HANG_READY"))
+                    })
+                })
+            });
+            stop.store(true, Ordering::Relaxed);
+            let result = run.join().unwrap();
+            assert!(ready, "{result:?}");
+            result
+        });
+        assert!(result.stopped);
+        assert!(!result.ok);
+        assert!(!result.timed_out);
+        assert!(result.exit_code.is_none());
     }
 }

@@ -17,6 +17,7 @@ use crate::run::{self, Refused, Request};
 
 const POLL: Duration = Duration::from_millis(100);
 const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
+const SHUTTING_DOWN: &str = "adapter is shutting down";
 
 pub struct GateOpts {
     pub slots: u8,
@@ -67,17 +68,20 @@ pub struct GatedResult {
 
 impl From<RunResult> for GatedResult {
     fn from(run: RunResult) -> Self {
-        let fail_kind = if run.timed_out {
+        let fail_kind = if run.stopped {
+            Some(FailKind::Wait)
+        } else if run.timed_out {
             Some(FailKind::Timeout)
         } else if !run.ok {
             Some(FailKind::Build)
         } else {
             None
         };
+        let error = run.stopped.then(|| SHUTTING_DOWN.to_owned());
         Self {
             run,
             fail_kind,
-            error: None,
+            error,
             waits: Vec::new(),
             attempts: Vec::new(),
             gate: None,
@@ -324,10 +328,13 @@ fn run_with_proc(
     proc: &dyn ProcReader,
     progress: &dyn Fn(&str),
 ) -> Result<GatedResult, Refused> {
-    let preview = run::run(&Request {
-        dry_run: true,
-        ..req.clone()
-    })?;
+    let preview = run::run(
+        &Request {
+            dry_run: true,
+            ..req.clone()
+        },
+        stop,
+    )?;
     let engine = req.engine.as_ref().expect("the engine was validated");
     let id = engine_id(engine).map_err(|error| Refused(format!("engine directory: {error}")))?;
     if req.dry_run {
@@ -358,7 +365,7 @@ fn run_with_proc(
         Err(error) => {
             let error = match error {
                 WaitError::Limit(reason) => format!("waited {} s: {reason}", opts.wait.as_secs()),
-                WaitError::Stopped => "adapter is shutting down".into(),
+                WaitError::Stopped => SHUTTING_DOWN.into(),
                 WaitError::Refused(error) => return Err(error),
             };
             let mut result = GatedResult::from(preview);
@@ -382,7 +389,7 @@ fn run_attempts(
 ) -> Result<GatedResult, Refused> {
     let mut attempts = Vec::new();
     loop {
-        let mut run = run::run(req)?;
+        let mut run = run::run(req, waiter.stop)?;
         let ended_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -395,6 +402,7 @@ fn run_attempts(
         });
 
         let conflict = !run.timed_out
+            && !run.stopped
             && (run.parsed.conflicting_instance
                 || (req.kind == Kind::Ubt && run.exit_code == Some(10)));
         if conflict {
@@ -426,7 +434,7 @@ fn run_attempts(
                     Err(WaitError::Limit(_)) => {}
                     Err(WaitError::Stopped) => {
                         result.fail_kind = Some(FailKind::Wait);
-                        result.error = Some("adapter is shutting down".into());
+                        result.error = Some(SHUTTING_DOWN.into());
                     }
                     Err(WaitError::Refused(error)) => return Err(error),
                 }
