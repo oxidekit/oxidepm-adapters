@@ -1,6 +1,6 @@
 //! Private ledger storage. The journal is replayed under a lock shared by all readers and writers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use crate::files::{invalid, open_private, private_dir, write_atomic};
 use crate::journal::{hash, Journal};
 use crate::lock::check_locked;
 use crate::proposal::Proposal;
+use crate::proposal_history::{ProposalHistory, ProposalRecord};
 use crate::roads::RoadRecord;
 use crate::row::check_id;
 use crate::stage::StageSignOff;
@@ -128,6 +129,7 @@ pub struct Ledger {
     pub(crate) name: String,
     pub snapshot: Snapshot,
     pub records: Vec<Record>,
+    proposal_records: BTreeMap<u64, ProposalRecord>,
     pub(crate) initial_finished_rows: u64,
     pub(crate) event_times: Vec<Option<u64>>,
     pub(crate) active_changes: BTreeMap<String, Vec<usize>>,
@@ -149,6 +151,7 @@ impl Ledger {
                 rows: BTreeMap::new(),
             },
             records: Vec::new(),
+            proposal_records: BTreeMap::new(),
             initial_finished_rows: road.finished_rows,
             event_times: Vec::new(),
             active_changes: BTreeMap::new(),
@@ -183,6 +186,43 @@ impl Ledger {
             .history_len
             .checked_add(1)
             .ok_or_else(|| invalid("history sequence exhausted"))
+    }
+
+    pub fn proposal_record(&self, sequence: u64) -> Option<&ProposalRecord> {
+        self.proposal_records.get(&sequence)
+    }
+
+    pub(crate) fn applied_proposal(&self, id: &str) -> Option<(&Record, &ProposalRecord)> {
+        let (&sequence, proposal) = self
+            .proposal_records
+            .iter()
+            .find(|(_, record)| record.entry.approval_id == id)?;
+        self.records
+            .get((sequence - 1) as usize)
+            .map(|record| (record, proposal))
+    }
+
+    pub(crate) fn row_record(
+        &self,
+        operation: Operation,
+        row_id: String,
+        before: Option<Row>,
+        after: Option<Row>,
+        evidence: Option<EvidenceLink>,
+        at: u64,
+    ) -> io::Result<Record> {
+        Record::new(Entry {
+            sequence: self.next_sequence()?,
+            previous_sha256: self.snapshot.history_sha256.clone(),
+            operation,
+            row_id,
+            moved_at: moved(before.as_ref(), after.as_ref()).then_some(at),
+            before,
+            after,
+            evidence,
+            stage_sign_off: None,
+            road: None,
+        })
     }
 
     pub(crate) fn apply(&mut self, record: Record, line: &[u8]) -> io::Result<()> {
@@ -434,18 +474,7 @@ impl Store {
             evidence.as_ref(),
         )?;
         let at = self.now();
-        let record = Record::new(Entry {
-            sequence: ledger.next_sequence()?,
-            previous_sha256: ledger.snapshot.history_sha256.clone(),
-            operation,
-            row_id,
-            moved_at: moved(before.as_ref(), after.as_ref()).then_some(at),
-            before,
-            after,
-            evidence,
-            stage_sign_off: None,
-            road: None,
-        })?;
+        let record = ledger.row_record(operation, row_id, before, after, evidence, at)?;
         if dry_run {
             ledger.apply(record.clone(), &record.line()?)?;
         } else {
@@ -554,14 +583,23 @@ impl Store {
         let road = self.road()?;
         let mut ledger = Ledger::new(&self.name, road.unwrap_or(INITIAL_ROAD));
         let journal = self.journal();
+        let proposals = ProposalHistory::open(&self.dir)?;
+        let mut approval_ids = HashSet::new();
         let suffix = journal.replay(recover, |record, line| {
             ledger.apply(record, line)?;
+            let digest = ledger
+                .snapshot
+                .history_sha256
+                .as_deref()
+                .expect("replayed record");
+            let row = ledger.records.last().expect("replayed record");
+            if let Some(proposal) = proposals.get(digest, row)? {
+                if !approval_ids.insert(proposal.entry.approval_id.clone()) {
+                    return Err(invalid("duplicate approval ID in proposal history"));
+                }
+                ledger.proposal_records.insert(row.entry.sequence, proposal);
+            }
             if let Some(times) = times {
-                let digest = ledger
-                    .snapshot
-                    .history_sha256
-                    .as_deref()
-                    .expect("replayed record");
                 ledger.event_times.push(times.get(digest)?);
             }
             Ok(())

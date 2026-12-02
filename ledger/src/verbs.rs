@@ -33,6 +33,7 @@ const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     stage sign-off NAME STAGE APPROVAL_ID\n\
     proposals [--offset N]\n\
     proposals show APPROVAL_ID\n\
+    accept APPROVAL_ID\n\
     road new NAME --reason TEXT [--rows ROWS_JSON]\n\
     road undo NAME\n\
     add NAME ROW_JSON\n\
@@ -78,12 +79,16 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
     if let ["stale", rest @ ..] = args.as_slice() {
         return stale_rows(state, rest);
     }
-    if let ["proposals", rest @ ..] = args.as_slice() {
+    if let [command @ ("proposals" | "accept"), rest @ ..] = args.as_slice() {
         let approvals = ProposalApprovals {
             actor,
             request: &|request| approval::send(host, request),
         };
-        return proposals(state, &approvals, rest);
+        return match (*command, rest) {
+            ("proposals", _) => proposals(state, &approvals, rest),
+            ("accept", [id]) => accept_proposal(state, &approvals, id, dry_run),
+            _ => Err(usage()),
+        };
     }
     if let ["feeder", rest @ ..] = args.as_slice() {
         return feeder(state, host, rest, dry_run, actor);
@@ -376,6 +381,30 @@ fn proposals(state: &Path, approvals: &ProposalApprovals<'_>, args: &[&str]) -> 
         }
         _ => Err(usage()),
     }
+}
+
+fn accept_proposal(
+    state: &Path,
+    approvals: &ProposalApprovals<'_>,
+    id: &str,
+    dry_run: bool,
+) -> io::Result<Reply> {
+    let accepted = approvals.accept(state, id, dry_run)?;
+    let row = &accepted.record.entry.row_id;
+    let mut text = if accepted.already_applied {
+        format!("Proposal {id} was already applied to row {row}.\n")
+    } else {
+        format!("Applied proposal {id} to row {row}.\n")
+    };
+    if let Some(warning) = &accepted.warning {
+        writeln!(text, "{warning}").expect("write to string");
+    } else {
+        writeln!(text, "Consumed approval {id}.").expect("write to string");
+    }
+    let code = i32::from(accepted.warning.is_some());
+    let mut reply = Reply::ok(text, serde_json::to_value(accepted)?);
+    reply.exit_code = code;
+    Ok(reply)
 }
 
 fn stage(state: &Path, approvals: &StageApprovals<'_>, args: &[&str]) -> io::Result<Reply> {
@@ -737,15 +766,19 @@ fn stale_rows(state: &Path, args: &[&str]) -> io::Result<Reply> {
 
 fn history(store: &Store, name: &str, after: u64) -> io::Result<Reply> {
     let ledger = store.read()?;
-    let (records, more) = page(
+    let (entries, more) = page(
         ledger
             .records
             .iter()
-            .filter(|record| record.entry.sequence > after),
+            .filter(|record| record.entry.sequence > after)
+            .map(|record| (record, ledger.proposal_record(record.entry.sequence))),
     )?;
-    let next_after = more.then(|| records.last().expect("nonempty page").entry.sequence);
+    let next_after = more.then(|| entries.last().expect("nonempty page").0.entry.sequence);
     let mut text = format!("{name}: {} history records\n", ledger.snapshot.history_len);
-    for record in &records {
+    let mut records = Vec::with_capacity(entries.len());
+    let mut proposal_records = Vec::new();
+    for (record, proposal) in entries {
+        records.push(record);
         let entry = &record.entry;
         if let Some(sign_off) = &entry.stage_sign_off {
             writeln!(
@@ -782,14 +815,24 @@ fn history(store: &Store, name: &str, after: u64) -> io::Result<Reply> {
         if let Some(link) = &entry.evidence {
             write_evidence(&mut text, link);
         }
+        if let Some(proposal) = proposal {
+            proposal_records.push(proposal);
+            writeln!(
+                text,
+                "  Applied proposal {} from {}, approved by {}.",
+                proposal.entry.approval_id, proposal.entry.requester, proposal.entry.decider,
+            )
+            .expect("write to string");
+        }
     }
     if let Some(next) = next_after {
         writeln!(text, "More records available with --after {next}.").expect("write to string");
     }
-    Ok(Reply::ok(
-        text,
-        json!({"name": name, "records": records, "next_after": next_after}),
-    ))
+    let mut result = json!({"name": name, "records": records, "next_after": next_after});
+    if !proposal_records.is_empty() {
+        result["proposal_records"] = json!(proposal_records);
+    }
+    Ok(Reply::ok(text, result))
 }
 
 fn write_evidence(text: &mut String, link: &EvidenceLink) {

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use oxidepm_adapter_proto::messages::ActorView;
-use oxidepm_core::approval::{valid_id, Approval, ApprovalState};
+use oxidepm_core::approval::{sanitize_text, valid_id, Approval, ApprovalState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -14,7 +14,8 @@ use crate::evidence::{Evidence, EvidenceLink};
 use crate::files::invalid;
 use crate::lock::is_human;
 use crate::proposal::{input, Proposal};
-use crate::{Row, RowState, Store};
+use crate::proposal_history::{AppliedProposal, ProposalHistory, ProposalRecord};
+use crate::{Operation, Record, Row, RowState, Store};
 
 const KIND: &str = "ledger.move";
 const HANDLER: &str = "ledger";
@@ -54,6 +55,14 @@ pub struct ProposalPreview {
 pub struct Progress {
     pub state: RowState,
     pub step: u8,
+}
+
+#[derive(Serialize)]
+pub struct AcceptedProposal {
+    pub record: Record,
+    pub proposal_record: ProposalRecord,
+    pub already_applied: bool,
+    pub warning: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +142,104 @@ impl ProposalApprovals<'_> {
         Ok(preview)
     }
 
+    pub fn accept(&self, state: &Path, id: &str, dry_run: bool) -> io::Result<AcceptedProposal> {
+        self.check_human()?;
+        if dry_run {
+            return Err(input("accepting a proposal requires a live invocation"));
+        }
+        let approval = self.get(id)?;
+        if !matches!(
+            approval.state,
+            ApprovalState::Approved | ApprovalState::Consumed | ApprovalState::Expired
+        ) {
+            return Err(expected_approved(approval.state));
+        }
+        let proposal = Proposal::bound(&approval)?;
+        let store = Store::open(state, &proposal.ledger)?;
+        let _lock = store
+            .lock(false, true)?
+            .ok_or_else(|| invalid(format!("no row with ID {:?}", proposal.row)))?;
+        let mut ledger = store.replay(true)?;
+        let applied = ledger.applied_proposal(id);
+        let already_applied = applied.is_some();
+        let (record, proposal_record) = if let Some((row, history)) = applied {
+            if !history.entry.matches(&approval) {
+                return Err(invalid(
+                    "already applied proposal does not match its approval",
+                ));
+            }
+            (row.clone(), history.clone())
+        } else {
+            if approval.state != ApprovalState::Approved {
+                return Err(expected_approved(approval.state));
+            }
+            let after =
+                store.proposal_row(&ledger.snapshot, &proposal, self.actor, &approval.requester)?;
+            let at = after.updated_at;
+            let before = ledger.snapshot.rows.get(&proposal.row).cloned();
+            let row =
+                ledger.row_record(Operation::Set, proposal.row, before, Some(after), None, at)?;
+            let history = AppliedProposal::record(&approval, &row)?;
+            (row, history)
+        };
+
+        // Lock acquisition and row validation can take time. Check the state again
+        // before the durable write and keep the lock through the consume attempt.
+        let current = self.get(id)?;
+        if !same_binding(&approval, &current) {
+            return Err(invalid(
+                "proposal approval changed while preparing the move",
+            ));
+        }
+        if current.state != ApprovalState::Approved {
+            if already_applied {
+                return Err(io::Error::other(format!(
+                    "proposal {id} was already applied. Approval is {}",
+                    current.state.as_str()
+                )));
+            }
+            return Err(expected_approved(current.state));
+        }
+        if !already_applied {
+            let at = record
+                .entry
+                .after
+                .as_ref()
+                .expect("proposal row")
+                .updated_at;
+            ProposalHistory::stage(&store.dir, &proposal_record)?;
+            store.append(&mut ledger, &record, at)?;
+        }
+        let warning = self.consume(&current).err().map(|error| {
+            let detail = sanitize_text(&error.to_string());
+            format!(
+                "Warning: Could not confirm consumption of approval {id}. {}",
+                &detail[..detail.floor_char_boundary(512)]
+            )
+        });
+        Ok(AcceptedProposal {
+            record,
+            proposal_record,
+            already_applied,
+            warning,
+        })
+    }
+
+    fn consume(&self, approval: &Approval) -> io::Result<()> {
+        let response = (self.request)(json!({
+            "type": "approval.consume",
+            "id": approval.id,
+            "kind": KIND,
+            "subject": approval.subject,
+            "subject_sha256": approval.subject_sha256,
+        }))?;
+        let consumed = decode_approval(response)?;
+        if consumed.state != ApprovalState::Consumed || !same_binding(approval, &consumed) {
+            return Err(invalid("unexpected proposal consume response"));
+        }
+        Ok(())
+    }
+
     fn get(&self, id: &str) -> io::Result<Approval> {
         if !valid_id(id) {
             return Err(input("a valid approval ID is required"));
@@ -169,6 +276,22 @@ fn is_proposal(approval: &Approval) -> bool {
         && approval.handler.as_deref() == Some(HANDLER)
         && approval.requester_via == "agent"
         && approval::actor_label(&approval.requester, "ai:")
+}
+
+fn expected_approved(state: ApprovalState) -> io::Error {
+    input(format!("approval is {}. Expected approved", state.as_str()))
+}
+
+fn same_binding(first: &Approval, second: &Approval) -> bool {
+    first.id == second.id
+        && first.kind == second.kind
+        && first.handler == second.handler
+        && first.requester == second.requester
+        && first.requester_via == second.requester_via
+        && first.subject == second.subject
+        && first.subject_sha256 == second.subject_sha256
+        && first.payload == second.payload
+        && first.decider == second.decider
 }
 
 impl From<Approval> for ProposalSummary {

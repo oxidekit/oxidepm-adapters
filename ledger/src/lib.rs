@@ -15,6 +15,7 @@ mod lock;
 #[doc(hidden)]
 pub mod paging;
 pub mod proposal;
+mod proposal_history;
 pub mod proposals;
 pub mod report;
 pub mod report_inputs;

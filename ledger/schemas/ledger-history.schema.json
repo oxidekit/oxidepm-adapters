@@ -28,10 +28,8 @@
         "undoes": { "type": "integer", "minimum": 1 }
       }
     },
-    "row": { "anyOf": [{ "$ref": "ledger-row.schema.json" }, { "type": "null" }] }
-  },
-  "properties": {
-    "entry": {
+    "row": { "anyOf": [{ "$ref": "ledger-row.schema.json" }, { "type": "null" }] },
+    "ledger_entry": {
       "type": "object",
       "additionalProperties": false,
       "required": ["sequence", "previous_sha256", "operation", "before", "after"],
@@ -87,6 +85,22 @@
         }
       }
     },
+    "proposal_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation", "journal_sha256", "approval_id", "requester", "decider", "subject_sha256"],
+      "properties": {
+        "operation": { "const": "proposal_applied" },
+        "journal_sha256": { "$ref": "#/$defs/sha256" },
+        "approval_id": { "type": "string", "pattern": "^apr_[a-f0-9]{32}$" },
+        "requester": { "type": "string", "pattern": "^ai:[A-Za-z0-9._-]{1,32}$" },
+        "decider": { "type": "string", "pattern": "^human:[A-Za-z0-9._-]{1,32}$" },
+        "subject_sha256": { "$ref": "#/$defs/sha256" }
+      }
+    }
+  },
+  "properties": {
+    "entry": { "oneOf": [{ "$ref": "#/$defs/ledger_entry" }, { "$ref": "#/$defs/proposal_entry" }] },
     "sha256": { "$ref": "#/$defs/sha256" }
   }
 }
