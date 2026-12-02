@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 
-use oxidepm_adapter_proto::messages::{EventParams, LogBatchData, LogLine};
+use oxidepm_adapter_proto::messages::{EventApp, EventParams, LogBatchData, LogLine};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::canary::{Found, Registry};
 use crate::config::{BreakerConfig, Config};
 use crate::delta::{Engine, Key, Policy, Reading, Sample, Severity, Subject, Timed};
 use crate::store::LogEvidence;
@@ -17,6 +18,9 @@ const MAX_RULES: usize = 32;
 const MAX_APPS: usize = 32;
 const MAX_HITS: usize = 32;
 pub const MAX_HOLD_SECS: u64 = 86_400;
+const BATCH_LINES: usize = 16;
+const CANARY_EVIDENCE_LIMIT: usize = 32;
+const CANARY_WINDOW_MS: u64 = 60_000;
 
 const AUTHENTICATION: &str = r"(?i)\bwaiting for authentication\b";
 const LOGIN: &str = r"(?i)\b(?:please log in|log in at|open (?:this|the following) url)\b";
@@ -336,26 +340,22 @@ impl LogRules {
     }
 
     pub fn batch(&mut self, event: EventParams, now: u64) -> Vec<LogMatch> {
-        let Some(app) = event
-            .app
-            .filter(|_| event.family == "log" && event.kind == "lines")
-        else {
+        let Some(batch) = LogBatch::parse(event) else {
             return Vec::new();
         };
+        self.match_batch(&batch, now, |_| false)
+    }
+
+    pub fn match_batch(
+        &mut self,
+        batch: &LogBatch,
+        now: u64,
+        redact_line: impl Fn(u64) -> bool,
+    ) -> Vec<LogMatch> {
+        let app = &batch.app;
         if !self.0.iter().any(|rule| rule.apps.contains(&app.name)) {
             return Vec::new();
         }
-        if event
-            .data
-            .get("lines")
-            .and_then(Value::as_array)
-            .is_none_or(|lines| lines.len() > 16)
-        {
-            return Vec::new();
-        }
-        let Ok(batch) = serde_json::from_value::<LogBatchData>(Value::Object(event.data)) else {
-            return Vec::new();
-        };
         let secret_shape = self
             .0
             .iter()
@@ -363,9 +363,9 @@ impl LogRules {
         let lines: Vec<_> = batch
             .lines
             .iter()
-            .filter(|line| line.untrusted && line.line.len() <= MAX_LINE_BYTES)
             .map(|line| {
-                let redact = secret_shape.is_some_and(|rule| rule.pattern.matches(&line.line));
+                let redact = redact_line(line.seq)
+                    || secret_shape.is_some_and(|rule| rule.pattern.matches(&line.line));
                 (line, redact)
             })
             .collect();
@@ -379,6 +379,148 @@ impl LogRules {
             }
         }
         matches
+    }
+}
+
+/// A batch from the daemon's opt-in log subscription, with the shared line limits applied.
+pub struct LogBatch {
+    app: EventApp,
+    lines: Vec<LogLine>,
+}
+
+impl LogBatch {
+    pub fn parse(event: EventParams) -> Option<Self> {
+        let app = event
+            .app
+            .filter(|_| event.family == "log" && event.kind == "lines")?;
+        if event.data.get("lines")?.as_array()?.len() > BATCH_LINES {
+            return None;
+        }
+        let mut batch: LogBatchData = serde_json::from_value(Value::Object(event.data)).ok()?;
+        batch
+            .lines
+            .retain(|line| line.untrusted && line.line.len() <= MAX_LINE_BYTES);
+        Some(Self {
+            app,
+            lines: batch.lines,
+        })
+    }
+
+    pub fn app_id(&self) -> u32 {
+        self.app.id
+    }
+
+    pub fn find_canaries(&self, registry: &Registry) -> CanaryMatches<'_> {
+        let mut evidence = BTreeMap::new();
+        let mut groups: BTreeMap<Option<String>, Vec<u64>> = BTreeMap::new();
+        for line in &self.lines {
+            let Ok(captured_ms) = u64::try_from(line.ts.timestamp_millis()) else {
+                continue;
+            };
+            let found: BTreeSet<_> = registry.find(&line.line).into_iter().collect();
+            if found.is_empty() || evidence.contains_key(&line.seq) {
+                continue;
+            }
+            evidence.insert(
+                line.seq,
+                LogEvidence::redacted(self.app.id, line.seq, captured_ms),
+            );
+            for hit in found {
+                let name = match hit {
+                    Found::Known(name) => Some(name.to_owned()),
+                    Found::Unknown => None,
+                };
+                groups.entry(name).or_default().push(line.seq);
+            }
+        }
+        CanaryMatches {
+            app: &self.app,
+            evidence,
+            groups,
+        }
+    }
+}
+
+pub struct CanaryMatches<'a> {
+    app: &'a EventApp,
+    evidence: BTreeMap<u64, LogEvidence>,
+    groups: BTreeMap<Option<String>, Vec<u64>>,
+}
+
+impl CanaryMatches<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    pub fn contains_line(&self, seq: u64) -> bool {
+        self.evidence.contains_key(&seq)
+    }
+
+    pub fn evidence(&self) -> impl Iterator<Item = &LogEvidence> {
+        self.evidence.values()
+    }
+
+    pub(crate) fn observe(
+        &self,
+        engine: &mut Engine,
+        counts: &mut BTreeMap<String, u64>,
+        registry: &Registry,
+        now: u64,
+        policy: Policy,
+    ) {
+        // A reissued name starts with a fresh count. Keep counts for current registrations.
+        counts.retain(|hash, _| registry.entries().iter().any(|entry| &entry.sha256 == hash));
+        for (name, lines) in &self.groups {
+            let key = Key {
+                kind: name
+                    .as_ref()
+                    .map_or_else(|| "canary_unknown".into(), |name| format!("canary:{name}")),
+                subject: Subject::App(self.app.id),
+            };
+            let prior = engine.active_item(&key, now).map(|item| &item.sample);
+            let mut evidence_ids =
+                prior.map_or_else(Vec::new, |sample| sample.evidence_ids.clone());
+            let count = prior.and_then(|sample| sample.value.numeric()).unwrap_or(0);
+            let mut added = 0;
+            for seq in lines {
+                let evidence = &self.evidence[seq].id;
+                if !evidence_ids.contains(evidence) {
+                    evidence_ids.push(evidence.clone());
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                continue;
+            }
+            if let Some(entry) = name
+                .as_ref()
+                .and_then(|name| registry.entries().iter().find(|entry| entry.name == *name))
+            {
+                let count = counts.entry(entry.sha256.clone()).or_default();
+                *count = count.saturating_add(added);
+            }
+            evidence_ids.drain(..evidence_ids.len().saturating_sub(CANARY_EVIDENCE_LIMIT));
+            engine.observe_timed(
+                key,
+                Sample {
+                    label: super::clean(&self.app.name),
+                    severity: if name.is_some() {
+                        Severity::Critical
+                    } else {
+                        Severity::Warning
+                    },
+                    value: Reading::Value(count.saturating_add(added)),
+                    evidence_ids,
+                    detail: None,
+                },
+                now,
+                policy,
+                Timed {
+                    expires_at: now.saturating_add(CANARY_WINDOW_MS),
+                    notify: true,
+                },
+            );
+        }
     }
 }
 

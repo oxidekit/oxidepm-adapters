@@ -1,3 +1,4 @@
+pub mod canary;
 pub mod config;
 pub mod dbus;
 pub mod delta;

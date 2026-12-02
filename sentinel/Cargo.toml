@@ -21,6 +21,8 @@ serde_json = { workspace = true }
 rustix = { version = "1", features = ["fs", "process"] }
 chrono = { workspace = true }
 regex = "1"
+getrandom = "0.4.3"
+sha2 = { workspace = true }
 
 [dev-dependencies]
 oxidepm-runtime-testkit = { path = "../runtime-testkit" }

@@ -11,10 +11,11 @@ use oxidepm_adapter_proto::messages::LogLine;
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
+use crate::canary::{Entry, Registry};
 use crate::config::OutputConfig;
 use crate::delta::{Alert, Engine, Feedback, Policy, Transition};
 use crate::out::{self, Outputs};
-use crate::rules::logpat::KEYRING_PROMPTS;
+use crate::rules::logpat::{CanaryMatches, KEYRING_PROMPTS};
 use crate::rules::{clean_with_limit, Options};
 
 const SEGMENT_BYTES: u64 = 64 * 1024;
@@ -119,6 +120,8 @@ struct Checkpoint {
     pending: Vec<Record>,
     #[serde(default)]
     stats: BTreeMap<String, RuleStats>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    canary_counts: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_feedback: Option<PendingFeedback>,
 }
@@ -135,6 +138,7 @@ impl Checkpoint {
 
 pub struct Store {
     dir: PathBuf,
+    canaries: Registry,
     checkpoint: Checkpoint,
     ledger: Ledger,
     write_state: WriteState,
@@ -160,6 +164,7 @@ impl Store {
     }
 
     pub fn open_with_outputs(dir: &Path, config: OutputConfig, now: u64) -> io::Result<Self> {
+        let canaries = Registry::load(dir)?;
         let mut checkpoint = load_checkpoint(dir)?;
         let mut ledger = Ledger::open(dir, true)?;
         if ledger.last_sequence() > checkpoint.sequence {
@@ -171,6 +176,7 @@ impl Store {
         outputs.emit(dir, ledger.records.iter(), &checkpoint.engine, now);
         Ok(Self {
             dir: dir.to_path_buf(),
+            canaries,
             checkpoint,
             ledger,
             write_state: WriteState::Ready,
@@ -181,6 +187,7 @@ impl Store {
     pub fn preview(dir: &Path) -> io::Result<Self> {
         Ok(Self {
             dir: dir.to_path_buf(),
+            canaries: Registry::load(dir)?,
             checkpoint: load_checkpoint(dir)?,
             ledger: Ledger::open(dir, false)?,
             write_state: WriteState::Preview,
@@ -210,6 +217,42 @@ impl Store {
 
     pub fn stats(&self) -> &BTreeMap<String, RuleStats> {
         &self.checkpoint.stats
+    }
+
+    pub fn canaries(&self) -> &Registry {
+        &self.canaries
+    }
+
+    pub fn canary_hits(&self, entry: &Entry) -> u64 {
+        self.checkpoint
+            .canary_counts
+            .get(&entry.sha256)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn create_canary(&mut self, name: String, now: u64) -> io::Result<String> {
+        self.ensure_writable()?;
+        self.canaries.create(&self.dir, name, now)
+    }
+
+    pub fn remove_canary(&mut self, name: &str) -> io::Result<bool> {
+        self.ensure_writable()?;
+        self.canaries.remove(&self.dir, name)
+    }
+
+    pub fn observe_canaries(
+        &mut self,
+        hits: &CanaryMatches<'_>,
+        now: u64,
+        policy: Policy,
+    ) -> io::Result<()> {
+        if hits.is_empty() {
+            return Ok(());
+        }
+        self.update_state(now, policy, |engine, _, counts, registry| {
+            hits.observe(engine, counts, registry, now, policy);
+        })
     }
 
     pub fn feedback(
@@ -242,6 +285,7 @@ impl Store {
         self.commit(
             engine,
             self.checkpoint.options.clone(),
+            self.checkpoint.canary_counts.clone(),
             now,
             alerts,
             Some(feedback),
@@ -290,13 +334,31 @@ impl Store {
         policy: Policy,
         change: impl FnOnce(&mut Engine, &mut Options) -> T,
     ) -> io::Result<T> {
+        self.update_state(now, policy, |engine, options, _, _| change(engine, options))
+    }
+
+    fn update_state<T>(
+        &mut self,
+        now: u64,
+        policy: Policy,
+        change: impl FnOnce(&mut Engine, &mut Options, &mut BTreeMap<String, u64>, &Registry) -> T,
+    ) -> io::Result<T> {
         self.ensure_writable()?;
         let mut engine = self.checkpoint.engine.clone();
         let mut options = self.checkpoint.options.clone();
-        let result = change(&mut engine, &mut options);
+        let mut canary_counts = self.checkpoint.canary_counts.clone();
+        let result = change(
+            &mut engine,
+            &mut options,
+            &mut canary_counts,
+            &self.canaries,
+        );
         let alerts = engine.due(now, policy);
-        if engine != self.checkpoint.engine || options != self.checkpoint.options {
-            self.commit(engine, options, now, alerts, None)?;
+        if engine != self.checkpoint.engine
+            || options != self.checkpoint.options
+            || canary_counts != self.checkpoint.canary_counts
+        {
+            self.commit(engine, options, canary_counts, now, alerts, None)?;
         }
         Ok(result)
     }
@@ -313,6 +375,7 @@ impl Store {
         &mut self,
         engine: Engine,
         options: Options,
+        canary_counts: BTreeMap<String, u64>,
         now: u64,
         alerts: Vec<Alert>,
         feedback: Option<FeedbackRecord>,
@@ -356,6 +419,7 @@ impl Store {
             sequence,
             pending,
             stats,
+            canary_counts,
             pending_feedback,
         };
         // Save the baseline and records together. On reopen, append only sequences missing

@@ -191,6 +191,41 @@ phrase when recognized and redacts the rest of each line, including control char
 and newlines. Snippets have a 120-character limit. The file rotates at 256 KiB and keeps
 one previous segment. Live delivery is best effort and may omit lines under load.
 
+## Canaries and secret shapes
+
+Run `oxidepm sentinel canary new deployment-check` to create a synthetic token. Copy the
+value from that response into an app-owned test file or other test data that could reach
+the app's logs. Sentinel can write only to its own state directory, so place the token
+yourself. Names use 1 to 32 lowercase ASCII letters, digits or hyphens. Sentinel accepts
+up to 32 names and prints each new token once in the selected output format. The private
+`canaries.json` registry stores the name, creation time and SHA-256 digest. With
+`--dry-run`, `canary new` prints a placeholder and skips registration.
+
+Canary detection runs on the live logs of apps that opt in with `log_stream = true`, subject
+to their configured log level filters. A registered token raises a Critical `canary:NAME`
+item for the app. An unregistered token of the same shape raises a Warning
+`canary_unknown` item. `canary list` shows each name, creation time in Unix milliseconds
+and its total matching line count. `canary remove NAME` removes the registration. Later
+appearances of that token count as unknown. An item counts matching lines in the current
+episode, retains up to 32 recent evidence IDs and expires after 60 seconds without a hit.
+
+To watch for private key headers and common credential shapes, enable the optional
+`secret_shape` pack rule for the apps you want to check:
+
+```toml
+[log_pack.secret_shape]
+enabled = true
+apps = ["worker"]
+```
+
+For either kind of match, Sentinel records the app label, the canary name or rule ID,
+and evidence IDs with line sequence numbers. The token, the matched secret shape and any
+surrounding log text are absent from Sentinel's items and outputs. Evidence stores only
+`[redacted]` for these lines. The original line can still appear in the app's own log.
+Both checks ignore delivered lines longer than 1,024 UTF-8 bytes and evaluate each line
+separately. Before delivery the daemon scrubs known environment values and can truncate
+longer lines. The full shape has to reach Sentinel in a single line.
+
 ## Login circuit breaker
 
 The breaker is off until you add `[login_breaker]`. It counts authentication, login and
@@ -244,6 +279,9 @@ All commands support the global `--json` flag.
 | `oxidepm sentinel bar` | Print the current bar feed as JSON. |
 | `oxidepm sentinel resolve ID [NOTE...]` | Close an item and, if previously recorded, queue a resolution under the rate limit. |
 | `oxidepm sentinel wrong ID [NOTE...]` | Mark an item as a false alarm and suppress its alerts for the configured window. |
+| `oxidepm sentinel canary new NAME` | Register a synthetic canary and print its token. |
+| `oxidepm sentinel canary list` | Show registered names, creation times and matching line counts. |
+| `oxidepm sentinel canary remove NAME` | Remove a canary registration. |
 
 `sent.jsonl` is append-only and rotates at 64 KiB. Sentinel retains one previous segment,
 `sent.jsonl.1`. Records carry a sequence, a timestamp in Unix milliseconds, the transition,

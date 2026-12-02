@@ -345,6 +345,13 @@ impl Engine {
             .map(|track| (&track.item, track.feedback))
     }
 
+    pub(crate) fn active_item(&self, key: &Key, now: u64) -> Option<&Item> {
+        self.tracks
+            .get(&key.id())
+            .filter(|track| track.present && track.timed.is_none_or(|timed| timed.expires_at > now))
+            .map(|track| &track.item)
+    }
+
     pub fn feedback(&mut self, id: &str, feedback: Feedback, now: u64, policy: Policy) -> bool {
         let Some(track) = self.tracks.get_mut(id).filter(|t| t.present) else {
             return false;

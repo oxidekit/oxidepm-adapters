@@ -2,14 +2,17 @@ use std::fmt::Write as _;
 
 use oxidepm_adapter_proto::messages::InvokeResult;
 use oxidepm_adapter_sdk::Output;
+use oxidepm_adapter_sentinel::canary;
 use oxidepm_adapter_sentinel::delta::{Feedback, Item, Policy};
 use oxidepm_adapter_sentinel::rules::keyring;
 use oxidepm_adapter_sentinel::store::{RuleStats, Store};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-const USAGE: &str =
-    "usage: oxidepm sentinel status | items | sent | stats | bar | resolve ID [NOTE...] | wrong ID [NOTE...]";
+const USAGE: &str = concat!(
+    "usage: oxidepm sentinel status | items | sent | stats | bar | resolve ID [NOTE...] | ",
+    "wrong ID [NOTE...] | canary new NAME | canary list | canary remove NAME"
+);
 
 pub enum Command {
     Status,
@@ -17,12 +20,19 @@ pub enum Command {
     Sent,
     Stats,
     Bar,
+    Canary(CanaryCommand),
     Feedback {
         id: String,
         state: Feedback,
         note: String,
     },
     Help,
+}
+
+pub enum CanaryCommand {
+    New(String),
+    List,
+    Remove(String),
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -57,6 +67,13 @@ impl Command {
             [op] if op == "sent" => Ok(Self::Sent),
             [op] if op == "stats" => Ok(Self::Stats),
             [op] if op == "bar" => Ok(Self::Bar),
+            [op, sub] if op == "canary" && sub == "list" => Ok(Self::Canary(CanaryCommand::List)),
+            [op, sub, name] if op == "canary" && sub == "new" && canary::valid_name(name) => {
+                Ok(Self::Canary(CanaryCommand::New(name.clone())))
+            }
+            [op, sub, name] if op == "canary" && sub == "remove" && canary::valid_name(name) => {
+                Ok(Self::Canary(CanaryCommand::Remove(name.clone())))
+            }
             [op, id, note @ ..] if op == "resolve" || op == "wrong" => Ok(Self::Feedback {
                 id: id.clone(),
                 state: if op == "resolve" {
@@ -231,7 +248,67 @@ impl Command {
                     json!({"id": id, "feedback": state, "dry_run": dry_run}),
                 )
             }
+            Self::Canary(command) => command.run(store, now, dry_run)?,
             Self::Help => Reply::ok(format!("{USAGE}\n"), json!({"usage": USAGE})),
+        })
+    }
+}
+
+impl CanaryCommand {
+    fn run(self, store: &mut Store, now: u64, dry_run: bool) -> std::io::Result<Reply> {
+        Ok(match self {
+            Self::New(name) => {
+                if let Err(error) = store.canaries().check_new(&name) {
+                    return Ok(Reply::error(1, &error.to_string()));
+                }
+                let token = if dry_run {
+                    "<canary-token>".to_owned()
+                } else {
+                    store.create_canary(name.clone(), now)?
+                };
+                Reply::ok(
+                    format!("{token}\n"),
+                    json!({"name": name, "token": token, "dry_run": dry_run}),
+                )
+            }
+            Self::List => {
+                let mut text = String::new();
+                let mut rows = Vec::new();
+                for entry in store.canaries().entries() {
+                    let hit_count = store.canary_hits(entry);
+                    let name = &entry.name;
+                    let created_at = entry.created_at;
+                    writeln!(text, "{name}  created {created_at} ms  hits {hit_count}")
+                        .expect("write to string");
+                    rows.push(
+                        json!({"name": name, "created_at": created_at, "hit_count": hit_count}),
+                    );
+                }
+                if rows.is_empty() {
+                    text = "No canaries.\n".into();
+                }
+                Reply::ok(text, json!(rows))
+            }
+            Self::Remove(name) => {
+                let found = if dry_run {
+                    store
+                        .canaries()
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.name == name)
+                } else {
+                    store.remove_canary(&name)?
+                };
+                if !found {
+                    return Ok(Reply::error(1, "No canary with that name."));
+                }
+                let text = if dry_run {
+                    format!("Would remove canary {name}.\n")
+                } else {
+                    format!("Removed canary {name}.\n")
+                };
+                Reply::ok(text, json!({"name": name, "dry_run": dry_run}))
+            }
         })
     }
 }
@@ -240,7 +317,10 @@ fn reading(item: &Item) -> String {
     let Some(value) = item.sample.value.numeric() else {
         return "unknown".into();
     };
-    if item.key.kind.starts_with("log_pattern:") || item.key.kind == "login_breaker" {
+    if item.key.kind.starts_with("log_pattern:")
+        || item.key.kind.starts_with("canary:")
+        || matches!(item.key.kind.as_str(), "login_breaker" | "canary_unknown")
+    {
         return format!("{value} matching log lines");
     }
     match item.key.kind.as_str() {
@@ -350,7 +430,10 @@ mod tests {
 
     #[test]
     fn usage_lists_stats_and_optional_feedback_notes() {
-        let usage = "usage: oxidepm sentinel status | items | sent | stats | bar | resolve ID [NOTE...] | wrong ID [NOTE...]";
+        let usage = concat!(
+            "usage: oxidepm sentinel status | items | sent | stats | bar | resolve ID [NOTE...] | ",
+            "wrong ID [NOTE...] | canary new NAME | canary list | canary remove NAME"
+        );
         for invalid in [vec!["wrong".into()], vec!["stats".into(), "extra".into()]] {
             let reply = Command::parse(invalid).err().unwrap();
             assert_eq!(reply.code, 2);

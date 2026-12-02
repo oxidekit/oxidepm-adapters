@@ -19,7 +19,7 @@
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 30,
-        "args_summary": "status | items | sent | stats | bar | resolve ID [NOTE...] | wrong ID [NOTE...]"
+        "args_summary": "status | items | sent | stats | bar | resolve ID [NOTE...] | wrong ID [NOTE...] | canary {new NAME, list, remove NAME}"
       }
     ]
   },

@@ -13,7 +13,7 @@ use oxidepm_adapter_proto::permissions::HostLevel;
 use oxidepm_adapter_sdk::{Host, Output, Service};
 use oxidepm_adapter_sentinel::config::Config;
 use oxidepm_adapter_sentinel::probes::Linux;
-use oxidepm_adapter_sentinel::rules::logpat::{Action, LogMatch, LogRules};
+use oxidepm_adapter_sentinel::rules::logpat::{Action, LogBatch, LogMatch, LogRules};
 use oxidepm_adapter_sentinel::rules::{self, heartbeat, keyring, AppPoll};
 use oxidepm_adapter_sentinel::store::Store;
 use serde_json::{json, Value};
@@ -329,8 +329,18 @@ async fn run(
             }
             Some(event) = logs.recv() => {
                 let now = now_ms();
-                let hits = log_rules.batch(event, now);
-                store.write_log_evidence(hits.iter().flat_map(|hit| &hit.evidence))?;
+                let Some(batch) = LogBatch::parse(event) else {
+                    continue;
+                };
+                let canaries = batch.find_canaries(store.canaries());
+                let hits = log_rules.match_batch(&batch, now, |seq| canaries.contains_line(seq));
+                store.write_log_evidence(
+                    canaries.evidence().chain(hits.iter().flat_map(|hit| &hit.evidence))
+                )?;
+                if !canaries.is_empty() && request.is_some() {
+                    changed_during_poll.insert(batch.app_id());
+                }
+                store.observe_canaries(&canaries, now, policy)?;
                 for hit in hits {
                     if request.is_some() {
                         changed_during_poll.insert(hit.app_id());
