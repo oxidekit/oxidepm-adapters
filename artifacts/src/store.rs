@@ -253,6 +253,21 @@ impl Store {
         Ok(list)
     }
 
+    pub(crate) fn locked_list(&self, live: bool) -> io::Result<(Option<std::fs::File>, List)> {
+        let lock = self.lock(live, live)?;
+        let Some(lock) = lock else {
+            return Ok((None, List::default()));
+        };
+        let list = if live {
+            self.replay_locked()?
+        } else {
+            let list = self.replay(false)?;
+            self.check_copy(&list)?;
+            list
+        };
+        Ok((Some(lock), list))
+    }
+
     fn interrupted(&self) -> bool {
         self.dir.join(PENDING).symlink_metadata().is_ok()
     }

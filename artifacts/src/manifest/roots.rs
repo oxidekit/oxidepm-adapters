@@ -94,6 +94,7 @@ pub(super) fn select(
     state: &Path,
     cwd: &Path,
     name: &str,
+    exact: bool,
 ) -> io::Result<(PathBuf, PathBuf, PrivateDir)> {
     check_id(name)?;
     let unknown = || usage(format!("unknown artifact root {name}"));
@@ -101,6 +102,9 @@ pub(super) fn select(
     let _lock = lock_roots(&dir, false)?.ok_or_else(unknown)?;
     let roots = read(Some(&dir))?;
     let root = PathBuf::from(roots.get(name).ok_or_else(unknown)?);
+    if exact && cwd.as_os_str() != root.as_os_str() {
+        return Err(usage("run this from the root directory"));
+    }
     if !cwd.is_absolute() {
         return Err(usage("run this from inside the root"));
     }

@@ -1,7 +1,7 @@
 //! Artifacts runs under the daemon's adapter protocol.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,14 +27,7 @@ impl Service for ArtifactsService {
                 if !manifest_call {
                     protect::execute(&self.state, &self.host, &call)
                 } else {
-                    let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
-                    manifest::execute(
-                        &self.state,
-                        Path::new(&call.cwd),
-                        &call.actor,
-                        call.dry_run,
-                        &args,
-                    )
+                    manifest::execute_relayed(&self.state, &self.host, &call)
                 }
             });
             let period = Duration::from_secs(30);

@@ -83,3 +83,56 @@ pub fn agent_rpc(env: &Env, request: Value) -> Value {
     BufReader::new(socket).read_line(&mut line).unwrap();
     serde_json::from_str::<Value>(&line).unwrap()["response"].clone()
 }
+
+#[allow(dead_code)]
+pub fn approve(env: &Env, id: &str) {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: the two output pointers refer to initialized integers. The optional
+    // name, settings, and window size pointers are null.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0
+    );
+    // SAFETY: openpty returned two new owned descriptors.
+    let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    let mut command = Command::new(&oxidepm_runtime_testkit::core_bins().cli);
+    command
+        .args(["approvals", "approve", id])
+        .env("HOME", &env.home)
+        .env("OXIDEPM_HOME", &env.home)
+        .env_remove("OXIDEPM_ACTOR")
+        .current_dir(env.project())
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave))
+        .stderr(Stdio::piped());
+    // SAFETY: setsid and ioctl run in the child before exec, on its configured stdin.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    master.write_all(b"approve\n").unwrap();
+    let exit = child.wait_with_output().unwrap();
+    assert!(
+        exit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exit.stderr)
+    );
+}

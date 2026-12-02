@@ -4,6 +4,7 @@ mod add;
 mod hash_file;
 mod inspect;
 mod plan;
+mod quarantine;
 mod retention;
 mod roots;
 mod rows;
@@ -15,7 +16,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use oxidepm_adapter_ledger::files::PrivateDir;
-use oxidepm_adapter_proto::messages::ActorView;
+use oxidepm_adapter_proto::messages::{ActorView, InvokeParams};
+use oxidepm_adapter_sdk::Host;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
@@ -36,7 +38,7 @@ const HELP: &str = "Usage: oxidepm artifacts COMMAND\n\
     retention set CLASS --min-age-days N [--keep-last K] [--kind K] --root NAME\n\
     retention list --root NAME\n\
     retention remove CLASS --root NAME\n\
-    prune [plan] --root NAME\n";
+    prune [plan | request PLAN_ID | apply PLAN_ID APPROVAL_ID] --root NAME\n";
 
 pub fn execute(
     state: &Path,
@@ -44,6 +46,29 @@ pub fn execute(
     actor: &ActorView,
     dry_run: bool,
     args: &[&str],
+) -> io::Result<Reply> {
+    execute_inner(state, cwd, actor, dry_run, args, None)
+}
+
+pub fn execute_relayed(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Reply> {
+    let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
+    execute_inner(
+        state,
+        Path::new(&call.cwd),
+        &call.actor,
+        call.dry_run,
+        &args,
+        Some(host),
+    )
+}
+
+fn execute_inner(
+    state: &Path,
+    cwd: &Path,
+    actor: &ActorView,
+    dry_run: bool,
+    args: &[&str],
+    host: Option<&Host>,
 ) -> io::Result<Reply> {
     match args {
         [] | ["help" | "-h" | "--help"] => {
@@ -94,7 +119,21 @@ pub fn execute(
                     let save = !args.paths.is_empty();
                     plan::create(CommandContext::new(state, cwd, args, dry_run)?, state, save)
                 }
-                _ => Err(usage("use prune or prune plan")),
+                ["request", id] => {
+                    let id = *id;
+                    require_human(actor, "request approval for a prune plan")?;
+                    let host = host.ok_or_else(|| usage("prune request needs the daemon"))?;
+                    quarantine::request(CommandContext::new(state, cwd, args, dry_run)?, host, id)
+                }
+                ["apply"] | ["apply", _] => Err(usage("prune apply needs a plan id and an approval id")),
+                ["apply", id, approval] => {
+                    let (id, approval) = (*id, *approval);
+                    require_human(actor, "apply a prune plan")?;
+                    let ctx = CommandContext::from_root(state, cwd, args, dry_run)?;
+                    let host = host.ok_or_else(|| usage("prune apply needs the daemon"))?;
+                    quarantine::apply(ctx, state, host, id, approval)
+                }
+                _ => Err(usage("use prune, prune plan, prune request PLAN_ID or prune apply PLAN_ID APPROVAL_ID")),
             }
         }
         _ => Err(usage(HELP)),
@@ -112,8 +151,22 @@ struct CommandContext<'a> {
 
 impl<'a> CommandContext<'a> {
     fn new(state: &Path, cwd: &Path, args: Arguments<'a>, dry_run: bool) -> io::Result<Self> {
+        Self::select(state, cwd, args, dry_run, false)
+    }
+
+    fn from_root(state: &Path, cwd: &Path, args: Arguments<'a>, dry_run: bool) -> io::Result<Self> {
+        Self::select(state, cwd, args, dry_run, true)
+    }
+
+    fn select(
+        state: &Path,
+        cwd: &Path,
+        args: Arguments<'a>,
+        dry_run: bool,
+        exact: bool,
+    ) -> io::Result<Self> {
         let name = args.root()?;
-        let (root, relative_cwd, dir) = roots::select(state, cwd, name)?;
+        let (root, relative_cwd, dir) = roots::select(state, cwd, name, exact)?;
         Ok(Self {
             args,
             name,

@@ -105,7 +105,7 @@ pub(super) fn open(root: &File, path: &str, flags: OFlags) -> Result<File, Failu
     .map_err(Failure::open)
 }
 
-fn hash_open_file(
+pub(super) fn hash_open_file(
     file: &mut File,
     before: &Metadata,
     mut within_time: impl FnMut() -> bool,

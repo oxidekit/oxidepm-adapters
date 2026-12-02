@@ -9,7 +9,7 @@ use rustix::process::{getrlimit, Resource};
 use serde::{Deserialize, Serialize};
 
 use super::roots::{lock, read_json, MANIFEST_LOCK};
-use super::rows::{valid_hash, Row};
+use super::rows::{check_note, valid_hash, Row};
 
 pub(super) const MAX_ROWS: usize = 20_000;
 const LOG: &str = "manifest.jsonl";
@@ -42,6 +42,8 @@ struct Entry {
     op: Op,
     path: String,
     row: Row,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -69,6 +71,10 @@ impl Snapshot {
             return Err(invalid("record path does not match its row"));
         }
         entry.row.validate()?;
+        check_note(entry.note.as_deref())?;
+        if entry.note.is_some() && entry.op != Op::Remove {
+            return Err(invalid("only removal records may carry an operation note"));
+        }
         let current = self.rows.get(&entry.path);
         match entry.op {
             Op::Add if current.is_none() => {
@@ -106,8 +112,25 @@ pub(super) struct Manifest {
 
 impl Manifest {
     pub fn open(dir: PrivateDir, write: bool) -> io::Result<Self> {
+        Self::open_locked(dir, write, false)
+    }
+
+    pub fn open_quarantine(dir: PrivateDir, write: bool) -> io::Result<Self> {
+        Self::open_locked(dir, write, true)
+    }
+
+    fn open_locked(dir: PrivateDir, write: bool, quarantine: bool) -> io::Result<Self> {
         let lock = lock(&dir, MANIFEST_LOCK, write, false)?
             .ok_or_else(|| invalid("manifest lock is missing"))?;
+        if !quarantine
+            && dir
+                .file(super::quarantine::INTENT, OFlags::RDONLY)?
+                .is_some()
+        {
+            return Err(invalid(
+                "an interrupted quarantine operation needs a live invocation",
+            ));
+        }
         let snapshot = replay(&dir, write)?;
         Ok(Self {
             dir,
@@ -117,15 +140,42 @@ impl Manifest {
         })
     }
 
-    pub fn dir(&self) -> &PrivateDir {
-        &self.dir
-    }
-
     pub fn into_rows(self) -> BTreeMap<String, Row> {
         self.snapshot.rows
     }
 
+    pub fn dir(&self) -> &PrivateDir {
+        &self.dir
+    }
+
     pub fn change(&mut self, op: Op, row: Row) -> io::Result<()> {
+        self.record_change(op, row, None)
+    }
+
+    pub fn check_change_capacity(&self, op: Op, row: Row, note: Option<String>) -> io::Result<()> {
+        let (_, line) = self.record(op, row, note)?;
+        check_file_capacity(&self.dir, LOG, line.len())
+    }
+
+    pub fn record_change(&mut self, op: Op, row: Row, note: Option<String>) -> io::Result<()> {
+        let (record, line) = self.record(op, row, note)?;
+        self.snapshot.apply(record, &line)?;
+        if self.write {
+            check_file_capacity(&self.dir, LOG, line.len())?;
+            let journal = journal(&self.dir);
+            journal.stage_and_append(&line)?;
+            save_head(&self.dir, &self.snapshot.head)?;
+            journal.clear_stage()?;
+        }
+        Ok(())
+    }
+
+    fn record(
+        &self,
+        op: Op,
+        row: Row,
+        note: Option<String>,
+    ) -> io::Result<(Record<Entry>, Vec<u8>)> {
         let record = Record::new(Entry {
             sequence: self
                 .snapshot
@@ -137,20 +187,13 @@ impl Manifest {
             op,
             path: row.path.clone(),
             row,
+            note,
         })?;
         let line = record.line()?;
         if line.len() > MAX_LINE {
             return Err(invalid("manifest record exceeds 64 KiB"));
         }
-        self.snapshot.apply(record, &line)?;
-        if self.write {
-            check_journal_capacity(&self.dir, line.len())?;
-            let journal = journal(&self.dir);
-            journal.stage_and_append(&line)?;
-            save_head(&self.dir, &self.snapshot.head)?;
-            journal.clear_stage()?;
-        }
-        Ok(())
+        Ok((record, line))
     }
 }
 
@@ -184,7 +227,7 @@ fn replay(dir: &PrivateDir, write: bool) -> io::Result<Snapshot> {
         return Err(journal.bad_line(snapshot.head.records, "committed record is incomplete"));
     }
     if snapshot.head.records > saved.records {
-        check_journal_capacity(dir, suffix.len())?;
+        check_file_capacity(dir, LOG, suffix.len())?;
         journal.append(&suffix)?;
         save_head(dir, &snapshot.head)?;
     }
@@ -208,14 +251,18 @@ fn save_head(dir: &PrivateDir, head: &Head) -> io::Result<()> {
     dir.write_atomic(HEAD, &serde_json::to_vec(head)?)
 }
 
-fn check_journal_capacity(dir: &PrivateDir, additional: usize) -> io::Result<()> {
+pub(super) fn check_file_capacity(
+    dir: &PrivateDir,
+    name: &str,
+    additional: usize,
+) -> io::Result<()> {
     let Some(limit) = getrlimit(Resource::Fsize)
         .current
         .filter(|_| additional != 0)
     else {
         return Ok(());
     };
-    let length = match dir.file(LOG, OFlags::RDONLY)? {
+    let length = match dir.file(name, OFlags::RDONLY)? {
         Some(file) => file.metadata()?.len(),
         None => 0,
     };
