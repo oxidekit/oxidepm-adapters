@@ -257,3 +257,54 @@ fn written_summary_text_cannot_carry_terminal_controls() {
     assert!(text.chars().all(|c| !c.is_control()));
     assert!(text.contains("bad"));
 }
+
+#[test]
+fn sample_summaries_match_the_schema_keys_and_enums() {
+    use oxidepm_adapter_runs::line_judge::FailureCode;
+    use serde_json::{json, Value};
+
+    fn check_keys(document: &Value, schema: &Value) {
+        for key in schema["required"].as_array().unwrap() {
+            assert!(document.get(key.as_str().unwrap()).is_some(), "{key}");
+        }
+        for key in document.as_object().unwrap().keys() {
+            assert!(schema["properties"].get(key).is_some(), "{key}");
+        }
+    }
+
+    let schema: Value =
+        serde_json::from_str(include_str!("../schemas/runs-summary.schema.json")).unwrap();
+    let row_schema = &schema["$defs"]["row"];
+    let sample = summary_sample(RowVerdict::Pass);
+    let mut partial = sample.clone();
+    partial.areas_declared.push("build".into());
+    partial.verdict = Summary::verdict_from_rows(&partial.rows, &partial.areas_declared, &[]);
+    let failing = summary_sample(RowVerdict::Fail {
+        code: FailureCode::NonzeroExit,
+        text: "the program exited with code 1".into(),
+    });
+
+    assert_eq!(
+        schema["properties"]["verdict"]["enum"],
+        json!(["PASS", "FAIL", "PARTIAL PASS"])
+    );
+    for summary in [sample, partial, failing] {
+        let value = serde_json::to_value(&summary).unwrap();
+        check_keys(&value, &schema);
+        assert_eq!(value["schema"], schema["properties"]["schema"]["const"]);
+        assert_eq!(value["version"], schema["properties"]["version"]["const"]);
+        assert!(schema["properties"]["verdict"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&value["verdict"]));
+        for row in value["rows"].as_array().unwrap() {
+            check_keys(row, row_schema);
+            for field in ["verdict", "code"] {
+                assert!(row_schema["properties"][field]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&row[field]));
+            }
+        }
+    }
+}

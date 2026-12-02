@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "runs-summary.schema.json",
+  "title": "Runs summary",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "version", "run_id", "campaign", "source_id", "tree_hash",
+    "verdict", "rows", "areas_declared", "areas_covered", "finished_ms"
+  ],
+  "properties": {
+    "schema": { "const": "runs-summary" },
+    "version": { "const": 1 },
+    "run_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+    "campaign": { "type": "string" },
+    "source_id": { "type": ["string", "null"] },
+    "tree_hash": { "type": ["string", "null"] },
+    "verdict": { "enum": ["PASS", "FAIL", "PARTIAL PASS"] },
+    "rows": { "type": "array", "items": { "$ref": "#/$defs/row" } },
+    "areas_declared": { "type": "array", "items": { "type": "string" } },
+    "areas_covered": { "type": "array", "items": { "type": "string" } },
+    "finished_ms": { "$ref": "#/$defs/milliseconds" }
+  },
+  "$defs": {
+    "milliseconds": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "verdict", "code", "text", "log", "log_sha256", "ended_ms"],
+      "properties": {
+        "id": { "type": "string" },
+        "area": { "type": "string" },
+        "verdict": { "enum": ["PASS", "FAIL"] },
+        "code": {
+          "enum": [
+            null, "no_pass_line_declared", "pass_line_missing", "forbidden_line",
+            "nonzero_exit", "signaled", "capped", "aborted"
+          ]
+        },
+        "text": { "type": "string", "maxLength": 200 },
+        "log": { "type": "string" },
+        "log_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "ended_ms": { "$ref": "#/$defs/milliseconds" }
+      },
+      "if": { "properties": { "verdict": { "const": "PASS" } } },
+      "then": { "properties": { "code": { "type": "null" } } },
+      "else": { "properties": { "code": { "type": "string" } } }
+    }
+  }
+}
