@@ -1,5 +1,6 @@
 //! Runs work under caps and keeps an append-only run record.
 
+pub mod campaign;
 pub mod caps;
 pub mod exec;
 mod files;

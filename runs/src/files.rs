@@ -20,6 +20,10 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
+    check_private_dir(path)
+}
+
+pub(crate) fn check_private_dir(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() && meta.permissions().mode() & 0o077 == 0 {
         Ok(())

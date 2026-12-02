@@ -15,12 +15,12 @@ regex = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tempfile = "3.10"
 tokio = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
 oxidepm-runtime-testkit = { path = "../runtime-testkit" }
-tempfile = "3.10"
 
 [lib]
 name = "oxidepm_adapter_runs"
