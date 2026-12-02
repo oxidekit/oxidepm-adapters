@@ -559,23 +559,110 @@ fn a_permission_error_stops_work_in_its_parent() {
 
 #[test]
 fn cleanup_does_not_cross_a_nested_bind_mount() {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    check_nested_mount(Fixture::new(), false);
+}
 
-    struct Mount(CString);
-    impl Drop for Mount {
-        fn drop(&mut self) {
-            // SAFETY: the fixture owns the mount at this NUL-terminated path.
-            assert_eq!(
-                unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) },
-                0
-            );
+fn btrfs_fixture() -> Fixture {
+    let root = PathBuf::from(std::env::var_os("OXIDEPM_TEST_CLEAN_BTRFS_ROOT").unwrap());
+    assert_eq!(root.canonicalize().unwrap(), root);
+    assert_eq!(root, std::env::temp_dir());
+    let fixture = Fixture::new();
+    assert!(fixture
+        .temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .starts_with(root));
+    let stats = rustix::fs::statfs(fixture.temp.path()).unwrap();
+    assert_eq!(stats.f_type, 0x9123_683e);
+    fixture
+}
+
+#[test]
+#[ignore = "requires a disposable btrfs image"]
+fn cleanup_reflink_reclaims_less_than_the_disk_usage() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    let mut fixture = btrfs_fixture();
+    let root = fixture.lane("build");
+    let original = fixture.temp.path().join("original");
+    let copy = root.join("copy");
+    let mut file = fs::File::create(&original).unwrap();
+    let block = vec![42; 1024 * 1024];
+    for _ in 0..32 {
+        file.write_all(&block).unwrap();
+    }
+    file.sync_all().unwrap();
+    assert!(Command::new("cp")
+        .arg("--reflink=always")
+        .arg(&original)
+        .arg(&copy)
+        .status()
+        .unwrap()
+        .success());
+    fs::File::open(&copy).unwrap().sync_all().unwrap();
+
+    fixture.report.lanes.insert("build".into(), scan(&root));
+    fixture.configure(&[], &[]);
+    let mut plan = fixture.plan();
+    // Compare actual free space with the block count conventional disk usage reports.
+    let apparent_reclaim = fs::metadata(&copy).unwrap().blocks() * 512;
+    assert!(apparent_reclaim >= 32 * 1024 * 1024);
+    plan.items[0].expected_bytes = apparent_reclaim;
+    plan.total_expected_bytes = apparent_reclaim;
+    let report = fixture.apply(&plan, &Protection::default(), &());
+    let item = only_item(&report);
+    assert_eq!(item.outcome, Outcome::Removed, "{item:?}");
+    assert!(item.reclaimed_less_than_expected, "{item:?}");
+    assert!(item.freed_bytes.unwrap() < apparent_reclaim / 2, "{item:?}");
+    assert_eq!(fs::metadata(original).unwrap().len(), 32 * 1024 * 1024);
+    assert!(!root.exists());
+}
+
+struct TestMount(std::ffi::CString);
+
+impl TestMount {
+    fn bind(source: &Path, target: &Path) -> std::io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let source = std::ffi::CString::new(source.as_os_str().as_bytes()).unwrap();
+        let target = std::ffi::CString::new(target.as_os_str().as_bytes()).unwrap();
+        // SAFETY: The caller supplies NUL-terminated fixture paths and owns the target.
+        if unsafe {
+            libc::mount(
+                source.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            Ok(Self(target))
+        } else {
+            Err(std::io::Error::last_os_error())
         }
     }
+}
 
-    let mut fixture = Fixture::new();
+impl Drop for TestMount {
+    fn drop(&mut self) {
+        // SAFETY: The fixture owns the mount at this NUL-terminated path.
+        let status = unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
+        assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable btrfs image and mount privileges"]
+fn cleanup_keeps_a_nested_mount() {
+    check_nested_mount(btrfs_fixture(), true);
+}
+
+fn check_nested_mount(mut fixture: Fixture, require_mount: bool) {
     let root = fixture.lane("build");
-    let source = fixture.temp.path().join("source");
+    let source = fixture.temp.path().join("separate");
     let target = root.join("mounted");
     assert!(source.starts_with(fixture.temp.path()) && target.starts_with(fixture.temp.path()));
     fs::create_dir(&source).unwrap();
@@ -583,32 +670,48 @@ fn cleanup_does_not_cross_a_nested_bind_mount() {
     fs::write(source.join("record"), b"keep").unwrap();
     fixture.configure(&[], &[]);
     let plan = fixture.plan();
-    let source_name = CString::new(source.as_os_str().as_bytes()).unwrap();
-    let target_name = CString::new(target.as_os_str().as_bytes()).unwrap();
-    // SAFETY: the source and target are NUL-terminated paths in the fixture.
-    let status = unsafe {
-        libc::mount(
-            source_name.as_ptr(),
-            target_name.as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND,
-            std::ptr::null(),
-        )
-    };
-    if status != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::PermissionDenied {
+    let _mount = match TestMount::bind(&source, &target) {
+        Ok(mount) => mount,
+        Err(error) if !require_mount && error.kind() == std::io::ErrorKind::PermissionDenied => {
             eprintln!("bind mount needs mount privileges: {error}");
             return;
         }
-        panic!("bind mount failed: {error}");
-    }
-    let _mount = Mount(target_name);
+        Err(error) => panic!("bind mount failed: {error}"),
+    };
     let report = fixture.apply(&plan, &Protection::default(), &());
     let item = only_item(&report);
     assert_eq!(item.outcome, Outcome::Incomplete, "{item:?}");
-    assert_eq!(item.skipped_mounts, [target]);
+    assert_eq!(
+        item.skipped_mounts.as_slice(),
+        std::slice::from_ref(&target)
+    );
+    assert_eq!(fs::read(target.join("record")).unwrap(), b"keep");
+    assert_eq!(fs::read(source.join("record")).unwrap(), b"keep");
     assert!(item.failures.iter().any(|failure| failure.path == root));
     assert!(!root.join("nested").exists());
-    assert_eq!(fs::read(source.join("record")).unwrap(), b"keep");
+}
+
+#[test]
+#[ignore = "requires a disposable btrfs image and mount privileges"]
+fn cleanup_refuses_a_bind_mount_of_protected_content() {
+    let mut fixture = btrfs_fixture();
+    let root = fixture.lane("build");
+    let source = fixture.temp.path().join("records");
+    let target = root.join("alias");
+    assert!(source.starts_with(fixture.temp.path()) && target.starts_with(fixture.temp.path()));
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("record"), b"keep").unwrap();
+    fixture.configure(std::slice::from_ref(&source), &[]);
+    let plan = fixture.plan();
+    let protection = Protection::new(std::slice::from_ref(&source), &[]);
+    let _mount = TestMount::bind(&source, &target).unwrap();
+    assert_eq!(
+        protection.check(&target),
+        Some(oxidepm_adapter_guard::ledger::protect::Match::Directory)
+    );
+    let report = fixture.apply(&plan, &protection, &());
+    assert!(report.refused.unwrap().contains("protected content"));
+    assert_eq!(fs::read(target.join("record")).unwrap(), b"keep");
+    assert_eq!(fs::read(root.join("nested/build")).unwrap(), b"build data");
 }
