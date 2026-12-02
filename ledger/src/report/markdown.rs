@@ -185,7 +185,7 @@ fn render(report: &Report<'_>, out: &mut String) -> fmt::Result {
         if questions.open.is_empty() {
             return writeln!(out, "No open questions.");
         }
-        writeln!(out, "| ID | Question | Default |\n| --- | --- | --- |")?;
+        writeln!(out, "\n| ID | Question | Default |\n| --- | --- | --- |")?;
         for question in &questions.open {
             writeln!(
                 out,

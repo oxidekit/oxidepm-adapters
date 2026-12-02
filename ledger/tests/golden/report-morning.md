@@ -52,6 +52,7 @@ Data from files supplied by the operator.
 ## Questions
 
 Data from files supplied by the operator.
+
 | ID | Question | Default |
 | --- | --- | --- |
 | release.1 | Keep package checks? | yes |
