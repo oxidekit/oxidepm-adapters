@@ -144,14 +144,18 @@ pub fn public_export(ledger: &Ledger, now: u64) -> PublicExport<'_> {
 fn public_evidence(link: &EvidenceLink) -> PublicEvidence<'_> {
     let reference = link.reference.as_str();
     let public_ref = matches!(link.kind, EvidenceKind::Commit | EvidenceKind::Decision)
-        && (1..=64).contains(&reference.len())
-        && reference
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte));
+        && public_token(reference);
     PublicEvidence {
         kind: link.kind,
         reference: public_ref.then_some(reference),
     }
+}
+
+pub(crate) fn public_token(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
 }
 
 const STDOUT_BYTES: usize = Limits::PROTOCOL_1.invoke_output_frame;

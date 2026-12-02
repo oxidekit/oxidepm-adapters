@@ -1,6 +1,7 @@
 //! Definitions for reading live row progress.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -9,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_adapter_sdk::Host;
 use rustix::fs::OFlags;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::files::{invalid, PrivateDir};
@@ -205,7 +206,7 @@ pub struct LiveValue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum StaleReason {
+pub(crate) enum StaleReason {
     Missing,
     Unreadable,
     TooOld,
@@ -399,9 +400,35 @@ fn read_file(
 ) -> Result<Live, StaleReason> {
     use StaleReason::{BadShape, Missing, TooOld, Unreadable};
 
-    let file = PrivateDir::open(state)
+    let dir = PrivateDir::open(state)
         .and_then(|state| state.child("feeds", false))
-        .and_then(|dir| dir.map_or(Ok(None), |dir| dir.file(name, OFlags::RDONLY)))
+        .map_err(|_| Unreadable)?
+        .ok_or(Missing)?;
+    let (file, at) = open_feed(&dir, name)?;
+    if now.saturating_sub(at) > max_age_secs * 1000 {
+        return Err(TooOld);
+    }
+
+    let value: serde_json::Value = read_feed(file)?;
+    let done = value
+        .pointer(done)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(BadShape)?;
+    let total = value
+        .pointer(total)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(BadShape)?;
+    if done > total || total > MAX_TOTAL {
+        return Err(BadShape);
+    }
+    Ok(Live::fresh(done, total, at))
+}
+
+pub(crate) fn open_feed(dir: &PrivateDir, name: &str) -> Result<(File, u64), StaleReason> {
+    use StaleReason::{BadShape, Missing, Unreadable};
+
+    let file = dir
+        .file(name, OFlags::RDONLY)
         .map_err(|_| Unreadable)?
         .ok_or(Missing)?;
     let metadata = file.metadata().map_err(|_| Unreadable)?;
@@ -418,9 +445,11 @@ fn read_file(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    if now.saturating_sub(at) > max_age_secs * 1000 {
-        return Err(TooOld);
-    }
+    Ok((file, at))
+}
+
+pub(crate) fn read_feed<T: DeserializeOwned>(file: File) -> Result<T, StaleReason> {
+    use StaleReason::{BadShape, Unreadable};
 
     let mut bytes = Vec::new();
     file.take(MAX_FEED_BYTES + 1)
@@ -429,19 +458,8 @@ fn read_file(
     if bytes.len() as u64 > MAX_FEED_BYTES {
         return Err(BadShape);
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| BadShape)?;
-    let done = value
-        .pointer(done)
-        .and_then(serde_json::Value::as_u64)
-        .ok_or(BadShape)?;
-    let total = value
-        .pointer(total)
-        .and_then(serde_json::Value::as_u64)
-        .ok_or(BadShape)?;
-    if done > total || total > MAX_TOTAL {
-        return Err(BadShape);
-    }
-    Ok(Live::fresh(done, total, at))
+    let text = std::str::from_utf8(&bytes).map_err(|_| BadShape)?;
+    serde_json::from_str(text).map_err(|_| BadShape)
 }
 
 struct StatusSnapshot {
