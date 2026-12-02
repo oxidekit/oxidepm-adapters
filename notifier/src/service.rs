@@ -18,6 +18,20 @@ use crate::channels::{budget, channels, client, Channel};
 use crate::config::{self, Config, Stamp};
 use crate::event::{alert_for, Alert};
 use crate::limiter::{Limiter, Verdict};
+use crate::spool;
+
+pub struct Session {
+    notifier: Arc<Notifier>,
+    poller: JoinHandle<()>,
+}
+
+impl Session {
+    pub fn new(init: &InitializeParams) -> Self {
+        let notifier = Arc::new(Notifier::new(init));
+        let poller = tokio::spawn(Arc::clone(&notifier).poll_spool());
+        Self { notifier, poller }
+    }
+}
 
 /// Messages waiting for one channel; beyond this the new one is dropped (and said so on stderr).
 pub const QUEUE: usize = 256;
@@ -103,7 +117,7 @@ impl Pipeline {
 }
 
 impl Notifier {
-    pub fn new(init: &InitializeParams) -> Notifier {
+    fn new(init: &InitializeParams) -> Notifier {
         Notifier {
             path: PathBuf::from(&init.paths.state).join("config.toml"),
             loaded: std::sync::Mutex::new(Loaded {
@@ -163,7 +177,61 @@ impl Notifier {
         {
             return false;
         }
-        config.events.is_empty() || config.events.iter().any(|e| e == alert.event)
+        config.events.is_empty() || config.events.contains(&alert.event)
+    }
+
+    async fn poll_spool(self: Arc<Self>) {
+        let checkpoint = self.path.with_file_name("spool-checkpoint.json");
+        let mut last_error = None;
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let (Ok(config), Some(pipeline)) = self.current() else {
+                continue;
+            };
+            let Some(dir) = config.spool.as_ref().and_then(|spool| spool.active_dir()) else {
+                continue;
+            };
+            let (dir, checkpoint) = (dir.to_owned(), checkpoint.clone());
+            let result = tokio::task::spawn_blocking(move || spool::poll(&dir, &checkpoint))
+                .await
+                .unwrap_or_else(|error| Err(format!("spool poll failed: {error}")));
+            match result {
+                Ok(alerts) => {
+                    last_error = None;
+                    for alert in alerts {
+                        self.offer(&config, &pipeline, alert);
+                    }
+                }
+                Err(error) if last_error.as_ref() != Some(&error) => {
+                    eprintln!("notifier: {error}");
+                    last_error = Some(error);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn offer(&self, config: &Config, pipeline: &Pipeline, alert: Alert) {
+        if !Self::passes(config, &alert) {
+            return;
+        }
+        let verdict = self
+            .limiter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .check(
+                &alert.name,
+                &alert.event,
+                alert.is_critical(),
+                Instant::now(),
+            );
+        match verdict {
+            Verdict::Send => pipeline.offer(&alert),
+            Verdict::Notice(text) => pipeline.offer(&Alert::own("notice", &text)),
+            Verdict::Drop => {}
+        }
     }
 
     /// Send `alert` to every channel at once, each within its own time limit (the test verb).
@@ -189,52 +257,51 @@ impl Notifier {
 }
 
 #[async_trait]
-impl Service for Notifier {
+impl Service for Session {
     async fn event(self: Arc<Self>, event: EventParams) {
         let Some(alert) = alert_for(&event) else {
             return;
         };
-        let (config, pipeline) = self.current();
+        let (config, pipeline) = self.notifier.current();
         let config = match config {
             Ok(config) => config,
             Err(error) => {
-                self.say_config_error_once(&error);
+                self.notifier.say_config_error_once(&error);
                 return;
             }
         };
         let Some(pipeline) = pipeline else { return };
-        if !Self::passes(&config, &alert) {
+        if config
+            .spool
+            .as_ref()
+            .is_some_and(|spool| spool.enabled && spool.sentinel_apps.contains(&alert.name))
+        {
             return;
         }
-        let verdict = self
-            .limiter
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .check(
-                &alert.name,
-                alert.event,
-                alert.is_critical(),
-                Instant::now(),
-            );
-        let alert = match verdict {
-            Verdict::Send => alert,
-            Verdict::Notice(text) => Alert::own("notice", &text),
-            Verdict::Drop => return,
-        };
-        pipeline.offer(&alert);
+        self.notifier.offer(&config, &pipeline, alert.into_owned());
     }
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
-        crate::verbs::run(&self, call, out).await
+        crate::verbs::run(&self.notifier, call, out).await
     }
 
     async fn shutdown(self: Arc<Self>) {
+        self.poller.abort();
         // the daemon waits two seconds for the answer: let the messages that are on their way
         // finish. Closing the queues ends the tasks when they have sent what they hold.
-        let mut handles =
-            std::mem::take(&mut *self.retired.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut handles = std::mem::take(
+            &mut *self
+                .notifier
+                .retired
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
         {
-            let mut loaded = self.loaded.lock().unwrap_or_else(|p| p.into_inner());
+            let mut loaded = self
+                .notifier
+                .loaded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             if let Some(pipeline) = loaded.pipeline.take() {
                 handles.extend(pipeline.take_handles());
                 // `pipeline` (and with it the senders) is dropped here unless an event holds it

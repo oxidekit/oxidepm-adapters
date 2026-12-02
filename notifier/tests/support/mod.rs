@@ -57,15 +57,19 @@ fn core_dir() -> PathBuf {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oxidepm"))
 }
 
+pub fn core_target() -> PathBuf {
+    std::env::var_os("OXIDEPM_CORE_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| core_dir().join("target"))
+}
+
 /// The daemon, the CLI and the sandbox launcher, built (a no-op when current) into
 /// `OXIDEPM_CORE_TARGET_DIR`, else the core repository's own target directory.
 fn core_bins() -> &'static CoreBins {
     static BINS: OnceLock<CoreBins> = OnceLock::new();
     BINS.get_or_init(|| {
         let core = core_dir();
-        let target = std::env::var_os("OXIDEPM_CORE_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| core.join("target"));
+        let target = core_target();
         let output = Command::new(env!("CARGO"))
             .args([
                 "build",
@@ -76,6 +80,7 @@ fn core_bins() -> &'static CoreBins {
                 "-p",
                 "oxidepm-sandbox",
                 "--offline",
+                "--locked",
                 "--quiet",
             ])
             .current_dir(&core)
@@ -109,7 +114,10 @@ pub fn manifest_text() -> String {
 }
 
 pub fn package() -> Package {
-    let manifest = manifest_text();
+    package_with_manifest(&manifest_text())
+}
+
+pub fn package_with_manifest(manifest: &str) -> Package {
     let exec =
         std::fs::read(env!("CARGO_BIN_EXE_oxidepm-notifier")).expect("read the adapter binary");
     let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
@@ -176,6 +184,7 @@ impl Env {
         let child = Command::new(&bins.daemon)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("TMPDIR", dir.path())
             .envs(daemon_env.iter().copied())
             .env("OXIDEPM_HOME", &home)
             .env("HOME", &home)
@@ -222,7 +231,10 @@ impl Env {
 
     /// Import by the pinned hash (the name is reserved, and no key signs this build) and enable.
     pub fn install(&mut self) {
-        let pkg = package();
+        self.install_package(&package());
+    }
+
+    pub fn install_package(&mut self, pkg: &Package) {
         let file = self.dir.path().join("notifier.tar.gz");
         std::fs::write(&file, &pkg.archive).unwrap();
         let imported = self.cli(&[

@@ -5,12 +5,12 @@
 //! sent. Saving keeps the previous version as `config.toml.bak` and writes through
 //! `oxidepm_core::fsutil::write_atomic` (a 0600 temporary file and a rename).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::event::{Severity, VALID_EVENTS};
+use crate::event::{valid_event, Severity, VALID_EVENTS};
 
 /// The environment variable the manifest passes to the adapter.
 pub const TOKEN_ENV: &str = "OXIDEPM_TELEGRAM_TOKEN";
@@ -37,6 +37,23 @@ pub struct Config {
     /// How long one request to a channel may take, 1 to 60 seconds (default 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool: Option<Spool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Spool {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    pub sentinel_apps: Vec<String>,
+}
+
+impl Spool {
+    pub fn active_dir(&self) -> Option<&Path> {
+        self.dir.as_deref().filter(|_| self.enabled).map(Path::new)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,8 +115,27 @@ impl Config {
     /// is loaded and before it is saved.
     pub fn validate(&self) -> Result<(), String> {
         let mut problems = Vec::new();
+        if let Some(spool) = &self.spool {
+            match &spool.dir {
+                None if spool.enabled => {
+                    problems.push("spool: dir is required when enabled".into())
+                }
+                Some(dir)
+                    if !Path::new(dir).is_absolute()
+                        || dir.chars().any(char::is_control)
+                        || Path::new(dir)
+                            .components()
+                            .any(|c| c == Component::ParentDir) =>
+                {
+                    problems.push(
+                        "spool: dir must be absolute without '..' or control characters".into(),
+                    );
+                }
+                _ => {}
+            }
+        }
         for event in &self.events {
-            if !VALID_EVENTS.contains(&event.as_str()) {
+            if !valid_event(event) {
                 problems.push(format!(
                     "events: '{}' is not an event type (valid: {})",
                     event.escape_debug(),

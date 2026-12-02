@@ -6,6 +6,7 @@ mod config;
 mod event;
 mod limiter;
 mod service;
+mod spool;
 mod verbs;
 
 use oxidepm_adapter_sdk::Exit;
@@ -17,7 +18,7 @@ async fn main() {
     let manifest: serde_json::Value = serde_json::from_str(MANIFEST).expect("the manifest is JSON");
     let name = manifest["name"].as_str().expect("a name").to_string();
     let version = manifest["version"].as_str().expect("a version").to_string();
-    match oxidepm_adapter_sdk::run(&name, &version, service::Notifier::new).await {
+    match oxidepm_adapter_sdk::run(&name, &version, service::Session::new).await {
         Exit::Clean => {}
         Exit::Refused(why) => {
             eprintln!("notifier: {why}");

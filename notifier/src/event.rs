@@ -2,6 +2,7 @@
 //! `events` filter names, and the text of the message.
 
 use oxidepm_adapter_proto::messages::EventParams;
+use serde::Deserialize;
 use serde_json::Value;
 
 /// The event types a filter may name. The help of the `events` verb is made from this list.
@@ -13,9 +14,34 @@ pub const VALID_EVENTS: &[&str] = &[
     "restart",
     "memory_limit",
     "health_check",
+    "disk",
+    "held",
+    "load",
+    "login_breaker",
+    "memory_limit_near",
+    "sentinel_gap",
+    "stale_heartbeat",
+    "stuck",
+    "swap",
+    "tree_cpu",
+    "tree_ram",
+    "unhealthy",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub fn valid_event(event: &str) -> bool {
+    VALID_EVENTS.contains(&event)
+        || event.strip_prefix("log_pattern:").is_some_and(|name| {
+            (1..=48).contains(&name.len())
+                && name.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'_' | b'-')
+                })
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Severity {
     Info,
     Warning,
@@ -46,9 +72,9 @@ impl std::str::FromStr for Severity {
 
 /// One thing to tell the person.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Alert {
-    /// One of [`VALID_EVENTS`], or `test` or `notice` for the messages the adapter makes itself.
-    pub event: &'static str,
+pub struct Alert<E = String> {
+    /// A lifecycle event type, a Sentinel kind or a message made by the notifier itself.
+    pub event: E,
     pub severity: Severity,
     pub name: String,
     pub id: u32,
@@ -57,16 +83,31 @@ pub struct Alert {
     pub html: String,
 }
 
-impl Alert {
+impl<E> Alert<E> {
     /// Critical alerts are never held back by the rate limit.
     pub fn is_critical(&self) -> bool {
         self.severity == Severity::Critical
     }
+}
 
-    /// A message the adapter makes itself (a test, a notice); it has no app.
-    pub fn own(event: &'static str, text: &str) -> Alert {
+impl Alert<&'static str> {
+    pub fn into_owned(self) -> Alert {
         Alert {
-            event,
+            event: self.event.into(),
+            severity: self.severity,
+            name: self.name,
+            id: self.id,
+            plain: self.plain,
+            html: self.html,
+        }
+    }
+}
+
+impl Alert {
+    /// A message the adapter makes itself (a test, a notice); it has no app.
+    pub fn own(event: &str, text: &str) -> Alert {
+        Alert {
+            event: event.into(),
             severity: Severity::Info,
             name: String::new(),
             id: 0,
@@ -107,7 +148,7 @@ fn text<'a>(data: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a s
 }
 
 /// The alert for a `lifecycle` event, if the event is one the person hears about.
-pub fn alert_for(ev: &EventParams) -> Option<Alert> {
+pub fn alert_for(ev: &EventParams) -> Option<Alert<&'static str>> {
     if ev.family != "lifecycle" {
         return None;
     }

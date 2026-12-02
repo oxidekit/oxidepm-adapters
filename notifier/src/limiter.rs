@@ -21,17 +21,11 @@ pub enum Verdict {
 
 #[derive(Default)]
 pub struct Limiter {
-    seen: HashMap<(String, &'static str), (usize, Instant)>,
+    seen: HashMap<(String, String), (usize, Instant)>,
 }
 
 impl Limiter {
-    pub fn check(
-        &mut self,
-        name: &str,
-        event: &'static str,
-        critical: bool,
-        now: Instant,
-    ) -> Verdict {
+    pub fn check(&mut self, name: &str, event: &str, critical: bool, now: Instant) -> Verdict {
         if critical {
             return Verdict::Send;
         }
@@ -41,7 +35,7 @@ impl Limiter {
         }
         let entry = self
             .seen
-            .entry((name.to_string(), event))
+            .entry((name.to_owned(), event.to_owned()))
             .or_insert((0, now));
         if now.saturating_duration_since(entry.1) > WINDOW {
             *entry = (0, now);
