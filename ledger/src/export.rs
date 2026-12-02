@@ -58,10 +58,10 @@ struct PublicStale {
 }
 
 #[derive(Clone, Serialize)]
-struct PublicEvidence<'a> {
-    kind: EvidenceKind,
+pub(crate) struct PublicEvidence<'a> {
+    pub(crate) kind: EvidenceKind,
     #[serde(rename = "ref")]
-    reference: Option<&'a str>,
+    pub(crate) reference: Option<&'a str>,
 }
 
 pub fn public_export(ledger: &Ledger, now: u64) -> PublicExport<'_> {
@@ -141,7 +141,7 @@ pub fn public_export(ledger: &Ledger, now: u64) -> PublicExport<'_> {
     }
 }
 
-fn public_evidence(link: &EvidenceLink) -> PublicEvidence<'_> {
+pub(crate) fn public_evidence(link: &EvidenceLink) -> PublicEvidence<'_> {
     let reference = link.reference.as_str();
     let public_ref = matches!(link.kind, EvidenceKind::Commit | EvidenceKind::Decision)
         && public_token(reference);
@@ -469,7 +469,7 @@ fn visible(text: &str, max_chars: usize, markdown: bool) -> String {
     visible
 }
 
-fn state_word(state: RowState) -> &'static str {
+pub(crate) fn state_word(state: RowState) -> &'static str {
     match state {
         RowState::Open => "open",
         RowState::Running => "running",

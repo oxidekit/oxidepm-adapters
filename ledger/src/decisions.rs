@@ -108,6 +108,28 @@ enum Event {
     Supersede { n: u64, successor: u64 },
 }
 
+impl Event {
+    fn report_event(&self) -> (u64, ReportDecisionKind) {
+        match self {
+            Self::Add { decision } => (decision.n, ReportDecisionKind::Added),
+            Self::Supersede { n, .. } => (*n, ReportDecisionKind::Superseded),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReportDecisionKind {
+    Added,
+    Superseded,
+}
+
+pub(crate) struct ReportDecisionEvent {
+    pub(crate) n: u64,
+    pub(crate) kind: ReportDecisionKind,
+    pub(crate) at: Option<u64>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -127,6 +149,7 @@ struct Head {
 pub struct Decisions {
     entries: BTreeMap<u64, StoredDecision>,
     head: Head,
+    pub(crate) report_events: Vec<ReportDecisionEvent>,
 }
 
 impl Decisions {
@@ -299,16 +322,33 @@ impl Store {
     }
 
     pub(crate) fn replay_decisions(&self, recover: bool) -> io::Result<Decisions> {
+        self.replay_decisions_with_times(recover, None)
+    }
+
+    pub(crate) fn replay_decisions_with_times(
+        &self,
+        recover: bool,
+        times: Option<&EventTimes>,
+    ) -> io::Result<Decisions> {
         let mut decisions = Decisions::default();
         let journal = self.decision_journal();
         let saved: Head = read_json(&self.dir.join(CHECKPOINT))?.unwrap_or_default();
         if saved.sequence == 0 && saved.sha256.is_some() {
             return Err(invalid("invalid decision history checkpoint"));
         }
-        let suffix = journal.replay(recover, |record, line| {
+        let suffix = journal.replay(recover, |record: Record<Entry>, line| {
+            let event = times.map(|_| record.entry.event.report_event());
             decisions.apply(record, line)?;
             if saved.sequence == decisions.head.sequence && saved.sha256 != decisions.head.sha256 {
                 return Err(invalid("checkpoint checksum mismatch"));
+            }
+            if let (Some(times), Some((n, kind))) = (times, event) {
+                let digest = decisions.head.sha256.as_deref().expect("replayed decision");
+                decisions.report_events.push(ReportDecisionEvent {
+                    n,
+                    kind,
+                    at: times.get(digest)?,
+                });
             }
             Ok(())
         })?;

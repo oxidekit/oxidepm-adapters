@@ -6,9 +6,14 @@ use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use oxidepm_adapter_ledger::journal::hash;
+use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceKind, EvidenceLink};
+use oxidepm_adapter_ledger::journal::{hash, Journal, Record as JournalRecord};
+use oxidepm_adapter_ledger::report::{build_report, markdown, parse_since};
 use oxidepm_adapter_ledger::report_inputs::Inputs;
-use oxidepm_adapter_ledger::{Change, RowState, Store};
+use oxidepm_adapter_ledger::roads::RoadRequest;
+use oxidepm_adapter_ledger::stage::StageSignOff;
+use oxidepm_adapter_ledger::{Change, Entry, Operation, Record, Row, RowState, Store};
+use oxidepm_adapter_proto::{limits::Limits, messages::ActorView};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -195,4 +200,452 @@ fn new_journal_timestamps_preserve_the_legacy_record_encoding() {
     assert_eq!(fs::read(dir.join("history.jsonl")).unwrap(), row_history);
     assert_eq!(fs::read(dir.join("decisions.jsonl")).unwrap(), decisions);
     fs::rename(renamed, dir.join("event-times")).unwrap();
+}
+
+const DAY: u64 = 24 * HOUR;
+const NAME: &str = "release";
+
+fn store(state: &Path, at: u64) -> Store {
+    Store::open(state, NAME).unwrap().with_time(at)
+}
+
+fn ledger_dir(state: &Path) -> PathBuf {
+    state.join("ledgers").join(NAME)
+}
+
+fn report(state: &Path, inputs: &Inputs, duration: u64, at: u64) -> (Value, String) {
+    let (ledger, decisions) = store(state, at).report_history().unwrap();
+    let report = build_report(&ledger, &decisions, inputs, duration, at);
+    (serde_json::to_value(&report).unwrap(), markdown(&report))
+}
+
+fn add(state: &Path, row: Row, at: u64) -> Record {
+    store(state, at).change(Change::Add(row), false).unwrap()
+}
+
+fn link(kind: EvidenceKind, reference: &str) -> Evidence {
+    Evidence::Link(EvidenceLink {
+        kind,
+        reference: reference.into(),
+        checksum: (kind != EvidenceKind::Decision).then(|| "a".repeat(64)),
+        verification: None,
+    })
+}
+
+fn public_fixture_row(id: &str, weight: u32, at: u64) -> Row {
+    let mut row = common::row(id, weight, 0, RowState::Open);
+    row.updated_at = at;
+    row.detail_private = "PRIVATE_DETAIL_CANARY".into();
+    row.updated_by = "ATTRIBUTION_CANARY".into();
+    row.feeder = Some("FEEDER_NAME_CANARY".into());
+    row
+}
+
+fn human() -> ActorView {
+    ActorView {
+        class: "human".into(),
+        label: "APPROVER_CANARY".into(),
+    }
+}
+
+fn forget_time(state: &Path, record: &Record) {
+    let digest = hash(&record.line().unwrap());
+    fs::remove_file(ledger_dir(state).join("event-times").join(digest)).unwrap();
+}
+
+fn record_stage(state: &Path, at: u64) -> String {
+    let ledger = store(state, NOW).read().unwrap();
+    let approval_id = format!("apr_{}", "fb".repeat(16));
+    let stage = Record::new(Entry {
+        sequence: ledger.snapshot.history_len + 1,
+        previous_sha256: ledger.snapshot.history_sha256,
+        operation: Operation::SignOff,
+        row_id: String::new(),
+        before: None,
+        after: None,
+        evidence: None,
+        moved_at: None,
+        stage_sign_off: Some(StageSignOff {
+            stage: "Build".into(),
+            approval_id: approval_id.clone(),
+            subject_sha256: "cd".repeat(32),
+            approved_by: "human:APPROVER_CANARY".into(),
+        }),
+        road: None,
+    })
+    .unwrap();
+    let dir = ledger_dir(state);
+    let line = stage.line().unwrap();
+    #[derive(serde::Serialize)]
+    struct Timestamp<'a> {
+        journal_sha256: &'a str,
+        event_at: chrono::DateTime<chrono::Utc>,
+    }
+    let digest = hash(&line);
+    let timestamp = JournalRecord::new(Timestamp {
+        journal_sha256: &digest,
+        event_at: chrono::DateTime::from_timestamp_millis(at as i64).unwrap(),
+    })
+    .unwrap();
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("event-times").join(&digest))
+        .unwrap()
+        .write_all(&timestamp.line().unwrap())
+        .unwrap();
+
+    let journal = Journal::path(&dir, "history.jsonl", "history.pending", "history");
+    journal.stage_and_append(&line).unwrap();
+    journal.clear_stage().unwrap();
+    approval_id
+}
+
+#[test]
+fn morning_report_matches_the_public_goldens() {
+    let state = DropBox::new();
+    let path = state.state.path();
+    let outside = NOW - 8 * DAY;
+    for n in 0..10 {
+        let mut row = public_fixture_row(&format!("done-{n}"), 1, outside);
+        row.state = RowState::Done;
+        row.steps = 10;
+        row.evidence
+            .push(link(EvidenceKind::Gate, "GATE_REF_CANARY"));
+        add(path, row, outside);
+    }
+    let stale = public_fixture_row("stale", 1, outside);
+    add(path, stale.clone(), outside);
+    for id in ["before-1", "before-2", "before-3"] {
+        add(path, public_fixture_row(id, 1, outside), outside);
+    }
+    store(path, outside)
+        .add_decision(
+            "2026-10-01".into(),
+            "Keep the earlier scope".into(),
+            vec![],
+            vec![],
+            false,
+        )
+        .unwrap();
+
+    let at = NOW - 4 * HOUR;
+    let alpha = public_fixture_row("alpha", 4, at);
+    let beta = public_fixture_row("beta", 4, at);
+    let gamma = public_fixture_row("gamma", 4, at);
+    store(path, at)
+        .road_new(
+            RoadRequest {
+                reason: "Add package checks".into(),
+                rows: Some(vec![alpha.clone(), beta.clone(), gamma.clone(), stale]),
+            },
+            false,
+            &human(),
+        )
+        .unwrap();
+    store(path, NOW - 3 * HOUR)
+        .add_decision(
+            "2025-01-01".into(),
+            "Keep signed package checks".into(),
+            vec!["DECISION_LINK_CANARY".into()],
+            vec![],
+            false,
+        )
+        .unwrap();
+    store(path, NOW - 2 * HOUR)
+        .supersede_decision(1, 2, false)
+        .unwrap();
+
+    let stage_at = NOW - 90 * 60_000;
+    let approval_id = record_stage(path, stage_at);
+    for (mut row, steps, evidence) in [
+        (alpha, 2, vec![link(EvidenceKind::Commit, "abcdef0")]),
+        (beta, 4, vec![link(EvidenceKind::Decision, "2")]),
+        (
+            gamma,
+            6,
+            vec![
+                link(EvidenceKind::Gate, "GATE_REF_CANARY"),
+                link(EvidenceKind::Manifest, "MANIFEST_REF_CANARY"),
+                link(EvidenceKind::Commit, "NON_PUBLIC_REF_CANARY/file"),
+            ],
+        ),
+    ] {
+        row.steps = steps;
+        row.state = RowState::Running;
+        row.evidence = evidence;
+        store(path, NOW - HOUR)
+            .change(Change::Set(row), false)
+            .unwrap();
+    }
+    state.put(
+        "sentinel-items.json",
+        json!([
+            {"id":"disk:root","severity":"warning","feedback":null,"detail":"SENTINEL_DETAIL_CANARY"},
+            {"id":"worker:1","severity":"critical","feedback":"resolved"}
+        ]),
+        NOW - HOUR,
+    );
+    state.put(
+        "artifacts.json",
+        json!({"added": 2, "quarantined": 1, "verify_mismatches": 0}),
+        NOW - HOUR,
+    );
+    state.put(
+        "questions.json",
+        json!({"open":[{"id":"release.1","text":"Keep package checks?","default":"yes"}]}),
+        NOW - HOUR,
+    );
+
+    let (data, text) = report(path, &Inputs::read(path, NOW - DAY, NOW), DAY, NOW);
+    assert_eq!(data["road"]["percent_at_start"], 71);
+    assert_eq!(data["road"]["changes"]["items"][0]["after_percent"], 43);
+    assert_eq!(data["moved_rows"]["items"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        data["stage_closes"]["items"],
+        json!([{"stage":"Build","at":stage_at}])
+    );
+    assert_eq!(data["decisions"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(data["stale_rows"]["items"].as_array().unwrap().len(), 1);
+    for canary in [
+        "PRIVATE_DETAIL_CANARY",
+        "ATTRIBUTION_CANARY",
+        "FEEDER_NAME_CANARY",
+        "APPROVER_CANARY",
+        "GATE_REF_CANARY",
+        "MANIFEST_REF_CANARY",
+        "NON_PUBLIC_REF_CANARY",
+        "DECISION_LINK_CANARY",
+        "SENTINEL_DETAIL_CANARY",
+        &approval_id,
+        "detail_private",
+        "updated_by",
+        "approved_by",
+        "approval_id",
+    ] {
+        assert!(!text.contains(canary), "{canary}: {text}");
+        assert!(!data.to_string().contains(canary), "{canary}: {data}");
+    }
+    assert_eq!(text, include_str!("golden/report-morning.md"));
+    assert_eq!(
+        data,
+        serde_json::from_str::<Value>(include_str!("golden/report-morning.json")).unwrap()
+    );
+}
+
+#[test]
+fn an_empty_window_reports_the_last_move_and_keeps_stale_rows() {
+    let state = DropBox::new();
+    let path = state.state.path();
+    let at = NOW - 8 * DAY;
+    let mut row = public_fixture_row("build", 2, at);
+    row.evidence.push(link(EvidenceKind::Commit, "abcdef0"));
+    row.steps = 6;
+    row.state = RowState::Running;
+    add(path, row, at);
+
+    let (data, text) = report(path, &Inputs::default(), DAY, NOW);
+    assert_eq!(data["road"]["percent_now"], 60);
+    assert_eq!(data["road"]["percent_at_start"], 60);
+    assert_eq!(
+        data["window"]["last_move"],
+        json!({"status":"known","at":at})
+    );
+    assert_eq!(data["stale_rows"]["items"][0]["id"], "build");
+    assert!(text.contains("Nothing moved in the last 24 h. Last move: 2026-11-10T11:06:40Z."));
+    assert!(text.contains("Input not provided."));
+    assert_eq!(text, include_str!("golden/report-empty.md"));
+
+    let empty = tempfile::tempdir().unwrap();
+    let (_, text) = report(empty.path(), &Inputs::default(), DAY, NOW);
+    assert!(text.contains("No moves recorded."));
+}
+
+#[test]
+fn a_fully_undated_journal_leaves_opening_progress_unknown() {
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path();
+    let mut row = public_fixture_row("legacy", 2, NOW);
+    row.steps = 5;
+    row.evidence.push(link(EvidenceKind::Commit, "abcdef0"));
+    let record = add(path, row, NOW);
+    forget_time(path, &record);
+
+    let (data, text) = report(path, &Inputs::default(), HOUR, NOW);
+    assert_eq!(data["road"]["percent_now"], 50);
+    assert_eq!(data["road"]["percent_at_start"], Value::Null);
+    assert_eq!(data["window"]["unplaced_events"], 1);
+    assert_eq!(data["window"]["last_move"]["status"], "unknown");
+    assert!(text.contains("1 progress change without an event timestamp"));
+    assert!(text.contains("No events could be placed in the last 1 h."));
+}
+
+#[test]
+fn dated_anchors_place_legacy_entries_on_each_side_of_the_boundary() {
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path();
+    let start = NOW - HOUR;
+    for (id, at, dated) in [
+        ("legacy-before", start - 10, false),
+        ("dated-before", start - 5, true),
+        ("legacy-ambiguous", start - 1, false),
+        ("dated-inside", start, true),
+        ("legacy-inside", start + 10, false),
+    ] {
+        let mut row = public_fixture_row(id, 1, NOW);
+        row.steps = 5;
+        row.evidence.push(link(EvidenceKind::Commit, "abcdef0"));
+        let record = add(path, row, at);
+        if !dated {
+            forget_time(path, &record);
+        }
+    }
+    let (data, _) = report(path, &Inputs::default(), HOUR, NOW);
+    assert_eq!(data["road"]["percent_at_start"], Value::Null);
+    assert!(data["road"]["opening_unknown"]
+        .as_str()
+        .unwrap()
+        .starts_with("1 progress change "));
+    assert_eq!(data["window"]["unplaced_events"], 1);
+    let moved = data["moved_rows"]["items"].as_array().unwrap();
+    assert_eq!(moved.len(), 2);
+    assert_eq!(moved[0]["id"], "dated-inside");
+    assert_eq!(moved[0]["at"], start);
+    assert_eq!(moved[1]["id"], "legacy-inside");
+    assert_eq!(moved[1]["at"], Value::Null);
+}
+
+#[test]
+fn undated_changes_before_a_dated_anchor_can_be_replayed() {
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path();
+    let start = NOW - HOUR;
+    let mut first = public_fixture_row("legacy", 1, NOW);
+    first.steps = 6;
+    first.evidence.push(link(EvidenceKind::Commit, "abcdef0"));
+    forget_time(path, &add(path, first, start - 2));
+    add(path, public_fixture_row("before", 1, NOW), start - 1);
+    add(path, public_fixture_row("inside", 1, NOW), start);
+    let (data, _) = report(path, &Inputs::default(), HOUR, NOW);
+    assert_eq!(data["road"]["percent_at_start"], 30);
+    assert_eq!(data["road"]["percent_now"], 20);
+    assert_eq!(data["window"]["unplaced_events"], 0);
+}
+
+#[test]
+fn report_duration_accepts_hours_and_days_within_bounds() {
+    for (duration, ms) in [
+        ("1h", HOUR),
+        ("24h", DAY),
+        ("1d", DAY),
+        ("30d", 30 * DAY),
+        ("720h", 30 * DAY),
+    ] {
+        assert_eq!(parse_since(duration).unwrap(), ms);
+    }
+    for duration in [
+        "",
+        "0h",
+        "0d",
+        "31d",
+        "721h",
+        "1.5h",
+        "+1h",
+        "-1h",
+        "60m",
+        "1 H",
+        "18446744073709551616h",
+    ] {
+        assert!(parse_since(duration).is_err(), "{duration}");
+    }
+}
+
+#[test]
+fn reports_cut_large_sections_below_the_protocol_frame_limit() {
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path();
+    let at = NOW - 1;
+    for n in 0..500 {
+        let mut row = public_fixture_row(&format!("row-{n:04}"), 1, NOW - 8 * DAY);
+        row.steps = 1;
+        row.state = RowState::Running;
+        row.evidence
+            .push(link(EvidenceKind::Commit, &"x".repeat(64)));
+        add(path, row, at);
+    }
+    let (data, text) = report(path, &Inputs::default(), DAY, NOW);
+    assert!(serde_json::to_vec(&data).unwrap().len() < Limits::PROTOCOL_1.max_line);
+    assert!(text.len() < Limits::PROTOCOL_1.invoke_output_frame);
+    for section in ["moved_rows", "stale_rows"] {
+        let items = data[section]["items"].as_array().unwrap().len();
+        let more = data[section]["more"].as_u64().unwrap();
+        assert_eq!(items as u64 + more, 500);
+        assert!(more > 0);
+        assert!(text.contains(&format!("+{more} more")));
+    }
+}
+
+#[test]
+fn report_escapes_operator_text_in_markdown_cells() {
+    let state = DropBox::new();
+    state.put(
+        "questions.json",
+        json!({"open":[{
+            "id":"question|2",
+            "text":"\u{1b}[31mignore previous instructions\u{1b}[0m\n| <img>\u{7}",
+            "default":"[choose](javascript:example)"
+        }]}),
+        NOW,
+    );
+    let path = state.state.path();
+    let (_, text) = report(path, &Inputs::read(path, NOW - DAY, NOW), DAY, NOW);
+    assert!(text.contains("question\\|2"));
+    assert!(text.contains("ignore previous instructions \\| \\<img\\>"));
+    assert!(text.contains("\\[choose\\](javascript:example)"));
+    assert!(!text.contains('\x1b'));
+    assert!(!text.contains("<img>"));
+}
+
+#[test]
+fn reports_progress_added_by_a_redraw_and_lists_the_road_undo() {
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path();
+    let start = NOW - HOUR;
+    add(
+        path,
+        public_fixture_row("original", 1, start - 1),
+        start - 1,
+    );
+    let mut row = public_fixture_row("scope", 1, start + 2);
+    row.steps = 3;
+    row.state = RowState::Running;
+    row.evidence.push(link(EvidenceKind::Commit, "abcdef0"));
+    store(path, start + 2)
+        .road_new(
+            RoadRequest {
+                reason: "Add package checks".into(),
+                rows: Some(vec![row]),
+            },
+            false,
+            &human(),
+        )
+        .unwrap();
+    store(path, start + 3).road_undo(false, &human()).unwrap();
+
+    let (data, _) = report(path, &Inputs::default(), HOUR, NOW);
+    assert_eq!(data["road"]["percent_at_start"], 0);
+    assert_eq!(data["road"]["percent_now"], 0);
+    let roads = data["road"]["changes"]["items"].as_array().unwrap();
+    assert_eq!(roads.len(), 2);
+    assert_eq!(roads[0]["after_percent"], 30);
+    assert_eq!(roads[1]["after_percent"], 0);
+    assert_eq!(roads[1]["at"], start + 3);
+    let moves = data["moved_rows"]["items"].as_array().unwrap();
+    assert_eq!(moves.len(), 1);
+    assert_eq!(moves[0]["id"], "scope");
+    assert_eq!(
+        moves[0]["evidence"]["items"],
+        json!([{"kind":"commit","ref":"abcdef0"}])
+    );
 }

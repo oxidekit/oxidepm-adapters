@@ -38,6 +38,14 @@ pub struct Row {
 }
 
 impl Row {
+    pub(crate) fn progress(&self) -> (u32, u8) {
+        if self.state == RowState::Done {
+            (1, 10)
+        } else {
+            (self.weight, self.steps.min(10))
+        }
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         check_id(&self.id)?;
         for dependency in &self.depends_on {
@@ -84,14 +92,10 @@ pub fn percent<'a>(finished_rows: u64, rows: impl IntoIterator<Item = &'a Row>) 
     let mut total = u128::from(finished_rows);
     let mut completed_tenths = total * 10;
     for row in rows {
-        if row.state == RowState::Done {
-            total += 1;
-            completed_tenths += 10;
-        } else {
-            let weight = u128::from(row.weight);
-            total += weight;
-            completed_tenths += weight * u128::from(row.steps.min(10));
-        }
+        let (weight, steps) = row.progress();
+        let weight = u128::from(weight);
+        total += weight;
+        completed_tenths += weight * u128::from(steps);
     }
     if total == 0 {
         return 0;

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use oxidepm_adapter_proto::messages::ActorView;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::decisions::Decisions;
 use crate::deps::check_acyclic;
 use crate::event_time::EventTimes;
 use crate::evidence::{validate_move, Evidence, EvidenceLink};
@@ -126,6 +127,8 @@ pub struct Ledger {
     pub(crate) name: String,
     pub snapshot: Snapshot,
     pub records: Vec<Record>,
+    pub(crate) initial_finished_rows: u64,
+    pub(crate) event_times: Vec<Option<u64>>,
     pub(crate) active_changes: BTreeMap<String, Vec<usize>>,
     pub(crate) last_moves: BTreeMap<String, u64>,
     pub(crate) road_stack: Vec<RoadSaved>,
@@ -145,6 +148,8 @@ impl Ledger {
                 rows: BTreeMap::new(),
             },
             records: Vec::new(),
+            initial_finished_rows: road.finished_rows,
+            event_times: Vec::new(),
             active_changes: BTreeMap::new(),
             last_moves: BTreeMap::new(),
             road_stack: Vec::new(),
@@ -309,6 +314,17 @@ impl Store {
             return Ok(Ledger::new(&self.name, INITIAL_ROAD));
         };
         self.replay(false)
+    }
+
+    /// Read the ledger and decision histories, with their event times, under one shared lock.
+    pub fn report_history(&self) -> io::Result<(Ledger, Decisions)> {
+        let Some(_lock) = self.lock(false, false)? else {
+            return Ok((Ledger::new(&self.name, INITIAL_ROAD), Decisions::default()));
+        };
+        let times = EventTimes::open(&self.dir)?;
+        let ledger = self.replay_with_times(false, Some(&times))?;
+        let decisions = self.replay_decisions_with_times(false, Some(&times))?;
+        Ok((ledger, decisions))
     }
 
     /// Verify both journals under the same shared lock and return their record counts.
@@ -498,10 +514,25 @@ impl Store {
     }
 
     pub(crate) fn replay(&self, recover: bool) -> io::Result<Ledger> {
+        self.replay_with_times(recover, None)
+    }
+
+    fn replay_with_times(&self, recover: bool, times: Option<&EventTimes>) -> io::Result<Ledger> {
         let road = self.road()?;
         let mut ledger = Ledger::new(&self.name, road.unwrap_or(INITIAL_ROAD));
         let journal = self.journal();
-        let suffix = journal.replay(recover, |record, line| ledger.apply(record, line))?;
+        let suffix = journal.replay(recover, |record, line| {
+            ledger.apply(record, line)?;
+            if let Some(times) = times {
+                let digest = ledger
+                    .snapshot
+                    .history_sha256
+                    .as_deref()
+                    .expect("replayed record");
+                ledger.event_times.push(times.get(digest)?);
+            }
+            Ok(())
+        })?;
         if !ledger.records.is_empty() && road.is_none() {
             return Err(invalid("initial road is missing"));
         }

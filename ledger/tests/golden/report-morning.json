@@ -1,0 +1,187 @@
+{
+  "road": {
+    "percent_now": 64,
+    "percent_at_start": 71,
+    "opening_unknown": null,
+    "changes": {
+      "items": [
+        {
+          "at": 1794985600000,
+          "from_version": 1,
+          "to_version": 2,
+          "before_percent": 71,
+          "after_percent": 43,
+          "reason": "Add package checks"
+        }
+      ],
+      "more": 0
+    }
+  },
+  "moved_rows": {
+    "items": [
+      {
+        "at": 1794996400000,
+        "id": "alpha",
+        "before": {
+          "steps": 0,
+          "state": "open"
+        },
+        "after": {
+          "steps": 2,
+          "state": "running"
+        },
+        "evidence": {
+          "items": [
+            {
+              "kind": "commit",
+              "ref": "abcdef0"
+            }
+          ],
+          "more": 0
+        }
+      },
+      {
+        "at": 1794996400000,
+        "id": "beta",
+        "before": {
+          "steps": 0,
+          "state": "open"
+        },
+        "after": {
+          "steps": 4,
+          "state": "running"
+        },
+        "evidence": {
+          "items": [
+            {
+              "kind": "decision",
+              "ref": "2"
+            }
+          ],
+          "more": 0
+        }
+      },
+      {
+        "at": 1794996400000,
+        "id": "gamma",
+        "before": {
+          "steps": 0,
+          "state": "open"
+        },
+        "after": {
+          "steps": 6,
+          "state": "running"
+        },
+        "evidence": {
+          "items": [
+            {
+              "kind": "gate",
+              "ref": null
+            },
+            {
+              "kind": "manifest",
+              "ref": null
+            },
+            {
+              "kind": "commit",
+              "ref": null
+            }
+          ],
+          "more": 0
+        }
+      }
+    ],
+    "more": 0
+  },
+  "stage_closes": {
+    "items": [
+      {
+        "stage": "Build",
+        "at": 1794994600000
+      }
+    ],
+    "more": 0
+  },
+  "decisions": {
+    "items": [
+      {
+        "at": 1794989200000,
+        "number": 2,
+        "change": "added",
+        "text": "Keep signed package checks"
+      },
+      {
+        "at": 1794992800000,
+        "number": 1,
+        "change": "superseded",
+        "text": "Keep the earlier scope"
+      }
+    ],
+    "more": 0
+  },
+  "stale_rows": {
+    "items": [
+      {
+        "ledger": "release",
+        "id": "stale",
+        "last_moved": 1794308800000,
+        "stale_after_days": 7
+      }
+    ],
+    "more": 0
+  },
+  "sentinel": {
+    "source": "from files supplied by the operator",
+    "status": "provided",
+    "data": {
+      "by_severity": {
+        "warning": 1,
+        "critical": 1
+      },
+      "by_status": {
+        "open": 1,
+        "resolved": 1,
+        "wrong": 0
+      },
+      "ids": [
+        "disk:root",
+        "worker:1"
+      ],
+      "more_ids": 0
+    }
+  },
+  "artifacts": {
+    "source": "from files supplied by the operator",
+    "status": "provided",
+    "data": {
+      "added": 2,
+      "quarantined": 1,
+      "verify_mismatches": 0
+    }
+  },
+  "questions": {
+    "source": "from files supplied by the operator",
+    "status": "provided",
+    "data": {
+      "open": [
+        {
+          "id": "release.1",
+          "text": "Keep package checks?",
+          "default": "yes"
+        }
+      ],
+      "more": 0
+    }
+  },
+  "generated_at": 1795000000000,
+  "window": {
+    "since": 1794913600000,
+    "until": 1795000000000,
+    "duration_ms": 86400000,
+    "last_move": {
+      "status": "known",
+      "at": 1794996400000
+    },
+    "unplaced_events": 0
+  }
+}
