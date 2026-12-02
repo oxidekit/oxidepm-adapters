@@ -14,6 +14,9 @@ be enforced.
 | `oxidepm ledger stale [NAME] [--after LEDGER/ROW]` | List stale rows across ledgers or in the named ledger. |
 | `oxidepm ledger stage request NAME STAGE` | Request a human approval for sign-off on the current rows of a stage. |
 | `oxidepm ledger stage sign-off NAME STAGE APPROVAL_ID` | Consume the approved request and append the sign-off to history. |
+| `oxidepm ledger proposals [--offset N]` | List agent proposals addressed to Ledger. Human actors only. |
+| `oxidepm ledger proposals show APPROVAL_ID` | Validate a proposal and preview the move against the current row. Human actors only. |
+| `oxidepm ledger accept APPROVAL_ID` | Apply and consume an approved proposal. Human actors only. |
 | `oxidepm ledger road new NAME --reason TEXT [--rows ROWS_JSON]` | Start a new road. Human actors only. |
 | `oxidepm ledger road undo NAME` | Undo the latest road creation. Human actors only. |
 | `oxidepm ledger add NAME ROW_JSON` | Add a row with a new ID. The first add creates the ledger and its initial road. |
@@ -66,10 +69,8 @@ selects an optional source for live counts.
 ## Rules of the ledger
 
 Only a human actor may create, edit, unlock, or undo a locked row. Ledger
-checks the calling actor reported by the daemon. AI actors cannot change
-Ledger rows. Human operators can see agent-created requests in the core
-approvals inbox. Requests belong to their requester, so Ledger cannot list
-or consume an agent's request.
+checks the calling actor reported by the daemon. An agent can file a row move
+through the approval inbox for a human to act on.
 
 Adding a row with steps already recorded, changing its steps, or moving it
 into or out of `done` requires a new structured link in its `evidence` array.
@@ -107,6 +108,92 @@ same rows in the JSON `stale_rows` array. `oxidepm --json ledger stale`
 returns up to 100 items ordered by ledger and row ID. Each item includes the
 ledger name, row ID, last movement timestamp in Unix milliseconds, and
 threshold in days. Pass `next_after` to `--after` to fetch the next page.
+
+### Agent proposals
+
+An agent sends `approval.request` over `agent.sock` with kind `ledger.move`,
+handler `ledger`, subject `NAME/ROW_ID`, and a one-line purpose. The payload
+is compact JSON of at most 1,024 characters. The [proposal schema](schemas/ledger-proposal.schema.json)
+requires both IDs, a `move` with `state` or `step` or both, and an `evidence`
+array. The move uses the existing row states and a step from 0 through 10.
+Ledger appends new links and checks their verification itself. The evidence
+rule above applies to the row as it stands when a human accepts.
+
+For example, send progress for the existing `build` row in the `release`
+ledger. Set `OXIDEPM_AGENT_SOCKET` to the agent socket available to the caller.
+
+```sh
+checksum=$(sha256sum linux-build.json)
+checksum=${checksum%% *}
+payload=$(jq -cn --arg checksum "$checksum" '{
+  ledger: "release",
+  row: "build",
+  move: {state: "running", step: 2},
+  evidence: [{kind: "gate", ref: "linux-build.json", checksum: $checksum}]
+}')
+python3 - "$payload" <<'PY'
+import json
+import os
+import socket
+import sys
+
+request = {
+    "protocol": 2,
+    "request_id": "build-progress",
+    "actor": "ai:builder",
+    "request": {
+        "type": "approval.request",
+        "kind": "ledger.move",
+        "handler": "ledger",
+        "subject": "release/build",
+        "purpose": "Record the completed package build",
+        "payload": sys.argv[1],
+    },
+}
+with socket.socket(socket.AF_UNIX) as agent:
+    agent.settimeout(5)
+    agent.connect(os.environ["OXIDEPM_AGENT_SOCKET"])
+    agent.sendall((json.dumps(request) + "\n").encode())
+    with agent.makefile("rb") as reply:
+        response = json.loads(reply.readline())["response"]
+if response["type"] != "approval":
+    sys.exit(json.dumps(response))
+print(response["approval"]["id"])
+PY
+```
+
+A human lists proposals, previews the requested move and any current row
+refusal, approves it in a terminal, then accepts it.
+
+```sh
+oxidepm ledger proposals
+oxidepm ledger proposals show APPROVAL_ID
+oxidepm approvals approve APPROVAL_ID
+oxidepm ledger accept APPROVAL_ID
+```
+
+Use the global `--json` flag for structured results. The list shows the ID,
+state, subject, requester, and expiry. When `next_offset` contains a number, pass
+it as `--offset N` for the next page.
+
+Ledger checks the approved payload digest and subject, takes the ledger lock,
+checks the current row, writes the move and its history, and then consumes the
+approval. The proposal history records the requester, human decider, and
+approval ID. It accompanies the existing row journal so older readers can
+still verify the row history. In JSON history, `proposal_records` includes the
+proposal records for the current page. Each one identifies its row record by
+the SHA-256 of the journal line, including its trailing newline.
+
+If consumption fails after the write, `accept` reports that the move was
+recorded, prints a warning, and exits with status 1. Run `accept` again with the same ID to finish
+consuming an approval that is still approved. The recorded ID prevents another
+row write. Once the approval is consumed, a repeat reports that the proposal
+was already applied.
+
+These commands require a daemon with addressed approvals (0.5.0-rc.4 or
+newer). Ledger's existing `read` and `opted-in` host grant covers
+`approval.list`, `approval.show`, and `approval.consume`. The daemon keeps
+the Ledger verb unavailable on the agent socket.
 
 ### Stage sign-off
 
