@@ -19,8 +19,9 @@ use oxidepm_adapter_guard::ledger::forecast::Series;
 use oxidepm_adapter_guard::ledger::protect::Protection;
 use oxidepm_adapter_guard::ledger::{self, Ledger, Report as LedgerReport};
 use oxidepm_adapter_guard::sample::ProcSampler;
+use oxidepm_adapter_guard::space::{Reports, SpaceSampler, SYSFS_ROOT};
 use oxidepm_adapter_guard::state::State;
-use oxidepm_adapter_guard::Clock;
+use oxidepm_adapter_guard::{Clock, Sampler};
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
 use tokio::sync::{mpsc as async_mpsc, watch, Notify};
@@ -37,6 +38,7 @@ impl Clock for SystemClock {
 
 struct Monitor {
     sampler: ProcSampler,
+    space: Arc<SpaceSampler>,
     evaluator: Evaluator,
     store: Store,
     status: watch::Sender<Arc<Machine>>,
@@ -146,7 +148,16 @@ impl Monitor {
     }
 
     fn sample(&mut self, series: &mut Series) -> Vec<String> {
-        let crossings = self.evaluator.refresh(&SystemClock, &self.sampler);
+        let space = self.space.read(Path::new(SYSFS_ROOT));
+        let mut readings = self.sampler.sample().ok();
+        if let Some(sample) = &mut readings {
+            for (name, report) in &space {
+                report.record_metrics(name, sample);
+            }
+        }
+        let crossings = self
+            .evaluator
+            .refresh_readings(&SystemClock, readings.as_ref());
         let now = Utc::now();
         if self.status.borrow().sampled_at.is_none() {
             for (mount, free_bytes) in self.evaluator.fresh_disk_readings() {
@@ -164,6 +175,7 @@ impl Monitor {
             now.timestamp(),
             Some(Instant::now()),
             self.evaluator.fresh_disk_readings(),
+            space,
         );
         saved.unwrap_or_else(|error| {
             eprintln!("guard: could not save state.json: {error}");
@@ -177,8 +189,11 @@ impl Monitor {
         for &(mount, free_bytes) in &readings {
             series.record_mount(mount, now, free_bytes);
         }
-        let sampled_at = self.status.borrow().sampled_at;
-        self.publish(series, now, sampled_at, readings);
+        let machine = self.status.borrow();
+        let sampled_at = machine.sampled_at;
+        let space = machine.status.space.clone();
+        drop(machine);
+        self.publish(series, now, sampled_at, readings, space);
     }
 
     fn publish<'a>(
@@ -187,8 +202,10 @@ impl Monitor {
         now: i64,
         sampled_at: Option<Instant>,
         readings: impl IntoIterator<Item = (&'a str, u64)>,
+        space: Reports,
     ) {
         let mut status = self.evaluator.status();
+        status.space = space;
         for (mount, free_bytes) in readings {
             if let Some(floors) = self.evaluator.disk_floors(mount) {
                 let forecast = series.forecast(
@@ -207,6 +224,7 @@ impl Monitor {
 }
 
 struct Guard {
+    space: Arc<SpaceSampler>,
     gate: Arc<GateService>,
     gate_timer: JoinHandle<()>,
     store: Store,
@@ -300,7 +318,9 @@ async fn main() {
         let (write_permit, writer) = watch::channel(None);
         let (scan_sender, scans) = async_mpsc::unbounded_channel();
         let (monitor_stop, stop) = watch::channel(false);
+        let space = Arc::new(SpaceSampler::new(&config));
         let monitor = Monitor {
+            space: space.clone(),
             sampler: ProcSampler::new(std::mem::take(&mut config.mounts)),
             evaluator,
             store: store.clone(),
@@ -362,6 +382,7 @@ async fn main() {
         let gate_period = Duration::from_millis(config.gate.tick_ms as u64);
         let gate_timer = tokio::spawn(gate.clone().run(writer.clone(), gate_period));
         Guard {
+            space,
             gate: gate.clone(),
             gate_timer,
             ledger: ledger_status,

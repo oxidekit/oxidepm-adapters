@@ -19,6 +19,7 @@ use crate::gate::{Snapshot, Until, Yield};
 use crate::holds::HoldRule;
 use crate::ledger::forecast::Forecast;
 use crate::sample::MetricValue;
+use crate::space::Reports;
 
 /// File name inside the state directory. A breaking change needs a new name.
 pub const FILE_NAME: &str = "status.v1.json";
@@ -47,6 +48,8 @@ pub struct PublicStatus {
     pub yields: Vec<PublicYield>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub forecast: BTreeMap<String, Forecast>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<Box<Reports>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paused_lanes: BTreeMap<String, String>,
 }
@@ -204,6 +207,7 @@ impl PublicStatus {
             gate: PublicGate::default(),
             yields: Vec::new(),
             forecast: status.forecast.clone(),
+            space: (!status.space.is_empty()).then(|| Box::new(status.space.clone())),
             paused_lanes: status.paused_lanes.clone(),
             slots: status
                 .slots
@@ -408,6 +412,7 @@ mod tests {
             gate: PublicGate::default(),
             yields: Vec::new(),
             forecast: BTreeMap::new(),
+            space: None,
             paused_lanes: BTreeMap::new(),
             slots: BTreeMap::from([(
                 "build".to_owned(),

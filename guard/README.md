@@ -20,7 +20,8 @@ launch holds by tag, and schedules builds that ask for a turn.
   parents that need read grants. `ledger --leftovers` reports estimated
   reclaimable space by lane.
 
-The `space` and `yield` subcommands return an unavailable message.
+- `oxidepm guard space [--json]` reports btrfs allocation and headroom.
+  `oxidepm guard space --discover` lists filesystem UUIDs, labels, and devices.
 
 ## Configuration
 
@@ -354,6 +355,91 @@ again. Other gate rules still apply. The hard floor also sets
 `critical: true` on that mount's disk metric and sends a host audit note
 on entry, at most once every 30 seconds per mount. These disk holds affect
 gate tickets only. Apps started through OxidePM are unaffected.
+
+## btrfs: how much space is really left
+
+Run `oxidepm guard space --discover` and copy the UUID for the filesystem
+you want to monitor. Set its mount path in `[mounts]` and refer to that name
+from `[space.NAME]`. A UUID is required for each space check.
+
+```toml
+[mounts]
+build = "/mnt/build"
+
+[space.build]
+mount = "build"
+uuid = "00000000-0000-4000-8000-000000000001"
+unallocated_min_bytes = 5368709120
+metadata_used_max_percent = 80
+```
+
+Re-enabling Guard with the btrfs grant requires the owner's consent. Use
+the fingerprint from `oxidepm adapter info guard` with
+`oxidepm adapter enable guard --accept FINGERPRINT`. The two static read
+paths, `/sys/fs/btrfs` and `/sys/devices`, give Guard read-only access to
+kernel information in those directory trees, subject to normal Linux file
+permissions. The btrfs allocation counters and the block-device size
+counters are world-readable. Block-device size lookups resolve under
+`/sys/devices`.
+
+`oxidepm guard space` shows the same free bytes an unprivileged `df` sees.
+Device size is the sum of block-device sizes. Allocated bytes include
+every copy used by the data, metadata, and system profiles. Unallocated
+bytes are the device size minus that allocation. Free bytes inside
+allocated data chunks are already assigned to data. Metadata has its own
+capacity, used percentage, and remaining bytes. The allocation ratio is
+the raw allocated bytes divided by the total logical chunk bytes. Device
+capacity outside a resized btrfs filesystem can appear in the raw
+unallocated count.
+
+The saved example has single data and duplicated metadata and system
+profiles.
+
+| Reading | Bytes |
+| --- | ---: |
+| Free space reported by `df` | 491,021,643,776 |
+| Device size | 1,000,204,886,016 |
+| Allocated | 649,638,969,344 |
+| Unallocated | 350,565,916,672 |
+| Data used | 496,280,489,984 |
+| Free inside allocated data chunks | 140,456,800,256 |
+| Metadata used | 3,189,833,728 |
+| Metadata total | 6,442,450,944 |
+| Global reserve | 536,870,912 |
+
+The example has 49.51% of allocated metadata in use and an allocation
+ratio of about 1.0100.
+
+With one data profile, Guard compares the mount's `statfs` total with
+allocated logical data bytes. A difference greater than 1 MiB sets
+`uuid_unverified`. The kernel's mount total can include capacity beyond
+allocated data chunks, so this flag can appear with a correct UUID.
+Guard also sets the flag when it cannot make the comparison. Verify the
+UUID before acting on a report with the flag. A non-btrfs mount reports
+`not btrfs`. A missing or invalid counter makes the report unavailable.
+Mixed data and metadata block groups, parity RAID profiles, and missing
+device sizes are unsupported.
+
+Guard samples `btrfs_unallocated_bytes.NAME` and
+`btrfs_metadata_used_percent.NAME` each tick with the usual dwell and
+release spacing. NAME is the space check's table name. The configured
+limits are the freeze entry thresholds. The other thresholds are
+percentages of those limits.
+
+| Limit | Default | Warn enter | Warn exit | Freeze exit |
+| --- | --- | ---: | ---: | ---: |
+| `unallocated_min_bytes` | 5 GiB | 110% | 120% | 105% |
+| `metadata_used_max_percent` | 80% | 90% | 80% | 95% |
+
+For example, an 80% freeze entry derives 72% warn entry, 64% warn exit,
+and 76% freeze exit. Byte thresholds round down to whole bytes.
+
+When unallocated bytes fall below the configured minimum and more than
+10% of allocated data capacity is free, Guard can print
+`btrfs balance start -dusage=10 MOUNT` for the operator to consider. The
+suggestion is text. Use `oxidepm guard space --json` for the numeric
+report. `guard status` and `status.v1.json` include the latest report in a
+`space` map keyed by check name when space checks are configured.
 
 ## Slot rules
 

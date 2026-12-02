@@ -146,7 +146,7 @@ pub fn read(sysfs: &Path, uuid: &str, mount: MountStats) -> Result<Usage, ReadEr
         metadata_total_bytes: metadata.total,
         metadata_used_bytes: metadata.used,
         metadata_free_bytes: metadata.total - metadata.used,
-        metadata_used_percent: 100.0 * metadata.used as f64 / metadata.total as f64,
+        metadata_used_percent: 100.0 * (metadata.used as f64 / metadata.total as f64),
         system_total_bytes: system.total,
         system_used_bytes: system.used,
         global_reserve_bytes,

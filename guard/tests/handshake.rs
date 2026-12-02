@@ -189,8 +189,13 @@ fn serves_status_and_explain_in_the_sandbox() {
     assert_eq!(ledger.stdout, "No ledger lanes are configured.\n");
 
     let space = env.cli(&["guard", "space"]);
-    assert_eq!(space.code, 2, "{}", space.all());
-    assert_eq!(space.stderr, "guard space is not available yet\n");
+    assert_eq!(space.code, 0, "{}", space.all());
+    assert_eq!(space.stdout, "No btrfs space checks configured.\n");
+
+    let discovery = env.cli(&["--json", "guard", "space", "--discover"]);
+    assert_eq!(discovery.code, 0, "{}", discovery.all());
+    let discovery: Value = serde_json::from_str(&discovery.stdout).unwrap();
+    assert!(discovery["result"]["filesystems"].is_array(), "{discovery}");
 
     let usage = env.cli(&["guard", "yield"]);
     assert_eq!(usage.code, 2, "{}", usage.all());

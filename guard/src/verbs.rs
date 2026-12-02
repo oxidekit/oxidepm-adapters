@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -14,16 +15,18 @@ use oxidepm_adapter_guard::ledger::lane_states::{parse_updates, LaneStates};
 use oxidepm_adapter_guard::ledger::leftovers::{self, ReclaimRow};
 use oxidepm_adapter_guard::ledger::{self, Report as LedgerReport};
 use oxidepm_adapter_guard::publish::{reason_token, PublicGate, PublicWaiter};
+use oxidepm_adapter_guard::space::{usage, Reports, SYSFS_ROOT};
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::Output;
 use oxidepm_core::validate::check_tag;
 use serde_json::{json, Value};
-use tokio::time;
+use tokio::{task, time};
 
 use crate::Guard;
 
 const LEDGER_USAGE: &str = "Usage: oxidepm guard ledger [--lane NAME] [--json] | --grant | --leftovers [--json]\n       oxidepm guard ledger lane-state NAME=STATE [NAME=STATE...] | --list\n       oxidepm guard ledger protect-check PATH";
 const FORECAST_USAGE: &str = "       oxidepm guard ledger --forecast [--json]";
+const SPACE_USAGE: &str = "Usage: oxidepm guard space [--json] | space --discover";
 const HOLD_USAGE: &str =
     "Usage: oxidepm guard hold add TAG --reason REASON --until RFC3339 | list | lift TAG";
 const GATE_USAGE: &str = "Usage: oxidepm guard gate acquire --project P --class C [--weight N] [--tag T]... [--lane L] [--label TEXT] [--log PATH] [--lease SECONDS] [--retry NAME] [--mutex KEY]\n       oxidepm guard gate release ID [--exit CODE [--conflict [--next-log PATH]]]\n       oxidepm guard gate renew ID --lease SECONDS\n       oxidepm guard gate cancel ID\n       oxidepm guard gate queue [--json]";
@@ -152,8 +155,14 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                     Err(error) => refuse(out, error),
                 };
             }
-            ("guard", ["space", ..]) => "guard space is not available yet".into(),
-            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant | yield start|off|list".to_string(),
+            ("guard", ["space", args @ ..]) => match guard.space_command(args).await {
+                Ok((text, result)) => {
+                    out.stdout(text);
+                    return InvokeResult { exit_code: 0, result: Some(result) };
+                }
+                Err(error) => error,
+            },
+            _ => "Usage: oxidepm guard status [--json] | explain | gate [--json] | hold add|list|lift | ledger [--lane NAME] [--json] | ledger --grant | space [--json|--discover] | yield start|off|list".to_string(),
         };
     refuse(out, message)
 }
@@ -167,6 +176,48 @@ fn refuse(out: Output, message: String) -> InvokeResult {
 }
 
 impl Guard {
+    async fn space_command(&self, args: &[&str]) -> Result<(String, Value), String> {
+        let sysfs = Path::new(SYSFS_ROOT);
+        match args {
+            ["--discover"] => {
+                let filesystems = task::spawn_blocking(move || usage::discover(sysfs))
+                    .await
+                    .map_err(|error| format!("could not discover btrfs filesystems: {error}"))?
+                    .map_err(|error| format!("could not discover btrfs filesystems: {error}"))?;
+                let text = if filesystems.is_empty() {
+                    "No btrfs filesystems found.\n".into()
+                } else {
+                    filesystems
+                        .iter()
+                        .map(|item| {
+                            format!(
+                                "{}  label {:?}  devices {}\n",
+                                item.uuid,
+                                item.label,
+                                item.devices.join(", ")
+                            )
+                        })
+                        .collect()
+                };
+                Ok((text, json!({ "filesystems": filesystems })))
+            }
+            [] | ["--json"] => {
+                let sampler = self.space.clone();
+                let space = task::spawn_blocking(move || sampler.read(sysfs))
+                    .await
+                    .map_err(|error| format!("could not read btrfs space: {error}"))?;
+                let result = json!({ "space": space });
+                let text = if args == ["--json"] {
+                    format!("{result}\n")
+                } else {
+                    space_text(&space)
+                };
+                Ok((text, result))
+            }
+            _ => Err(SPACE_USAGE.into()),
+        }
+    }
+
     async fn yield_command(
         &self,
         args: &[&str],
@@ -774,9 +825,64 @@ fn gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-fn forecast_text<'a>(forecasts: impl Iterator<Item = &'a Forecast>) -> String {
-    use std::fmt::Write;
+fn space_text(reports: &Reports) -> String {
+    if reports.is_empty() {
+        return "No btrfs space checks configured.\n".into();
+    }
+    let mut text = String::new();
+    for (name, report) in reports {
+        let _ = writeln!(
+            text,
+            "{name} ({}, UUID {})",
+            report.mount.display(),
+            report.uuid
+        );
+        let Some(usage) = &report.usage else {
+            let prefix = if report.unsupported {
+                "unsupported: "
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                text,
+                "  {prefix}{}",
+                report.reason.as_deref().unwrap_or("unavailable")
+            );
+            continue;
+        };
+        if usage.uuid_unverified {
+            let _ = writeln!(
+                text,
+                "  UUID unverified. Check that this UUID belongs to the mount."
+            );
+        }
+        let _ = writeln!(
+            text,
+            "  Label {:?}, devices {}\n  df free {} B, device size {} B, allocated {} B, unallocated {} B",
+            usage.label, usage.devices.join(", "), usage.df_free_bytes, usage.device_total_bytes,
+            usage.allocated_bytes, usage.unallocated_bytes,
+        );
+        let _ = writeln!(
+            text,
+            "  Data ({}) {} / {} B used, metadata ({}) {} / {} B used ({:.2}%, {} B free)\n  System ({}) {} / {} B used, global reserve {} B, allocation ratio {:.4}",
+            usage.data_profiles.join(", "), usage.data_used_bytes, usage.data_total_bytes,
+            usage.metadata_profiles.join(", "), usage.metadata_used_bytes, usage.metadata_total_bytes,
+            usage.metadata_used_percent, usage.metadata_free_bytes, usage.system_profiles.join(", "),
+            usage.system_used_bytes, usage.system_total_bytes, usage.global_reserve_bytes, usage.allocation_ratio,
+        );
+        let _ = writeln!(
+            text,
+            "  {} B free inside allocated data chunks. {}",
+            usage.data_free_in_allocated_chunks_bytes, usage.data_free_explanation
+        );
+        if let Some(suggestion) = &report.balance_suggestion {
+            let _ = writeln!(text, "  Suggested command: {suggestion}");
+        }
+    }
+    text
+}
 
+fn forecast_text<'a>(forecasts: impl Iterator<Item = &'a Forecast>) -> String {
     let mut text = String::new();
     for forecast in forecasts {
         let _ = writeln!(text, "{}", forecast.line);

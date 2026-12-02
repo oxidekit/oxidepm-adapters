@@ -393,3 +393,58 @@ fn guard_does_not_write_outside_its_state_dir() {
     }
     assert_eq!(env.adapter_info()["state"], "ready");
 }
+
+#[test]
+fn space_reports_non_btrfs_and_publishes_its_status() {
+    let env = guard_env(
+        "[mounts]\nproc = '/proc'\n[space.proc]\nmount = 'proc'\n\
+         uuid = '00000000-0000-4000-8000-000000000001'",
+    );
+    let expected = json!({
+        "mount": "/proc",
+        "uuid": "00000000-0000-4000-8000-000000000001",
+        "available": false,
+        "reason": "not btrfs"
+    });
+
+    let verb = env.cli(&["guard", "space", "--json"]);
+    assert_eq!(verb.code, 0, "{}", verb.all());
+    let report: Value = serde_json::from_str(&verb.stdout).unwrap();
+    assert_eq!(report["result"]["space"]["proc"], expected);
+    let text = env.cli(&["guard", "space"]);
+    assert_eq!(text.code, 0, "{}", text.all());
+    assert!(text.stdout.contains("not btrfs"), "{}", text.all());
+
+    let saved = serde_json::to_value(wait_for_file(&env)).unwrap();
+    assert_eq!(saved["space"]["proc"], expected);
+    let status = cli_json(&env, &["guard", "status"]);
+    assert_eq!(status["space"]["proc"], expected);
+    assert_eq!(status["public"]["space"]["proc"], expected);
+    assert_eq!(
+        status["metrics"]["btrfs_unallocated_bytes.proc"]["availability"],
+        "unavailable"
+    );
+}
+
+#[test]
+#[ignore = "requires the btrfs loop fixture"]
+fn space_matches_btrfs_filesystem_usage() {
+    let mount = std::env::var("OXIDEPM_TEST_SPACE_MOUNT").unwrap();
+    let uuid = std::env::var("OXIDEPM_TEST_SPACE_UUID").unwrap();
+    let expected: Value =
+        serde_json::from_str(&std::env::var("OXIDEPM_TEST_SPACE_EXPECTED").unwrap()).unwrap();
+    let settings = format!(
+        "[mounts]\nloop = {}\n[space.loop]\nmount = 'loop'\nuuid = '{uuid}'",
+        serde_json::to_string(&mount).unwrap()
+    );
+    let env = guard_env(&settings);
+    let report = cli_json(&env, &["guard", "space"]);
+    let saved = serde_json::to_value(wait_for_file(&env)).unwrap();
+
+    for space in [&report["space"]["loop"], &saved["space"]["loop"]] {
+        assert_eq!(space["available"], true, "{space}");
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(&space[key], value, "{key}");
+        }
+    }
+}

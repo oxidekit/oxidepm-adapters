@@ -18,7 +18,7 @@
         "mode": "relayed",
         "dry_run": true,
         "writes": true,
-        "args_summary": "status | explain | gate | hold | ledger [--leftovers|--grant|--lane|lane-state|protect-check] | space | yield"
+        "args_summary": "status | explain | gate | hold | ledger [--grant|--lane|lane-state|protect-check] | space [--json|--discover] | yield"
       }
     ]
   },

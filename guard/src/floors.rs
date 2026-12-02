@@ -11,7 +11,7 @@ use crate::sample::{
     SWAP_METRIC,
 };
 use crate::slots::{SlotChange, SlotSnapshot, Slots};
-use crate::space::alerts;
+use crate::space::{alerts, Reports};
 use crate::{Clock, Sample, Sampler};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -59,6 +59,8 @@ pub struct Status {
     pub paused_lanes: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub forecast: BTreeMap<String, Forecast>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub space: Reports,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -571,6 +573,7 @@ impl Evaluator {
             slots: self.slots.counts(),
             slot_reasons: self.slots.history(),
             forecast: BTreeMap::new(),
+            space: Reports::new(),
             paused_lanes: self
                 .lane_mounts
                 .iter()

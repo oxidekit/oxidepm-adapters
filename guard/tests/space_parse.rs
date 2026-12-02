@@ -294,3 +294,47 @@ fn assert_alert(usage: &usage::Usage, metric: &str) {
     assert!(evaluator.refresh(&at(60), &Readings(normal)).is_empty());
     assert_eq!(evaluator.status().metrics[metric].level, Level::Warn);
 }
+
+#[test]
+fn discovers_filesystems_with_labels_and_device_names() {
+    let root = copy_fixture();
+    fs::create_dir(root.path().join("fs/btrfs/features")).unwrap();
+    let devices = root.path().join("fs/btrfs").join(UUID).join("devices");
+    fs::write(devices.join("another-disk"), "").unwrap();
+    let filesystems = usage::discover(root.path()).unwrap();
+    assert_eq!(filesystems.len(), 1);
+    assert_eq!(filesystems[0].uuid, UUID);
+    assert_eq!(filesystems[0].label, "build");
+    assert_eq!(filesystems[0].devices, ["another-disk", "disk0"]);
+}
+
+#[test]
+fn a_degraded_filesystem_cannot_undercount_its_devices() {
+    let root = copy_fixture();
+    let device = root.path().join("fs/btrfs").join(UUID).join("devinfo/2");
+    fs::create_dir(&device).unwrap();
+    fs::write(device.join("missing"), "1\n").unwrap();
+    let Err(ReadError::Unsupported(reason)) = usage::read(root.path(), UUID, BTRFS) else {
+        panic!("a missing device was counted as zero bytes");
+    };
+    assert!(reason.contains("device"), "{reason}");
+}
+
+#[test]
+fn available_space_report_preserves_counters_in_json() {
+    use oxidepm_adapter_guard::space::Report;
+
+    let report = Report {
+        mount: PathBuf::from("/mnt/build"),
+        uuid: UUID.into(),
+        available: true,
+        unsupported: false,
+        reason: None,
+        balance_suggestion: None,
+        usage: Some(usage::read(&sysfs_fixture(), UUID, BTRFS).unwrap()),
+    };
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["available"], true);
+    assert_eq!(json["unallocated_bytes"], 350_565_916_672u64);
+    assert_eq!(serde_json::from_value::<Report>(json).unwrap(), report);
+}
