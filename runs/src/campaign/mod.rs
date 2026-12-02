@@ -4,7 +4,7 @@ pub mod state;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -18,7 +18,7 @@ use crate::caps::{Caps, Ended, MoneyCap};
 use crate::exec::{resolve, run_row, Env};
 use crate::files::{invalid, open_private, private_dir};
 use crate::line_judge::{judge_row, RowInput, RowVerdict};
-use crate::record::{now_ms, scope_hash, Identity, State, Store};
+use crate::record::{new_run_id, now_ms, scope_hash, Identity, State, Store};
 use crate::skeleton::{self, CampaignLock, Outcome, Phases, Request, RunError, Verdict};
 use crate::spec::{Row, Spec, MAX_ROW_SECS};
 use crate::summary::{write_summary, Summary, SummaryRow};
@@ -175,12 +175,32 @@ fn reply(campaign: &Campaign, evidence: Option<Evidence>, status_only: bool) -> 
         campaign.name,
         data["status"].as_str().unwrap()
     );
-    for row in data["rows"].as_array().unwrap() {
-        text.push_str(&format!(
-            "{} {}\n",
-            row["id"].as_str().unwrap(),
-            row["status"].as_str().unwrap()
-        ));
+    let mut warnings = Vec::new();
+    for (row, saved) in data["rows"].as_array().unwrap().iter().zip(&campaign.rows) {
+        text.push_str(&format!("{} {}", saved.id, row["status"].as_str().unwrap()));
+        if let Some(pgid) = saved.pgid {
+            text.push_str(&format!(" (pgid {pgid})"));
+        }
+        text.push('\n');
+        if saved.status == RowStatus::Interrupted {
+            warnings.push(format!(
+                "row {} may have left processes; check `oxidepm reap --all --list`",
+                saved.id
+            ));
+        }
+    }
+    if campaign.rows.iter().any(|row| row.pgid.is_some()) {
+        warnings.push(
+            "Processes in a new session are not ended by the campaign. Check `oxidepm reap --all --list`."
+                .into(),
+        );
+    }
+    for warning in &warnings {
+        text.push_str(warning);
+        text.push('\n');
+    }
+    if !warnings.is_empty() {
+        data["warnings"] = json!(warnings);
     }
     if let Some(evidence) = evidence {
         data["summary"] = json!(evidence.path);
@@ -220,19 +240,29 @@ fn advance(
             .transpose()?;
         return reply(campaign, evidence, false);
     }
+    let mut recovered = false;
+    for row in &mut campaign.rows {
+        if row.status == RowStatus::Running {
+            row.status = RowStatus::Interrupted;
+            recovered = true;
+        }
+    }
+    if recovered {
+        campaign.status = Status::Paused;
+        files.save(campaign)?;
+    }
     if campaign
         .rows
         .iter()
-        .any(|row| row.status == RowStatus::Running)
+        .any(|row| row.status == RowStatus::Interrupted)
     {
-        return Err(io::Error::other(
-            "a row was interrupted while running; campaign state was kept",
-        ));
+        return reply(campaign, None, false);
     }
     let home = files.dir().join("home");
     let tmp = files.dir().join("tmp");
     private_dir(&home)?;
     private_dir(&tmp)?;
+    let call_id = new_run_id();
 
     for (index, row) in spec.rows.iter().enumerate() {
         if campaign.rows[index].status != RowStatus::Pending {
@@ -254,6 +284,7 @@ fn advance(
                 state_dir: store.dir().parent().expect("runs directory has a parent"),
                 files,
                 campaign,
+                call_id: &call_id,
                 index,
                 env: Env::clean(&row.env, &home, &tmp).map_err(|e| usage(&e))?,
                 rules: row.rules()?,
@@ -312,6 +343,7 @@ struct RowRun<'a> {
     judgement: Option<RowVerdict>,
     files: &'a CampaignFiles,
     campaign: &'a mut Campaign,
+    call_id: &'a str,
     index: usize,
     env: Env,
 }
@@ -383,11 +415,12 @@ impl Phases for RowRun<'_> {
         self.campaign.status = Status::Active;
         self.files.save(self.campaign)?;
 
-        let result = run_row(&argv, &self.work_dir, &self.env, &run.caps, &log, |pgid| {
-            let ticks = start_ticks(pgid)?;
+        let result = run_row(&argv, &self.work_dir, &self.env, &run.caps, &log, |pid| {
             let row = &mut self.campaign.rows[self.index];
-            row.pgid = Some(pgid);
-            row.pgid_start_ticks = Some(ticks);
+            row.pgid = Some(pid);
+            row.leader_pid = Some(pid);
+            row.spawned_ms = Some(now_ms().max(started_ms));
+            row.adapter_call_id = Some(self.call_id.into());
             self.files.save(self.campaign)
         })?;
         self.campaign.rows[self.index].ended_ms = Some(now_ms().max(started_ms));
@@ -453,18 +486,6 @@ impl RowRun<'_> {
             log_path: self.state_dir.join(log_name(run)),
         }
     }
-}
-
-fn start_ticks(pid: u32) -> io::Result<u64> {
-    let stat = fs::read(format!("/proc/{pid}/stat"))?;
-    // The command name can contain parentheses and can be non-UTF-8.
-    let ticks = stat
-        .iter()
-        .rposition(|byte| *byte == b')')
-        .and_then(|end| std::str::from_utf8(&stat[end + 1..]).ok())
-        .and_then(|fields| fields.split_ascii_whitespace().nth(19))
-        .and_then(|ticks| ticks.parse().ok());
-    ticks.ok_or_else(|| invalid("could not read the row process start time"))
 }
 
 fn publish_summary(store: &Store, campaign: &Campaign, spec: &Spec) -> io::Result<Evidence> {

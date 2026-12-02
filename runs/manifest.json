@@ -30,6 +30,16 @@
         "dry_run": true,
         "max_runtime_secs": 3600,
         "args_summary": "CAMPAIGN [OPTIONS] [--pass-line REGEX] [--forbid REGEX]... [--result-json PATH] -- PROGRAM [ARGS...]"
+      },
+      {
+        "name": "runs-campaign",
+        "summary": "Start or step through rows from a campaign specification.",
+        "tier": "dangerous",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 3600,
+        "args_summary": "start SPEC [--budget SECS] | step NAME [--budget SECS] | status NAME"
       }
     ]
   },

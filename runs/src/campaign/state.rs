@@ -42,6 +42,7 @@ pub enum RowStatus {
     Capped,
     Skipped,
     Aborted,
+    Interrupted,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -52,7 +53,9 @@ pub struct RowState {
     pub started_ms: Option<u64>,
     pub ended_ms: Option<u64>,
     pub pgid: Option<u32>,
-    pub pgid_start_ticks: Option<u64>,
+    pub leader_pid: Option<u32>,
+    pub spawned_ms: Option<u64>,
+    pub adapter_call_id: Option<String>,
     pub summary: Option<SummaryRow>,
 }
 
@@ -97,7 +100,9 @@ impl Campaign {
                     started_ms: None,
                     ended_ms: None,
                     pgid: None,
-                    pgid_start_ticks: None,
+                    leader_pid: None,
+                    spawned_ms: None,
+                    adapter_call_id: None,
                     summary: None,
                 })
                 .collect(),

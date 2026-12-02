@@ -14,10 +14,13 @@ commands build on.
 | `oxidepm runs show RUN_ID` | Show every record of one run. |
 | `oxidepm runs verify` | Check the record chain and report the first broken line. |
 | `oxidepm runs-exec CAMPAIGN [--wall SECS] [--money-cap N --unit-cost N --unit-secs N] [--source ID] [--tree HASH] -- PROGRAM [ARGS...]` | Run a program in the current directory under the caps. |
+| `oxidepm runs-campaign start SPEC [--budget SECS]` | Save the spec and begin a campaign. |
+| `oxidepm runs-campaign step NAME [--budget SECS]` | Run pending campaign rows. |
+| `oxidepm runs-campaign status NAME` | Show the saved campaign and row states. |
 
-The global `--dry-run` flag shows what `noop` or `runs-exec` would do. It
-starts nothing, takes no lock and writes no record. Use `--json` for the full
-records.
+The global `--dry-run` flag shows what `noop`, `runs-exec`, or `runs-campaign`
+would do. It starts nothing, takes no lock and writes no record. Use `--json`
+for the full result.
 
 A campaign name is lower-case letters, digits, `-` and `_`, up to 64
 characters. `--source` and `--tree` are labels the caller chooses (a commit id
@@ -110,6 +113,102 @@ directory. Pass the result path to `artifacts judge` from that directory.
 The export uses the `bot-proven` proof class by default and accepts a class
 with `--proof-class`. Use a new output path each time.
 
+## Campaigns
+
+A campaign runs an ordered list of rows. Start it from the project directory.
+When the reply says `paused`, use `step` from the same directory. A person or
+an OxidePM cron app can make that call. The budget defaults to 3000 seconds
+and accepts 1 to 3300 seconds. Runs starts a row only if its timeout fits in
+the time left. Each relayed call has a 3600-second limit, so a campaign can
+span several calls and the tool can exit between them.
+
+```sh
+oxidepm --dry-run runs-campaign start soak.toml
+oxidepm runs-campaign start soak.toml --budget 1200
+oxidepm runs-campaign status nightly
+oxidepm runs-campaign step nightly --budget 1200
+```
+
+Save the spec as TOML under the project directory. This example assumes
+`tools/smoke.sh` and `tools/soak.sh` are executable and `corpus/` and
+`checks/` exist under that directory.
+
+```toml
+name = "nightly"
+total_wall_secs = 10800
+protect = ["corpus/"]
+areas = ["smoke", "soak"]
+
+[money]
+cap = 180
+unit_cost = 1
+unit_secs = 60
+
+[[rows]]
+id = "smoke"
+area = "smoke"
+argv = ["./tools/smoke.sh", "--quick"]
+dir = "checks/"
+timeout_secs = 120
+pass_line = "^SMOKE OK$"
+forbid = ["^ERROR:"]
+
+[rows.env]
+CHECK_MODE = "smoke"
+
+[[rows]]
+id = "soak"
+area = "soak"
+argv = ["./tools/soak.sh", "--duration", "900"]
+timeout_secs = 1000
+pass_line = "^SOAK OK$"
+```
+
+Specs can contain up to 200 rows and 64 KiB. A row ID starts with a lowercase
+letter or digit and uses up to 32 lowercase letters, digits, underscores or
+hyphens. IDs are unique within a campaign. Every row needs a `pass_line`.
+Each `argv` has 1 to 64 strings of at most 4096 bytes and each row timeout
+is 1 to 3300 seconds. The optional `dir` sets the row's working directory.
+Runs validates the spec, working directories and declared `protect` paths
+against the project directory. If `areas` is present, a row's area must
+appear in it.
+
+The optional `total_wall_secs` caps cumulative row time at up to seven days.
+Measured row time is rounded up to whole seconds. The optional `money`
+table has all three fields and applies across every call. Runs counts the
+declared cost once at row start and for each additional `unit_secs`.
+
+Runs looks up bare program names in `/usr/local/bin`, `/usr/bin`, then
+`/bin`. A program path containing a slash is resolved against the project
+directory. It must resolve to an executable regular file inside that
+directory. That rule applies even when a row specifies `dir`. Program paths
+reject `..` components. Programs and their children inherit the adapter's
+sandbox. At the end of a row, Runs ends processes still in the row's group.
+
+Descendants that start a new session are not ended by the campaign. Runs
+reports the original process group ID. Use `oxidepm reap` to check for and
+clean up surviving processes.
+
+Each row starts with a cleared environment. Runs supplies the fixed system
+`PATH`, the default locale `C.UTF-8`, and a private `HOME` and `TMPDIR`
+under the campaign state directory. The optional `env` table adds up to 16
+variables. A name starts with an uppercase ASCII letter and uses up to 32
+uppercase letters, digits or underscores. Values can have up to 512 bytes.
+Runs reserves `PATH`, `HOME`, `TMPDIR` and names starting with `LD_`,
+`DYLD_` or `OXIDEPM_`.
+
+A dry run validates the spec and resolves every program without writing
+state or starting any rows. A regular start saves a private copy of the spec
+and records row state under `runs/campaigns/NAME/` in adapter state. Later
+calls use that copy. The campaign stops on the first failed row and marks
+the later rows skipped. If a previous call leaves a row marked `running`,
+`step` marks it `interrupted`, keeps the campaign paused and tells you to
+check `oxidepm reap --all --list`. The saved process IDs are for reference.
+
+When all rows pass, Runs writes a summary and prints its SHA-256. The
+summary reports `PARTIAL PASS` when the passing rows cover a strict subset
+of the areas in the spec.
+
 ## Grant
 
 `oxidepm adapter enable runs` asks for the following, and nothing else:
@@ -120,10 +219,9 @@ with `--proof-class`. Use a new output path each time.
 | network | none | the sandbox must enforce this |
 | fs read | any | the program and its tools need the system files |
 | fs write | the adapter state directory and the directory the command was started in | the record, the logs and the program's own work |
-| spawn | any program | the program given to `runs-exec` |
-| environment | none passed | the adapter and the program get the daemon's plain environment |
+| spawn | any program | programs run by `runs-exec` and campaigns |
+| environment | none passed | the adapter starts with the daemon's plain environment |
 
-`runs-exec` is a dangerous verb because it runs any program, and anything the
-program can reach in those directories is open to it. Network is off for the
-program as well, because it inherits the sandbox. The sandbox must enforce the
-network and write limits or the adapter does not start.
+`runs-exec` and `runs-campaign` are dangerous verbs because their programs can
+write within the allowed directories. Programs inherit the adapter's network
+and write limits. The adapter starts only if the sandbox can enforce both.

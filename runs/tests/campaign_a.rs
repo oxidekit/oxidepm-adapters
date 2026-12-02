@@ -1,11 +1,13 @@
 use std::fs;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams};
 use oxidepm_adapter_runs::record::Store;
 use oxidepm_adapter_runs::verbs::{execute, Reply};
-use oxidepm_runtime_testkit::{hex, wait_for};
+use oxidepm_runtime_testkit::{fixtures, hex, wait_for, Adapter, Env};
 use serde_json::Value;
 
 struct Project {
@@ -227,7 +229,7 @@ fn a_live_step_saves_the_group_and_refuses_an_overlapping_step() {
     std::thread::scope(|scope| {
         let first = scope.spawn(|| project.invoke(&["step", "checks"], false));
         let running = wait_for(8, || {
-            project.state("checks")["rows"][0]["pgid_start_ticks"]
+            project.state("checks")["rows"][0]["spawned_ms"]
                 .as_u64()
                 .is_some()
                 && project.cwd.join("pid").exists()
@@ -255,10 +257,67 @@ fn a_live_step_saves_the_group_and_refuses_an_overlapping_step() {
             .parse()
             .unwrap();
         assert_eq!(row["pgid"], pid);
-        assert!(row["pgid_start_ticks"].as_u64().unwrap() > 0);
+        assert_eq!(row["leader_pid"], pid);
+        assert!(row["spawned_ms"].as_u64().unwrap() >= row["started_ms"].as_u64().unwrap());
+        assert!(!row["adapter_call_id"].as_str().unwrap().is_empty());
         assert_eq!(unrelated.unwrap().unwrap().exit_code, 0);
         assert_eq!(Store::open(&project.state).unwrap().verify().unwrap(), 8);
     });
+}
+
+#[test]
+fn interrupted_steps_pause_without_signalling_a_saved_group() {
+    let project = Project::new();
+    let rows = [
+        row("one", "touch ran; echo OK", 10, ""),
+        row("two", "touch ran; echo OK", 10, ""),
+    ]
+    .concat();
+    project.spec("checks", "", &rows);
+    let paused = project
+        .invoke(&["start", "checks.toml", "--budget", "1"], false)
+        .unwrap();
+    assert_eq!(paused.data["status"], "paused");
+
+    let mut earlier = Command::new("/bin/sleep")
+        .arg("20")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = earlier.id();
+    let mut state = project.state("checks");
+    state["status"] = "active".into();
+    state["rows"][0]["status"] = "running".into();
+    state["rows"][0]["pgid"] = pid.into();
+    state["rows"][0]["leader_pid"] = pid.into();
+    state["rows"][0]["spawned_ms"] = state["created_ms"].clone();
+    state["rows"][0]["adapter_call_id"] = "earlier-call".into();
+    let path = project.state.join("runs/campaigns/checks/state.json");
+    let saved = fs::write(path, serde_json::to_vec(&state).unwrap());
+    let first = project.invoke(&["step", "checks"], false);
+    let repeat = project.invoke(&["step", "checks"], false);
+    let still_alive = earlier.try_wait();
+    let _ = earlier.kill();
+    earlier.wait().unwrap();
+    saved.unwrap();
+
+    assert!(
+        still_alive.unwrap().is_none(),
+        "the saved group was signalled"
+    );
+    for reply in [first.expect("first step"), repeat.expect("repeated step")] {
+        assert_eq!(reply.exit_code, 0, "{}", reply.text);
+        assert_eq!(reply.data["status"], "paused");
+        assert_eq!(statuses(&reply.data), ["interrupted", "pending"]);
+        assert!(reply
+            .text
+            .contains("row one may have left processes; check `oxidepm reap --all --list`"));
+    }
+    let state = project.state("checks");
+    assert_eq!(state["status"], "paused");
+    assert_eq!(statuses(&state), ["interrupted", "pending"]);
+    assert_eq!(state["rows"][0]["pgid"], pid);
+    assert!(!project.cwd.join("ran").exists());
 }
 
 #[test]
@@ -304,16 +363,64 @@ fn ends_the_remaining_processes_in_the_row_session() {
     project.spec("checks", "", &row("one", script, 10, ""));
     let reply = project.start("checks");
     assert_eq!(reply.exit_code, 0, "{}", reply.text);
-    let pid: u32 = fs::read_to_string(project.cwd.join("sleeper.pid"))
+    let pid: i32 = fs::read_to_string(project.cwd.join("sleeper.pid"))
         .unwrap()
         .trim()
         .parse()
         .unwrap();
-    let stat = PathBuf::from(format!("/proc/{pid}/stat"));
     assert!(
-        wait_for(5, || !stat.exists()),
+        wait_for(5, || pid_is_gone(pid)),
         "row child {pid} still exists"
     );
+}
+
+fn pid_is_gone(pid: i32) -> bool {
+    // SAFETY: signal zero probes the fixture PID.
+    let result = unsafe { libc::kill(pid, 0) };
+    result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[test]
+fn reports_the_group_and_cleanup_limit_for_a_new_session() {
+    let project = Project::new();
+    let script = r#"
+        echo $$ > leader.pid
+        setsid sh -c 'echo $$ > detached.pid; exec sleep 20' &
+        while [ ! -s detached.pid ]; do sleep 0.02; done
+        echo OK
+    "#;
+    project.spec("checks", "", &row("one", script, 10, ""));
+    let result = project.invoke(&["start", "checks.toml"], false);
+    let pid: i32 = fs::read_to_string(project.cwd.join("detached.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: The fixture writes its own positive PID and stays alive in sleep.
+    assert!(pid > 0);
+    let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert_eq!(killed, 0, "{}", io::Error::last_os_error());
+    assert!(
+        wait_for(5, || pid_is_gone(pid)),
+        "fixture child {pid} still exists"
+    );
+
+    let reply = result.unwrap();
+    assert_eq!(reply.exit_code, 0, "{}", reply.text);
+    let pgid: u32 = fs::read_to_string(project.cwd.join("leader.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(reply.data["rows"][0]["pgid"], pgid);
+    assert!(
+        reply.text.contains(&format!("pgid {pgid}")),
+        "{}",
+        reply.text
+    );
+    assert!(reply
+        .text
+        .contains("Processes in a new session are not ended by the campaign"));
 }
 
 #[test]
@@ -334,4 +441,90 @@ fn keeps_the_remaining_wall_cap_between_steps() {
     assert_eq!(second.data["spent_secs"], 1);
     assert_eq!(statuses(&second.data), ["passed", "capped"]);
     assert!(!project.cwd.join("extra").exists());
+}
+
+#[test]
+fn campaign_start_requires_an_enforcing_daemon_sandbox() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::bare(&[]);
+    let package = Adapter::new(
+        env!("CARGO_MANIFEST_DIR"),
+        env!("CARGO_BIN_EXE_oxidepm-runs"),
+    )
+    .package();
+    let archive = env.dir.path().join("runs.tar.gz");
+    fs::write(&archive, package.archive).unwrap();
+    let imported = env.cli_raw(&[
+        "adapter",
+        "import",
+        archive.to_str().unwrap(),
+        "--sha256",
+        &package.archive_sha,
+    ]);
+    assert_eq!(imported.code, 0, "{}", imported.all());
+    let enabled = env.cli_raw(&[
+        "adapter",
+        "enable",
+        "runs",
+        "--accept",
+        &package.fingerprint,
+    ]);
+    if std::env::var("OXIDEPM_TEST_LANDLOCK_ABI").as_deref() == Ok("8") {
+        assert_ne!(enabled.code, 0, "{}", enabled.all());
+        assert!(
+            enabled
+                .stderr
+                .contains("The kernel cannot restrict connections to pathname Unix sockets"),
+            "{}",
+            enabled.all()
+        );
+        assert!(!env
+            .adapter_state_dir("runs")
+            .join("runs/campaigns")
+            .exists());
+        return;
+    }
+    assert_eq!(
+        enabled.code,
+        0,
+        "{}\n{}",
+        enabled.all(),
+        env.daemon_stderr()
+    );
+    let project = env.project();
+    let fixture = project.join("fixture");
+    fs::copy(fixtures::unreal_fixture("fake-packaged-game"), &fixture).unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        project.join("checks.toml"),
+        r#"
+name = "checks"
+[[rows]]
+id = "one"
+argv = ["./fixture"]
+timeout_secs = 15
+pass_line = "^FIXTURE_MARKER: PASS$"
+[rows.env]
+FAKE_ARGS_LOG = "args.log"
+"#,
+    )
+    .unwrap();
+    let run = env.cli_raw(&["--json", "runs-campaign", "start", "checks.toml"]);
+    assert_eq!(
+        run.code,
+        0,
+        "{}\n{}\n{}",
+        run.all(),
+        env.daemon_stderr(),
+        fs::read_to_string(env.adapter_state_dir("runs").join("runs/records.jsonl"))
+            .unwrap_or_default()
+    );
+    let value: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(value["result"]["status"], "passed", "{}", run.all());
+    assert!(project.join("args.log").is_file());
+    assert!(env
+        .adapter_state_dir("runs")
+        .join("runs/campaigns/checks/state.json")
+        .is_file());
 }

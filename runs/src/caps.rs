@@ -172,6 +172,23 @@ fn end_group(child: &mut Child) {
 /// Wait for the program, ending its group when a cap is reached or `stop` is set, and sweep
 /// the group when the program is over.
 pub fn supervise(child: &mut Child, caps: &Caps, stop: &AtomicBool) -> io::Result<Supervised> {
+    supervise_group(child, caps, stop, false)
+}
+
+pub(crate) fn supervise_row(
+    child: &mut Child,
+    caps: &Caps,
+    stop: &AtomicBool,
+) -> io::Result<Supervised> {
+    supervise_group(child, caps, stop, true)
+}
+
+fn supervise_group(
+    child: &mut Child,
+    caps: &Caps,
+    stop: &AtomicBool,
+    terminate_on_exit: bool,
+) -> io::Result<Supervised> {
     let pgid = child.id() as i32;
     let start = Instant::now();
     let wall = Duration::from_secs(caps.wall_secs);
@@ -195,14 +212,17 @@ pub fn supervise(child: &mut Child, caps: &Caps, stop: &AtomicBool) -> io::Resul
             }
         }
         if aborted || capped.is_some() {
-            end_group(child);
             break;
         }
         std::thread::sleep(POLL);
     }
+    // The leader is still unwaited, so the group ID stays reserved through cleanup.
+    if aborted || capped.is_some() || terminate_on_exit {
+        end_group(child);
+    } else {
+        signal_group(pgid, libc::SIGKILL);
+    }
     let elapsed = start.elapsed();
-    // The leader is over but not reaped: end the rest of the group, then reap.
-    signal_group(pgid, libc::SIGKILL);
     let status = child.wait()?;
     let ended = if aborted {
         Ended::Aborted

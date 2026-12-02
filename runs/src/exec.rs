@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
-use crate::caps::{spawn_group, supervise, Caps, Supervised};
+use crate::caps::{spawn_group, supervise_row, Caps, Supervised};
 
 const PROGRAM_DIRS: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
 const CLEAN_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -130,10 +130,10 @@ pub fn run_row(
     command.args(args).current_dir(dir).env_clear().envs(&env.0);
     let mut child = spawn_group(&mut command, log)?;
     if let Err(error) = on_spawn(child.id()) {
-        let _ = supervise(&mut child, caps, &AtomicBool::new(true));
+        let _ = supervise_row(&mut child, caps, &AtomicBool::new(true));
         return Err(error);
     }
-    supervise(&mut child, caps, &crate::STOPPING)
+    supervise_row(&mut child, caps, &crate::STOPPING)
 }
 #[cfg(test)]
 mod tests {
