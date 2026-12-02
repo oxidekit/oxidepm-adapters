@@ -1,0 +1,196 @@
+//! Judge a run from its exit status and bounded reads of its log.
+
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+
+use crate::caps::Ended;
+
+const MAX_PATTERN_CHARS: usize = 256;
+const MAX_LINE_BYTES: u64 = 64 * 1024;
+const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct PassRule(Regex);
+
+impl PassRule {
+    pub fn new(source: &str) -> io::Result<Self> {
+        if source.chars().nth(MAX_PATTERN_CHARS).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a line pattern can have at most {MAX_PATTERN_CHARS} characters"),
+            ));
+        }
+        RegexBuilder::new(source)
+            .size_limit(1024 * 1024)
+            .dfa_size_limit(4 * 1024 * 1024)
+            .build()
+            .map(Self)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
+
+    pub fn source(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub id: String,
+    pub pass: Option<PassRule>,
+    pub forbid: Vec<PassRule>,
+    pub min_pass_count: u32,
+}
+
+impl Row {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            pass: None,
+            forbid: Vec::new(),
+            min_pass_count: 1,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RowInput {
+    pub exit: Ended,
+    pub log_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCode {
+    NoPassLineDeclared,
+    PassLineMissing,
+    ForbiddenLine,
+    NonzeroExit,
+    Signaled,
+    Capped,
+    Aborted,
+}
+
+impl FailureCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoPassLineDeclared => "no_pass_line_declared",
+            Self::PassLineMissing => "pass_line_missing",
+            Self::ForbiddenLine => "forbidden_line",
+            Self::NonzeroExit => "nonzero_exit",
+            Self::Signaled => "signaled",
+            Self::Capped => "capped",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowVerdict {
+    Pass,
+    Fail { code: FailureCode, text: String },
+}
+
+impl RowVerdict {
+    pub fn code(&self) -> Option<FailureCode> {
+        match self {
+            Self::Pass => None,
+            Self::Fail { code, .. } => Some(*code),
+        }
+    }
+}
+
+fn fail(code: FailureCode, text: impl Into<String>) -> RowVerdict {
+    RowVerdict::Fail {
+        code,
+        text: text.into(),
+    }
+}
+
+pub fn judge_row(row: &Row, input: &RowInput) -> RowVerdict {
+    match input.exit {
+        Ended::Capped(kind) => fail(FailureCode::Capped, format!("{} cap reached", kind.name())),
+        Ended::Aborted => fail(FailureCode::Aborted, "the adapter was stopping"),
+        Ended::Signaled(signal) => fail(
+            FailureCode::Signaled,
+            format!("the program was ended by signal {signal}"),
+        ),
+        Ended::Exited(0) => judge_log(row, input).unwrap_or_else(|_| {
+            if row.pass.is_none() {
+                no_pass_rule()
+            } else {
+                fail(
+                    FailureCode::PassLineMissing,
+                    "the log could not be read to judge the pass line",
+                )
+            }
+        }),
+        Ended::Exited(code) => fail(
+            FailureCode::NonzeroExit,
+            format!("the program exited with code {code}"),
+        ),
+    }
+}
+
+fn judge_log(row: &Row, input: &RowInput) -> io::Result<RowVerdict> {
+    let mut matches = 0;
+    let needs = row.min_pass_count.max(1);
+    if row.pass.is_some() || !row.forbid.is_empty() {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&input.log_path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("the log is not a regular file"));
+        }
+        let mut reader = BufReader::new(file.take(MAX_SCAN_BYTES));
+        let mut line = Vec::new();
+        let mut line_no = 0;
+        while (&mut reader)
+            .take(MAX_LINE_BYTES + 1)
+            .read_until(b'\n', &mut line)?
+            != 0
+        {
+            line_no += 1;
+            if line.last() == Some(&b'\n') {
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+            } else if line.len() as u64 > MAX_LINE_BYTES {
+                reader.skip_until(b'\n')?;
+            }
+            line.truncate(MAX_LINE_BYTES as usize);
+            let text = String::from_utf8_lossy(&line);
+            if row.forbid.iter().any(|rule| rule.0.is_match(&text)) {
+                return Ok(fail(
+                    FailureCode::ForbiddenLine,
+                    format!("a forbidden pattern matched log line {line_no}"),
+                ));
+            }
+            if matches < needs && row.pass.as_ref().is_some_and(|rule| rule.0.is_match(&text)) {
+                matches += 1;
+            }
+            line.clear();
+        }
+    }
+
+    Ok(if row.pass.is_none() {
+        no_pass_rule()
+    } else if matches < needs {
+        fail(
+            FailureCode::PassLineMissing,
+            format!("the pass pattern matched {matches} of {needs} required log lines"),
+        )
+    } else {
+        RowVerdict::Pass
+    })
+}
+
+fn no_pass_rule() -> RowVerdict {
+    fail(FailureCode::NoPassLineDeclared, "no pass line was declared")
+}

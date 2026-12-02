@@ -2,6 +2,7 @@
 
 pub mod caps;
 mod files;
+pub mod line_judge;
 pub mod record;
 pub mod skeleton;
 pub mod verbs;
