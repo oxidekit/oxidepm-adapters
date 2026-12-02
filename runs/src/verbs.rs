@@ -1,19 +1,22 @@
 //! The verbs: `runs` (list, show, verify and a no-op run) and `runs-exec`.
 
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use oxidepm_adapter_proto::messages::InvokeParams;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::caps::{spawn_group, supervise, CapKind, Caps, Ended, MoneyCap};
 use crate::files::{open_private, private_dir};
-use crate::record::{scope_hash, view, Identity, Record, State, Store};
+use crate::line_judge::{judge_row, PassRule, Row, RowInput, RowVerdict};
+use crate::record::{now_ms, scope_hash, view, Identity, Record, State, Store};
 use crate::skeleton::{
     execute as run_skeleton, valid_campaign, Outcome, Phases, Request, RunError, Verdict,
 };
+use crate::summary::{write_summary, Summary, SummaryRow};
 use crate::STOPPING;
 
 pub struct Reply {
@@ -28,7 +31,7 @@ fn usage(text: &str) -> io::Error {
 
 const RUNS_USAGE: &str =
     "usage: runs list [--campaign NAME] [--limit N] | show RUN_ID | verify | noop CAMPAIGN";
-const EXEC_USAGE: &str = "usage: runs-exec CAMPAIGN [--wall SECS] [--money-cap N --unit-cost N --unit-secs N] [--source ID] [--tree HASH] -- PROGRAM [ARGS...]";
+const EXEC_USAGE: &str = "usage: runs-exec CAMPAIGN [--wall SECS] [--money-cap N --unit-cost N --unit-secs N] [--source ID] [--tree HASH] [--pass-line REGEX] [--forbid REGEX]... -- PROGRAM [ARGS...]";
 
 pub fn execute(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     match call.verb.as_str() {
@@ -43,12 +46,28 @@ fn option(args: &mut Vec<String>, name: &str) -> io::Result<Option<String>> {
     let Some(at) = args.iter().position(|a| a == name) else {
         return Ok(None);
     };
+    take_option(args, name, at).map(Some)
+}
+
+/// Find an exec option without treating the value of another pair as a flag.
+fn exec_option(args: &mut Vec<String>, name: &str) -> io::Result<Option<String>> {
+    let mut at = 0;
+    while let Some(arg) = args.get(at) {
+        if arg == name {
+            return take_option(args, name, at).map(Some);
+        }
+        at += if arg.starts_with("--") { 2 } else { 1 };
+    }
+    Ok(None)
+}
+
+fn take_option(args: &mut Vec<String>, name: &str, at: usize) -> io::Result<String> {
     if at + 1 >= args.len() {
         return Err(usage(&format!("{name} needs a value")));
     }
     let value = args.remove(at + 1);
     args.remove(at);
-    Ok(Some(value))
+    Ok(value)
 }
 
 fn number(args: &mut Vec<String>, name: &str) -> io::Result<Option<u64>> {
@@ -213,8 +232,17 @@ fn finish(result: Result<Record, RunError>) -> io::Result<Reply> {
     match result {
         Ok(record) => {
             let ok = record.state == State::Passed;
+            let mut text = format!("run {} {:?}\n", record.run.run_id, record.state);
+            if let (Some(path), Some(sha)) = (
+                record.detail.get("summary"),
+                record.detail.get("summary_sha256"),
+            ) {
+                text.push_str(&format!(
+                    "{{\"kind\":\"gate\",\"ref\":{path},\"checksum\":{sha}}}\n"
+                ));
+            }
             Ok(Reply {
-                text: format!("run {} {:?}\n", record.run.run_id, record.state),
+                text,
                 exit_code: if ok { 0 } else { 1 },
                 data: view(&record),
             })
@@ -239,6 +267,13 @@ fn exec(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     let command: Vec<String> = args.split_off(split).into_iter().skip(1).collect();
     if command.is_empty() || command.iter().any(|a| a.contains('\0')) {
         return Err(usage(EXEC_USAGE));
+    }
+    let pass = exec_option(&mut args, "--pass-line")?
+        .map(|pattern| line_rule("--pass-line", &pattern))
+        .transpose()?;
+    let mut forbid = Vec::new();
+    while let Some(pattern) = exec_option(&mut args, "--forbid")? {
+        forbid.push(line_rule("--forbid", &pattern)?);
     }
     let wall = number(&mut args, "--wall")?;
     let cap = number(&mut args, "--money-cap")?;
@@ -275,6 +310,11 @@ fn exec(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
         return Ok(dry(&campaign, &call.verb, Some(&command), caps));
     }
     let store = Store::open(state)?;
+    let row = (pass.is_some() || !forbid.is_empty()).then(|| Row {
+        pass,
+        forbid,
+        ..Row::new(campaign.clone())
+    });
     let request = Request {
         verb: "runs-exec".into(),
         scope_hash: scope_hash("runs-exec", &campaign, &work_dir, &command),
@@ -286,24 +326,52 @@ fn exec(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     let mut phases = Exec {
         command,
         work_dir,
-        logs: store.dir().join("logs"),
+        state_dir: state.to_path_buf(),
+        row,
+        line_verdict: None,
+        ended_ms: 0,
     };
     finish(run_skeleton(&store, request, &mut phases))
+}
+
+fn line_rule(flag: &str, pattern: &str) -> io::Result<PassRule> {
+    PassRule::new(pattern).map_err(|error| usage(&format!("{flag} pattern: {error}")))
+}
+
+fn log_name(run: &Identity) -> String {
+    format!("runs/logs/{}.log", run.run_id)
 }
 
 struct Exec {
     command: Vec<String>,
     work_dir: PathBuf,
-    logs: PathBuf,
+    state_dir: PathBuf,
+    row: Option<Row>,
+    line_verdict: Option<RowVerdict>,
+    ended_ms: u64,
+}
+
+fn log_sha256(path: &Path) -> io::Result<String> {
+    let log = open_private(path, OpenOptions::new().read(true))?;
+    let len = log.metadata()?.len();
+    let mut hash = Sha256::new();
+    if io::copy(&mut log.take(len), &mut hash)? != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the run log was truncated",
+        ));
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 impl Phases for Exec {
     fn preflight(&mut self, _: &Identity) -> Result<(), String> {
-        private_dir(&self.logs).map_err(|e| format!("the log directory is not usable: {e}"))
+        private_dir(&self.state_dir.join("runs/logs"))
+            .map_err(|e| format!("the log directory is not usable: {e}"))
     }
 
     fn run(&mut self, run: &Identity) -> io::Result<Outcome> {
-        let path = self.logs.join(format!("{}.log", run.run_id));
+        let path = self.state_dir.join(log_name(run));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         let log = open_private(&path, &mut opts)?;
@@ -311,6 +379,7 @@ impl Phases for Exec {
         command.args(&self.command[1..]).current_dir(&self.work_dir);
         let mut child = spawn_group(&mut command, &log)?;
         let supervised = supervise(&mut child, &run.caps, &STOPPING)?;
+        self.ended_ms = now_ms();
         let (exit_code, signal) = match supervised.ended {
             Ended::Exited(code) => (Some(code), None),
             Ended::Signaled(signal) => (None, Some(signal)),
@@ -323,13 +392,26 @@ impl Phases for Exec {
                 "signal": signal,
                 "elapsed_ms": supervised.elapsed.as_millis() as u64,
                 "spent": supervised.spent,
-                "log": format!("runs/logs/{}.log", run.run_id),
+                "log": log_name(run),
                 "log_bytes": log.metadata().map(|m| m.len()).unwrap_or(0),
             }),
         })
     }
 
-    fn judge(&mut self, _: &Identity, outcome: &Outcome) -> Verdict {
+    fn judge(&mut self, run: &Identity, outcome: &Outcome) -> Verdict {
+        if let Some(row) = &self.row {
+            let input = RowInput {
+                exit: outcome.ended,
+                log_path: self.state_dir.join(log_name(run)),
+            };
+            let verdict = judge_row(row, &input);
+            let decision = match &verdict {
+                RowVerdict::Pass => Verdict::Pass,
+                RowVerdict::Fail { text, .. } => Verdict::Fail(text.clone()),
+            };
+            self.line_verdict = Some(verdict);
+            return decision;
+        }
         match outcome.ended {
             Ended::Exited(0) => Verdict::Pass,
             Ended::Exited(code) => Verdict::Fail(format!("the program exited with code {code}")),
@@ -340,5 +422,27 @@ impl Phases for Exec {
                 Verdict::Fail("the run was stopped".into())
             }
         }
+    }
+
+    fn record_evidence(&mut self, run: &Identity, outcome: &mut Outcome) -> io::Result<()> {
+        let Some(row) = &self.row else { return Ok(()) };
+        let log = log_name(run);
+        let input = RowInput {
+            exit: outcome.ended,
+            log_path: self.state_dir.join(&log),
+        };
+        let verdict = self
+            .line_verdict
+            .take()
+            .unwrap_or_else(|| judge_row(row, &input));
+        let log_sha = log_sha256(&input.log_path)?;
+        let row = SummaryRow::new(row.id.clone(), &verdict, log, log_sha, self.ended_ms);
+        let summary = Summary::new(run, vec![row], vec![], vec![], now_ms().max(self.ended_ms));
+        let (path, sha) = write_summary(&self.state_dir.join("runs"), &summary)?;
+        outcome.detail["summary"] = json!(path
+            .strip_prefix(&self.state_dir)
+            .map_err(io::Error::other)?);
+        outcome.detail["summary_sha256"] = json!(sha);
+        Ok(())
     }
 }

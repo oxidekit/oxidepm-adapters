@@ -273,3 +273,170 @@ fn bad_arguments_are_refused_without_a_record() {
         .join("runs/records.jsonl")
         .exists());
 }
+
+#[test]
+fn line_judging_records_private_evidence_and_keeps_exit_only_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(env) = setup() else { return };
+    let state = env.adapter_state_dir("runs");
+    let program = ["/bin/sh", "-c", "printf 'BUILD OK\\n'"];
+    let args = [
+        "build",
+        "--source",
+        "abcd",
+        "--tree",
+        "ef01",
+        "--pass-line",
+        "^BUILD OK$",
+        "--",
+        program[0],
+        program[1],
+        program[2],
+    ];
+    let run = runs(&env, &[], "runs-exec", &args);
+    assert_eq!(run.code, 0, "{}", run.all());
+    let record = result(&run);
+    assert_eq!(record["state"], "passed");
+    let path = record["detail"]["summary"].as_str().unwrap();
+    assert_eq!(
+        path,
+        format!("runs/summaries/{}.json", record["run_id"].as_str().unwrap())
+    );
+    let path_on_disk = state.join(path);
+    assert_eq!(
+        fs::metadata(&path_on_disk).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let bytes = fs::read(&path_on_disk).unwrap();
+    let sha = oxidepm_runtime_testkit::hex(&bytes);
+    assert_eq!(record["detail"]["summary_sha256"], sha);
+    let summary: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(summary["schema"], "runs-summary");
+    assert_eq!(summary["run_id"], record["run_id"]);
+    assert_eq!(summary["source_id"], "abcd");
+    assert_eq!(summary["tree_hash"], "ef01");
+    assert_eq!(summary["verdict"], "PASS");
+    let row = &summary["rows"][0];
+    assert_eq!(row["verdict"], "PASS");
+    assert_eq!(row["code"], Value::Null);
+    assert_eq!(row["log"], record["detail"]["log"]);
+    assert_eq!(
+        row["log_sha256"],
+        oxidepm_runtime_testkit::hex(&fs::read(state.join(row["log"].as_str().unwrap())).unwrap())
+    );
+
+    let mut plain_args = vec!["runs-exec"];
+    plain_args.extend_from_slice(&args);
+    let plain = env.cli_raw(&plain_args);
+    assert_eq!(plain.code, 0, "{}", plain.all());
+    let evidence: Value = plain
+        .stdout
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .expect("the reply prints a JSON evidence link");
+    assert_eq!(evidence["kind"], "gate");
+    let evidence_bytes = fs::read(state.join(evidence["ref"].as_str().unwrap())).unwrap();
+    assert_eq!(
+        evidence["checksum"],
+        oxidepm_runtime_testkit::hex(&evidence_bytes)
+    );
+
+    let weak = runs(
+        &env,
+        &[],
+        "runs-exec",
+        &["build", "--", program[0], program[1], program[2]],
+    );
+    assert_eq!(weak.code, 0, "{}", weak.all());
+    assert_eq!(result(&weak)["state"], "passed");
+    assert!(result(&weak)["detail"].get("summary").is_none());
+}
+
+#[test]
+fn line_judging_fails_for_missing_forbidden_and_capped_output() {
+    let Some(env) = setup() else { return };
+    for (flags, program, state, code) in [
+        (
+            &["--pass-line", "^BUILD OK$"][..],
+            "echo starting",
+            "failed",
+            "pass_line_missing",
+        ),
+        (
+            &["--forbid", "^ERROR"][..],
+            "echo starting",
+            "failed",
+            "no_pass_line_declared",
+        ),
+        (
+            &[
+                "--pass-line",
+                "^BUILD OK$",
+                "--forbid",
+                "ERROR",
+                "--forbid",
+                "WARNING",
+            ][..],
+            "printf 'BUILD OK\\n\\033[31mWARNING\\033[0m\\n'",
+            "failed",
+            "forbidden_line",
+        ),
+        (
+            &["--pass-line", "^BUILD OK$", "--wall", "1"][..],
+            "echo 'BUILD OK'; sleep 30",
+            "capped",
+            "capped",
+        ),
+    ] {
+        let mut args = vec!["build"];
+        args.extend_from_slice(flags);
+        args.extend(["--", "/bin/sh", "-c", program]);
+        let run = runs(&env, &[], "runs-exec", &args);
+        assert_eq!(run.code, 1, "{}", run.all());
+        let record = result(&run);
+        assert_eq!(record["state"], state);
+        let path = record["detail"]["summary"].as_str().unwrap();
+        let bytes = fs::read(env.adapter_state_dir("runs").join(path)).unwrap();
+        let summary: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(summary["verdict"], "FAIL");
+        assert_eq!(summary["rows"][0]["code"], code);
+        assert!(!summary["rows"][0]["text"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .any(char::is_control));
+        assert!(!summary["rows"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[31m"));
+    }
+}
+
+#[test]
+fn invalid_line_rules_are_usage_errors_and_do_not_start_a_run() {
+    let Some(env) = setup() else { return };
+    for (flag, pattern) in [
+        ("--pass-line", "["),
+        ("--pass-line", &"x".repeat(257)),
+        ("--forbid", r"(?:\p{L}{100}){100}"),
+    ] {
+        let run = runs(
+            &env,
+            &[],
+            "runs-exec",
+            &["build", flag, pattern, "--", "/bin/sh", "-c", "touch made"],
+        );
+        assert_eq!(run.code, 2, "{}", run.all());
+        assert!(
+            result(&run)["error"].as_str().unwrap().contains("pattern"),
+            "{}",
+            run.all()
+        );
+    }
+    assert!(!env.project().join("made").exists());
+    assert!(!env
+        .adapter_state_dir("runs")
+        .join("runs/records.jsonl")
+        .exists());
+}

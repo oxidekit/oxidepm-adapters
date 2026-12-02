@@ -68,6 +68,10 @@ pub trait Phases {
     fn run(&mut self, run: &Identity) -> io::Result<Outcome>;
     /// Decide whether the outcome is good.
     fn judge(&mut self, run: &Identity, outcome: &Outcome) -> Verdict;
+    /// Attach evidence before the final record, including for capped and aborted runs.
+    fn record_evidence(&mut self, _run: &Identity, _outcome: &mut Outcome) -> io::Result<()> {
+        Ok(())
+    }
     /// Undo what a failed or capped run changed, inside the verb's own work directory. Returns
     /// whether anything was rolled back.
     fn rollback(&mut self, _run: &Identity, _why: &str) -> io::Result<bool> {
@@ -127,7 +131,7 @@ pub fn execute(
         return Ok(store.append(&run, State::Refused, json!({"reason": reason}))?);
     }
     store.append(&run, State::Running, Value::Null)?;
-    let outcome = match phases.run(&run) {
+    let mut outcome = match phases.run(&run) {
         Ok(outcome) => outcome,
         Err(error) => {
             let why = format!("could not run: {error}");
@@ -135,7 +139,7 @@ pub fn execute(
             return Ok(finish(store, &run, phases, State::Failed, &why, detail)?);
         }
     };
-    let (state, why) = match outcome.ended {
+    let (mut state, mut why) = match outcome.ended {
         Ended::Capped(kind) => (State::Capped, format!("{} cap reached", kind.name())),
         Ended::Aborted => (State::Aborted, "the adapter was stopping".to_string()),
         _ => {
@@ -146,6 +150,13 @@ pub fn execute(
             }
         }
     };
+    if let Err(error) = phases.record_evidence(&run, &mut outcome) {
+        outcome.detail["evidence_error"] = json!(error.to_string());
+        if state == State::Passed {
+            state = State::Failed;
+            why = "could not write run evidence".into();
+        }
+    }
     let mut detail = outcome.detail;
     if !why.is_empty() {
         detail["reason"] = json!(why);

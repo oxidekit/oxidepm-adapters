@@ -62,6 +62,44 @@ the only handle.
 The program's output goes to `runs/logs/RUN_ID.log` in the state directory; the
 reply names the file and its size and does not echo it.
 
+## Why exit 0 is not a pass
+
+Exit status says how the program ended. A pass line says the expected work
+was reported in the log. Use `--pass-line REGEX` to require a matching line
+and repeat `--forbid REGEX` to reject unexpected output. For example:
+
+```sh
+oxidepm runs-exec build --pass-line '^BUILD OK$' --forbid '^ERROR:' -- ./build.sh
+```
+
+A capped, aborted, signaled or nonzero run fails first. A forbidden line wins
+over a pass line, even if it appears later in the log. A run with only
+`--forbid` still needs a pass line to pass. Without either flag, the weak form
+uses only the exit status and writes no summary.
+
+Patterns are limited to 256 characters and use the linear-time regex engine.
+The judge scans up to 64 MiB of log and matches against the first 64 KiB of
+each line. It replaces invalid UTF-8 while matching. Use anchors to match a
+whole line within those limits.
+
+## Summary format
+
+A line-judged run writes a private JSON file at `runs/summaries/RUN_ID.json`
+relative to the adapter state directory. The
+[summary schema](schemas/runs-summary.schema.json) defines
+`schema: "runs-summary"` and `version: 1`. The file carries the run and
+campaign IDs, the caller's source and tree labels, the overall verdict,
+coverage areas, row results and the finish time in Unix milliseconds.
+Each row includes its verdict, a failure code or null, a short message, the
+relative log path, a SHA-256 of the entire log and the time the row ended.
+Runs with any failed row or zero rows have verdict `FAIL`. A passing set of
+rows that covers only some declared areas has verdict `PARTIAL PASS`.
+
+The final record stores the relative path in `detail.summary` and the
+summary file's SHA-256 in `detail.summary_sha256`. The plain reply prints a
+JSON evidence link with `kind` set to `gate`, `ref` set to the summary path
+and `checksum` set to that SHA-256.
+
 ## Grant
 
 `oxidepm adapter enable runs` asks for the following, and nothing else:
