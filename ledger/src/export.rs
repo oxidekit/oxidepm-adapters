@@ -245,7 +245,7 @@ impl<'data> Selection<'_, 'data> {
     }
 }
 
-pub fn json(page: &PublicExport<'_>) -> io::Result<String> {
+pub fn json(page: &impl Serialize) -> io::Result<String> {
     let mut text = escape_json_controls(serde_json::to_string(page)?);
     text.push('\n');
     Ok(text)
@@ -254,17 +254,32 @@ pub fn json(page: &PublicExport<'_>) -> io::Result<String> {
 /// The CLI prints a newline between stdout messages. A page that cannot fit in
 /// one message can still be relayed at JSON line boundaries. If a single field
 /// exceeds that limit, the structured result carries the complete page.
-pub fn json_stdout(page: &PublicExport<'_>) -> io::Result<Option<Vec<String>>> {
+pub fn json_stdout(page: &impl Serialize) -> io::Result<Option<Vec<String>>> {
     let compact = json(page)?;
     if compact.len() <= STDOUT_BYTES {
         return Ok(Some(vec![compact]));
     }
+    let pretty = serde_json::to_string_pretty(page)?;
+    Ok(split_stdout(
+        pretty
+            .lines()
+            .map(|line| escape_json_controls(line.to_owned())),
+    ))
+}
+
+pub fn text_stdout(text: String) -> Option<Vec<String>> {
+    if text.len() <= STDOUT_BYTES {
+        return Some(vec![text]);
+    }
+    split_stdout(text.lines().map(str::to_owned))
+}
+
+fn split_stdout(lines: impl Iterator<Item = String>) -> Option<Vec<String>> {
     let mut chunks = Vec::new();
     let mut chunk = String::new();
-    for line in serde_json::to_string_pretty(page)?.lines() {
-        let line = escape_json_controls(line.to_owned());
+    for line in lines {
         if line.len() >= STDOUT_BYTES {
-            return Ok(None);
+            return None;
         }
         if chunk.len() + line.len() + 1 > STDOUT_BYTES {
             chunks.push(std::mem::take(&mut chunk));
@@ -272,7 +287,7 @@ pub fn json_stdout(page: &PublicExport<'_>) -> io::Result<Option<Vec<String>>> {
         writeln!(chunk, "{line}").expect("write to string");
     }
     chunks.push(chunk);
-    Ok(Some(chunks))
+    Some(chunks)
 }
 
 fn escape_json_controls(text: String) -> String {

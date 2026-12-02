@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/service.rs"]
+mod service;
 
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::Write;
@@ -648,4 +650,57 @@ fn reports_progress_added_by_a_redraw_and_lists_the_road_undo() {
         moves[0]["evidence"]["items"],
         json!([{"kind":"commit","ref":"abcdef0"}])
     );
+}
+
+#[test]
+fn the_daemon_relays_the_read_only_report_in_both_formats() {
+    let Some(env) = service::setup() else { return };
+    let state = env.adapter_state_dir("ledger");
+    let store = Store::open(&state, NAME).unwrap();
+    let row = common::row("build", 2, 0, RowState::Open);
+    store.change(Change::Add(row), false).unwrap();
+    let head = store.read().unwrap().snapshot;
+    let dir = state.join("feeds/report");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("artifacts.json"))
+        .unwrap();
+    file.write_all(br#"{"added":3,"quarantined":1,"verify_mismatches":0}"#)
+        .unwrap();
+
+    let default = service::result(service::invoke(&env, &[], &["report", NAME]));
+    assert_eq!(default["window"]["duration_ms"], DAY);
+    assert_eq!(default["artifacts"]["data"]["added"], 3);
+    assert_eq!(default["sentinel"]["status"], "not_provided");
+    assert_eq!(default["questions"]["status"], "not_provided");
+
+    let md = env.cli_raw(&["ledger", "report", NAME, "--format", "md", "--since", "1h"]);
+    assert_eq!(md.code, 0, "{}", md.all());
+    assert!(md.stdout.contains("## Road"));
+    assert!(md
+        .stdout
+        .contains("3 added, 1 quarantined, 0 verification mismatches."));
+    let json = env.cli_raw(&[
+        "ledger", "report", NAME, "--since", "30d", "--format", "json",
+    ]);
+    assert_eq!(json.code, 0, "{}", json.all());
+    let doc: Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(doc["window"]["duration_ms"], 30 * DAY);
+    assert_eq!(doc["artifacts"]["data"], default["artifacts"]["data"]);
+    for args in [
+        &["report", NAME, "--since", "31d"][..],
+        &["report", NAME, "--format", "text"][..],
+        &["report", NAME, "--since", "1h", "--since", "2h"][..],
+    ] {
+        let bad = service::invoke(&env, &[], args);
+        assert_eq!(bad.code, 2, "{}", bad.all());
+    }
+    assert_eq!(store.read().unwrap().snapshot, head);
 }

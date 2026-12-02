@@ -8,6 +8,8 @@ use oxidepm_adapter_ledger::export;
 use oxidepm_adapter_ledger::feeders::{self, Live};
 use oxidepm_adapter_ledger::lint::removed_decisions;
 use oxidepm_adapter_ledger::paging::page;
+use oxidepm_adapter_ledger::report::{self, HOUR_MS};
+use oxidepm_adapter_ledger::report_inputs::Inputs;
 use oxidepm_adapter_ledger::roads::RoadRequest;
 use oxidepm_adapter_ledger::stage::StageApprovals;
 use oxidepm_adapter_ledger::stale;
@@ -20,6 +22,7 @@ use serde_json::{json, Value};
 const HELP: &str = "Usage: oxidepm ledger COMMAND [ARGUMENTS]\n\
     show NAME [--after ID]\n\
     export NAME --format json|md|bar|chat [--after ID] [--colour emoji] [--stage S]\n\
+    report NAME [--since D] [--format md|json]\n\
     feeder set NAME FEEDER_ID SPEC_JSON\n\
     feeder remove NAME FEEDER_ID\n\
     feeder list NAME\n\
@@ -100,6 +103,7 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
     let store = Store::open(state, name)?;
     match (*command, rest) {
         ("export", _) => export_ledger(state, &store, host, rest),
+        ("report", _) => report_ledger(state, &store, rest),
         ("add" | "set", [input]) => {
             let row = parse_json(input, "row")?;
             let change = if *command == "add" {
@@ -149,6 +153,41 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
         ("lint", ["--decisions", rest @ ..]) => lint(&store, name, rest),
         _ => Err(usage()),
     }
+}
+
+fn report_ledger(state: &Path, store: &Store, args: &[&str]) -> io::Result<Reply> {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(usage());
+    }
+    let (mut since, mut format) = (None, None);
+    for &[flag, value] in pairs {
+        match flag {
+            "--since" if since.is_none() => since = Some(report::parse_since(value)?),
+            "--format" if format.is_none() && matches!(value, "md" | "json") => {
+                format = Some(value);
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let duration = since.unwrap_or(24 * HOUR_MS);
+    let (ledger, decisions) = store.report_history().map_err(|error| {
+        io::Error::new(error.kind(), "could not read ledger history for report")
+    })?;
+    let now = stale::now_ms();
+    let inputs = Inputs::read(state, now.saturating_sub(duration), now);
+    let report = report::build_report(&ledger, &decisions, &inputs, duration, now);
+    let chunks = if format == Some("json") {
+        export::json_stdout(&report)?
+    } else {
+        export::text_stdout(report::markdown(&report))
+    }
+    .ok_or_else(|| io::Error::other("report exceeds the stdout message limit"))?;
+    Ok(Reply {
+        output: ReplyOutput::Stdout(chunks),
+        data: serde_json::to_value(&report)?,
+        exit_code: 0,
+    })
 }
 
 fn feeder(
