@@ -285,3 +285,15 @@ fn help_and_manifest_advertise_the_follow_up_verbs() {
         "status | bundle | run | item | for | daily | wrong | list | show | verify"
     );
 }
+
+#[test]
+fn the_follow_up_example_is_valid_posix_shell() {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/explainer/follow-up.sh");
+    let status = std::process::Command::new("sh")
+        .arg("-n")
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
