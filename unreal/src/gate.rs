@@ -5,11 +5,12 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_sdk::Output;
 use serde::Serialize;
 
+use crate::flags::Kind;
 use crate::mutex::{engine_id, EngineLock, LOCK_DIR};
 use crate::result::RunResult;
 use crate::run::{self, Refused, Request};
@@ -23,6 +24,8 @@ pub struct GateOpts {
     pub min_mem_gib: f64,
     pub min_swap_gib: f64,
     pub wait: Duration,
+    pub retries: u8,
+    backoff_ms: [u64; 5],
 }
 
 impl Default for GateOpts {
@@ -33,6 +36,8 @@ impl Default for GateOpts {
             min_mem_gib: 0.0,
             min_swap_gib: 0.0,
             wait: Duration::from_secs(1800),
+            retries: 5,
+            backoff_ms: [5000, 10000, 20000, 40000, 60000],
         }
     }
 }
@@ -40,6 +45,7 @@ impl Default for GateOpts {
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FailKind {
+    Conflict,
     Build,
     Timeout,
     Wait,
@@ -54,6 +60,7 @@ pub struct GatedResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub waits: Vec<Wait>,
+    pub attempts: Vec<Attempt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate: Option<GatePlan>,
 }
@@ -72,6 +79,7 @@ impl From<RunResult> for GatedResult {
             fail_kind,
             error: None,
             waits: Vec::new(),
+            attempts: Vec::new(),
             gate: None,
         }
     }
@@ -84,10 +92,18 @@ pub struct Wait {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Attempt {
+    pub number: usize,
+    pub log: String,
+    pub ended_at: f64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct GatePlan {
     pub engine_lock: PathBuf,
     pub heavy_slots: Vec<PathBuf>,
     pub wait_secs: u64,
+    pub retries: u8,
     pub max_load: f64,
     pub min_mem_gib: f64,
     pub min_swap_gib: f64,
@@ -323,6 +339,7 @@ fn run_with_proc(
                 .map(|n| dir.join(format!("heavy-{n}.lock")))
                 .collect(),
             wait_secs: opts.wait.as_secs(),
+            retries: opts.retries,
             max_load: opts.max_load,
             min_mem_gib: opts.min_mem_gib,
             min_swap_gib: opts.min_swap_gib,
@@ -354,9 +371,71 @@ fn run_with_proc(
             return Ok(result);
         }
     };
-    let mut result = GatedResult::from(run::run(req)?);
-    result.waits = waiter.waits;
-    Ok(result)
+    run_attempts(req, opts, &id, waiter)
+}
+
+fn run_attempts(
+    req: &Request,
+    opts: &GateOpts,
+    id: &str,
+    mut waiter: Waiter<'_>,
+) -> Result<GatedResult, Refused> {
+    let mut attempts = Vec::new();
+    loop {
+        let mut run = run::run(req)?;
+        let ended_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let attempt = attempts.len();
+        attempts.push(Attempt {
+            number: attempt + 1,
+            log: run.log.clone(),
+            ended_at,
+        });
+
+        let conflict = !run.timed_out
+            && (run.parsed.conflicting_instance
+                || (req.kind == Kind::Ubt && run.exit_code == Some(10)));
+        if conflict {
+            run.ok = false;
+            run.parsed.conflicting_instance = true;
+        }
+        let mut result = GatedResult::from(run);
+        if conflict {
+            let hash = result.run.parsed.mutex_hash.as_deref().unwrap_or(id);
+            result.fail_kind = Some(FailKind::Conflict);
+            result.error = Some(format!(
+                "conflicting instance: another UnrealBuildTool is running for this engine (mutex {})",
+                &hash[..8]
+            ));
+            let delay =
+                Duration::from_millis(opts.backoff_ms[attempt.min(opts.backoff_ms.len() - 1)]);
+            if attempt < usize::from(opts.retries) && delay < waiter.remaining {
+                let until = Instant::now() + delay;
+                match waiter.until(POLL.min(delay), || {
+                    if Instant::now() >= until {
+                        return Ok(Check::Ready(()));
+                    }
+                    Ok(Check::Pending(Pending::with_detail(
+                        "conflicting instance",
+                        format!("conflicting instance (retry in {delay:?})"),
+                    )))
+                }) {
+                    Ok(()) => continue,
+                    Err(WaitError::Limit(_)) => {}
+                    Err(WaitError::Stopped) => {
+                        result.fail_kind = Some(FailKind::Wait);
+                        result.error = Some("adapter is shutting down".into());
+                    }
+                    Err(WaitError::Refused(error)) => return Err(error),
+                }
+            }
+        }
+        result.attempts = attempts;
+        result.waits = waiter.waits;
+        return Ok(result);
+    }
 }
 
 #[cfg(test)]
@@ -479,5 +558,105 @@ mod tests {
         let id = engine_id(req.engine.as_deref().unwrap()).unwrap();
         assert!(EngineLock::try_acquire(&req.state, &id).unwrap().is_some());
         assert!(EngineLock::try_slot(&req.state, 1).unwrap().is_some());
+    }
+    #[test]
+    fn a_conflict_retries_with_backoff_and_retains_each_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(
+            dir.path(),
+            "export FAKE_MODE=conflict FAKE_CONFLICT_COUNTER=counter FAKE_CONFLICT_ATTEMPTS=2",
+        );
+        let opts = GateOpts {
+            backoff_ms: [25, 80, 90, 100, 110],
+            ..GateOpts::default()
+        };
+        let notices = RefCell::new(Vec::new());
+        let proc = Readings(RefCell::new(VecDeque::new()));
+        let result = run_with_proc(&req, &opts, &AtomicBool::new(false), &proc, &|line| {
+            notices.borrow_mut().push(line.to_owned());
+        })
+        .unwrap();
+        assert!(result.run.ok, "{result:?}");
+        assert_eq!(result.fail_kind, None);
+        assert_eq!(result.attempts.len(), 3);
+        assert_eq!(result.waits.len(), 2);
+        let notices = notices.into_inner();
+        for (index, delay) in [(0, 25), (1, 80)] {
+            let failed = &result.attempts[index];
+            let next = &result.attempts[index + 1];
+            assert_ne!(failed.log, next.log);
+            assert_eq!(failed.number, index + 1);
+            assert!(next.ended_at - failed.ended_at >= f64::from(delay) / 1000.0);
+            assert!(fs::read_to_string(&failed.log)
+                .unwrap()
+                .contains("conflicting instance"));
+            assert_eq!(result.waits[index].reason, "conflicting instance");
+            assert!(notices[index].contains(&format!("retry in {delay}ms")));
+        }
+        assert_eq!(result.attempts[2].log, result.run.log);
+        assert!(fs::read_to_string(&result.run.log)
+            .unwrap()
+            .contains("Result: Succeeded"));
+    }
+
+    #[test]
+    fn a_persistent_conflict_reports_the_retry_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(dir.path(), "export FAKE_MODE=conflict");
+        let proc = Readings(RefCell::new(VecDeque::new()));
+        let opts = GateOpts {
+            retries: 2,
+            backoff_ms: [5, 10, 20, 40, 60],
+            ..GateOpts::default()
+        };
+        let result = run_with_proc(&req, &opts, &AtomicBool::new(false), &proc, &|_| {}).unwrap();
+        assert_eq!(result.fail_kind, Some(FailKind::Conflict));
+        assert!(!result.run.ok);
+        assert_eq!(result.attempts.len(), 3);
+        assert_eq!(result.waits.len(), 2);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("conflicting instance: another UnrealBuildTool is running for this engine (mutex 01234567)")
+        );
+    }
+
+    #[test]
+    fn a_conflict_with_no_log_notice_still_respects_the_wait_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(dir.path(), "exit 10");
+        let proc = Readings(RefCell::new(VecDeque::new()));
+        let opts = GateOpts {
+            wait: Duration::from_secs(1),
+            ..GateOpts::default()
+        };
+        let result = run_with_proc(&req, &opts, &AtomicBool::new(false), &proc, &|_| {}).unwrap();
+        assert_eq!(result.fail_kind, Some(FailKind::Conflict));
+        assert!(result.run.parsed.conflicting_instance);
+        assert_eq!(result.attempts.len(), 1);
+        assert!(result.waits.is_empty());
+        let id = engine_id(req.engine.as_deref().unwrap()).unwrap();
+        assert!(result
+            .error
+            .unwrap()
+            .ends_with(&format!("(mutex {})", &id[..8])));
+    }
+
+    #[test]
+    fn a_conflict_line_overrides_a_zero_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(
+            dir.path(),
+            "echo 'Result: Failed (ConflictingInstance)'\nexit 0",
+        );
+        let proc = Readings(RefCell::new(VecDeque::new()));
+        let opts = GateOpts {
+            retries: 0,
+            ..GateOpts::default()
+        };
+        let result = run_with_proc(&req, &opts, &AtomicBool::new(false), &proc, &|_| {}).unwrap();
+        assert_eq!(result.run.exit_code, Some(0));
+        assert!(!result.run.ok);
+        assert_eq!(result.fail_kind, Some(FailKind::Conflict));
+        assert_eq!(result.attempts.len(), 1);
     }
 }

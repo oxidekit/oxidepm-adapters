@@ -28,6 +28,10 @@ All four programs accept the same environment variables:
 | `FAKE_PROJECT` | `SampleGame` | Generic project name used in log lines. |
 | `FAKE_ENGINE_VERSION` | `5.5.0` | Engine release version string printed by `fake-packaged-game`. |
 
+For `fake-ubt` in conflict mode, set `FAKE_CONFLICT_COUNTER` to a file to count invocations.
+The first `FAKE_CONFLICT_ATTEMPTS` invocations produce a conflict (default 2). Later invocations
+succeed.
+
 ## Command-Line Flags Recognized
 
 - `-log=<path>` and `-abslog=<path>`: mirror emitted lines into `<path>`.

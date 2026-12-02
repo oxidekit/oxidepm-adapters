@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_unreal::parse::Parser;
@@ -21,6 +22,7 @@ use crate::result::{RunResult, Scan};
 
 /// The most of a log that is kept on disk. The program is still read to its end.
 const LOG_CAP_BYTES: u64 = 256 * 1024 * 1024;
+static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
 
 /// What to run.
 #[derive(Debug, Clone)]
@@ -241,11 +243,12 @@ fn kill_group(pid: u32) {
 /// Run `req`. `Err` means nothing was started.
 pub fn run(req: &Request) -> Result<RunResult, Refused> {
     let stamp = {
-        let secs = SystemTime::now()
+        let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
-        format!("{secs}-{}", std::process::id())
+        let seq = NEXT_LOG.fetch_add(1, Ordering::Relaxed);
+        format!("{nanos}-{}-{seq}", std::process::id())
     };
     let prepared = prepare(req, &stamp)?;
     let mut argv = vec![prepared.program.display().to_string()];
@@ -298,7 +301,7 @@ pub fn run(req: &Request) -> Result<RunResult, Refused> {
     drop(command);
     let pid = child.id();
 
-    let mut log = File::create(&prepared.log).map_err(|e| {
+    let mut log = File::create_new(&prepared.log).map_err(|e| {
         kill_group(pid);
         let _ = child.wait();
         Refused(format!("log {}: {e}", prepared.log.display()))
