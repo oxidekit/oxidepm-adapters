@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::floors::{metric_rules, Thresholds};
 use crate::sample::MetricValue;
 use crate::slots;
+use crate::usage::{Level, Percent, Threshold};
 
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -21,6 +22,7 @@ pub struct Config {
     pub floors: Floors,
     pub mounts: BTreeMap<String, PathBuf>,
     pub space: BTreeMap<String, SpaceConfig>,
+    pub usage: BTreeMap<String, UsageConfig>,
     pub tags: BTreeMap<String, Vec<String>>,
     pub slot_rules: BTreeMap<String, SlotRule>,
     pub protected_paths: Vec<PathBuf>,
@@ -41,6 +43,7 @@ impl Default for Config {
             floors: Floors::default(),
             mounts: BTreeMap::new(),
             space: BTreeMap::new(),
+            usage: BTreeMap::new(),
             tags: BTreeMap::new(),
             slot_rules: BTreeMap::new(),
             protected_paths: Vec::new(),
@@ -49,6 +52,101 @@ impl Default for Config {
             forecast: ForecastConfig::default(),
             gate: GateConfig::default(),
             retry: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UsageConfig {
+    pub notify_levels: Vec<Percent>,
+    pub stop_writers_level: Option<Percent>,
+    pub stop_writers_tag: Option<String>,
+    pub critical_level: Percent,
+    pub margin_points: Percent,
+    pub stale_after_minutes: u32,
+    pub reset_hour_utc: Option<u8>,
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        Self {
+            notify_levels: Vec::new(),
+            stop_writers_level: None,
+            stop_writers_tag: None,
+            critical_level: Percent::whole(97),
+            margin_points: Percent::whole(3),
+            stale_after_minutes: 30,
+            reset_hour_utc: None,
+        }
+    }
+}
+
+impl UsageConfig {
+    fn validate(&self, label: &str) -> Result<(), ConfigError> {
+        let invalid = |detail| {
+            Err(ConfigError::new(
+                "E_GUARD_CONFIG_USAGE",
+                format!("usage.{label}: {detail}"),
+            ))
+        };
+        if check_app_name(label).is_err() {
+            return invalid("expected a valid meter name");
+        }
+        if self.notify_levels.iter().collect::<BTreeSet<_>>().len() != self.notify_levels.len() {
+            return invalid("notify levels must be distinct");
+        }
+        if self.stop_writers_level.is_some() && self.stop_writers_tag.is_none() {
+            return invalid("stop_writers_tag is required with stop_writers_level");
+        }
+        if self
+            .stop_writers_tag
+            .as_deref()
+            .is_some_and(|tag| !valid_tag(tag))
+        {
+            return invalid("stop_writers_tag must be a valid Guard tag");
+        }
+        if self.stale_after_minutes == 0 {
+            return invalid("stale_after_minutes must be greater than zero");
+        }
+        if self.reset_hour_utc.is_some_and(|hour| hour > 23) {
+            return invalid("reset_hour_utc must be in 0..=23");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stale_after(&self) -> chrono::TimeDelta {
+        chrono::TimeDelta::minutes(i64::from(self.stale_after_minutes))
+    }
+
+    pub(crate) fn stop_writers(&self) -> Option<(Percent, &str)> {
+        self.stop_writers_level
+            .zip(self.stop_writers_tag.as_deref())
+    }
+
+    pub(crate) fn thresholds(&self) -> impl Iterator<Item = Threshold> + '_ {
+        self.notify_levels
+            .iter()
+            .map(|&percent| Threshold {
+                level: Level::Notify,
+                percent,
+            })
+            .chain(self.stop_writers().map(|(percent, _)| Threshold {
+                level: Level::StopWriters,
+                percent,
+            }))
+            .chain(std::iter::once(Threshold {
+                level: Level::Critical,
+                percent: self.critical_level,
+            }))
+    }
+
+    pub(crate) fn has_threshold(&self, threshold: Threshold) -> bool {
+        match threshold.level {
+            Level::Notify => self.notify_levels.binary_search(&threshold.percent).is_ok(),
+            Level::StopWriters => self.stop_writers_level == Some(threshold.percent),
+            Level::Critical => self.critical_level == threshold.percent,
+            Level::Ok | Level::MeterStale => false,
         }
     }
 }
@@ -371,9 +469,14 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(text).map_err(|error| {
-            // Distinguish an invalid forecast table from other TOML errors.
+        let mut config: Self = toml::from_str(text).map_err(|error| {
+            // Distinguish invalid settings tables from other TOML errors.
             if let Ok(config) = toml::from_str::<toml::Table>(text) {
+                if let Some(usage) = config.get("usage") {
+                    if let Err(error) = usage.clone().try_into::<BTreeMap<String, UsageConfig>>() {
+                        return ConfigError::new("E_GUARD_CONFIG_USAGE", error.message());
+                    }
+                }
                 if let Some(forecast) = config.get("forecast") {
                     if let Err(error) = forecast.clone().try_into::<ForecastConfig>() {
                         return ConfigError::new("E_GUARD_CONFIG_FORECAST", error.message());
@@ -383,6 +486,9 @@ impl Config {
             ConfigError::new("E_GUARD_CONFIG_TOML", error.message())
         })?;
         config.validate()?;
+        for meter in config.usage.values_mut() {
+            meter.notify_levels.sort_unstable();
+        }
         Ok(config)
     }
 
@@ -436,6 +542,9 @@ impl Config {
         }
         for (name, settings) in &self.space {
             settings.validate(name, &self.mounts)?;
+        }
+        for (label, settings) in &self.usage {
+            settings.validate(label)?;
         }
         metric_rules(self)?;
 

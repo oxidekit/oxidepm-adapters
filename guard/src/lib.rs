@@ -8,6 +8,7 @@ pub mod sample;
 pub mod slots;
 pub mod space;
 pub mod state;
+pub mod usage;
 
 pub use sample::Sample;
 
