@@ -203,9 +203,9 @@ the journal and backup after verification. The package result reports the swap I
 restore status. The archive name ends in `-sm5low` and its manifest records the variant,
 restore status and both SHA-256 checksums.
 
-If the adapter is killed, the next `unreal-package` invocation checks for interrupted swaps
-before running its command. Run `oxidepm unreal-package recover` from the affected project
-to recover without starting a build. A dry run lists the checks without writing files.
+If the adapter is killed, the next package build checks for interrupted swaps before
+starting. Run `oxidepm unreal-package recover` from the affected project to recover
+without starting a build. A dry run lists the checks without writing files.
 Recovery uses the adapter's process identity and private lock to leave active swaps alone.
 
 If the target's checksum differs from both expected values, or the backup fails verification,
@@ -271,6 +271,49 @@ checksum to the SHA-256 of the list when checking previously recorded evidence.
 {"kind":"manifest","ref":"Archive/SHA256SUMS","checksum":"<sha256 of SHA256SUMS>"}
 ```
 
+### Keeping and deleting packages
+
+Run retention from the project directory. The archive root must be an existing
+directory within it, with no symbolic links in the path. A package archive is a
+direct child directory with a package archive name and a valid
+`package-manifest.json`. Other entries are shown as foreign and left untouched.
+
+Retention keeps the newest three packages by the manifest's creation time, with
+archive names breaking ties. Set `--keep-last` to a number from 1 to 100 when
+planning. It also keeps archives named in an optional `KEEP` text file at the
+archive root. Put one archive folder name per line and use `#` for comments.
+
+A `NEEDED` marker also keeps an archive. Use
+`oxidepm unreal-package retain need ID_OR_NAME` to mark it and
+`oxidepm unreal-package retain unneed ID_OR_NAME` to clear it. The default root
+is `.oxidepm/unreal/archives`. For a package ID with saved build state, the
+command uses that build's archive root. Use `--archive-root DIR` to name a root
+explicitly.
+
+Run these commands in order. Copy the plan ID from the first command and the
+approval ID from the second. Run the printed approval command in a terminal
+before applying the plan.
+
+```sh
+oxidepm unreal-package retain plan --archive-root .oxidepm/unreal/archives --keep-last 3
+oxidepm unreal-package retain request PLAN_ID
+oxidepm approvals approve APPROVAL_ID
+oxidepm unreal-package retain apply PLAN_ID --approval APPROVAL_ID
+```
+
+`plan` is the dry run. It saves the plan in the adapter's private state and
+shows each candidate's size, file count and the combined size. Use `retain list
+--archive-root DIR` to see what the default policy keeps, would delete or
+leaves untouched without saving a plan. For an unsaved preview with a custom
+`--keep-last`, add the global `--dry-run` flag to `retain plan`.
+
+A plan expires after 30 minutes. Make a new plan and request a fresh approval if
+the directory listing, candidates, or protections change. Each approval is
+single-use and tied to the saved plan. Apply checks protections again before
+deleting each archive and records the outcome in the adapter's private state.
+Archive changes stay inside the archive root, and symbolic links are never
+followed during deletion. Keep the archive tree in place while apply is running.
+
 ## Standard flags
 
 The flags are a table (`src/flags.json`), keyed by engine `major.minor`, with one list per kind. Each
@@ -306,7 +349,7 @@ The adapter asks for these permissions, and `oxidepm adapter` shows them before 
   directory, the home directory or anywhere outside the project. The standard flags keep builds from
   needing that (`-NoEngineChanges`, project-local cache and log); an engine step that still insists on
   writing elsewhere fails, and the log says where.
-- **network: none.** **Environment: nothing passed on.** **Daemon access: read only.**
+- **network: none.** **Environment: nothing passed on.** **Daemon access: read.** Retention uses the daemon inbox to request and claim approvals.
 - **memory: 512 MiB** for the adapter and what it starts.
 
 The runtime part needs none of this: the daemon runs the steps itself.

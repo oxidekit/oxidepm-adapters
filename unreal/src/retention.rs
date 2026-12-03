@@ -21,7 +21,7 @@ use rustix::fs::{self as at, AtFlags, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::package::record;
+use crate::package::{record, DEFAULT_ARCHIVE_ROOT};
 use crate::validate::Limit;
 
 use archives::{Candidate, Root, Snapshot};
@@ -30,6 +30,8 @@ const USAGE: &str = "usage: unreal-package retain plan --archive-root DIR [--kee
        unreal-package retain list --archive-root DIR
        unreal-package retain request PLAN_ID
        unreal-package retain apply PLAN_ID --approval ID
+       unreal-package retain need ID|NAME [--archive-root DIR]
+       unreal-package retain unneed ID|NAME [--archive-root DIR]
 ";
 const KIND: &str = "unreal.retention";
 const MAX_AGE_MS: i64 = 30 * 60 * 1000;
@@ -45,6 +47,11 @@ enum Command<'a> {
     List(&'a str),
     Request(&'a str),
     Apply(&'a str, &'a str),
+    Mark {
+        input: &'a str,
+        root: Option<&'a str>,
+        needed: bool,
+    },
 }
 
 impl<'a> Command<'a> {
@@ -72,6 +79,18 @@ impl<'a> Command<'a> {
             [verb] | [verb, _, _] if verb == "apply" => Err(Failure::stale()),
             [verb, id, flag, approval] if verb == "apply" && flag == "--approval" => {
                 Ok(Self::Apply(id, approval))
+            }
+            [verb, input, rest @ ..] if matches!(verb.as_str(), "need" | "unneed") => {
+                let root = match rest {
+                    [] => None,
+                    [flag, root] if flag == "--archive-root" => Some(root.as_str()),
+                    _ => return Err(Failure::input(USAGE)),
+                };
+                Ok(Self::Mark {
+                    input,
+                    root,
+                    needed: verb == "need",
+                })
             }
             _ => Err(Failure::input(USAGE)),
         }
@@ -475,6 +494,47 @@ impl Retention<'_> {
         }
     }
 
+    fn mark(&self, input: &str, path: Option<&str>, needed: bool) -> Result<Value, Failure> {
+        self.live_human()?;
+        let path = path.map(PathBuf::from).or_else(|| {
+            if !archives::package_id(input) {
+                return None;
+            }
+            let state = record::Store::open(self.state, false)
+                .ok()?
+                .load(input)
+                .ok()?;
+            state.recipe.archive_dir.parent().map(Path::to_owned)
+        });
+        let path = path.as_deref().unwrap_or(Path::new(DEFAULT_ARCHIVE_ROOT));
+        let root = Root::open(&self.cwd, path)
+            .map_err(|error| Failure::input(format!("archive root: {error}")))?;
+        root.lock(true)?;
+        let (name, dir) = archives::marker_folder(&root, input, self.limit)?;
+        root.check_identity(&self.cwd)?;
+        if archives::Identity::of(&dir)? != archives::Identity::of(&root.archive(&name)?)? {
+            return Err(io::Error::other("archive directory changed").into());
+        }
+        if needed {
+            let marker = at::openat(
+                &dir,
+                archives::NEEDED,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o644),
+            )
+            .map_err(io::Error::from)?;
+            File::from(marker).sync_all()?;
+        } else {
+            at::unlinkat(&dir, archives::NEEDED, AtFlags::empty()).map_err(io::Error::from)?;
+        }
+        dir.sync_all()?;
+        self.out.stdout(format!(
+            "{name}: NEEDED {}\n",
+            if needed { "created" } else { "removed" }
+        ));
+        Ok(json!({"ok": true, "name": name, "needed": needed}))
+    }
+
     fn dispatch(&self, command: Command<'_>) -> Result<InvokeResult, Failure> {
         let value = match command {
             Command::Help => {
@@ -486,6 +546,11 @@ impl Retention<'_> {
             Command::List(root) => self.list(root, DEFAULT_KEEP)?,
             Command::Request(id) => self.request(id)?,
             Command::Apply(id, approval) => return self.apply(id, approval),
+            Command::Mark {
+                input,
+                root,
+                needed,
+            } => self.mark(input, root, needed)?,
         };
         Ok(InvokeResult {
             exit_code: 0,

@@ -440,3 +440,42 @@ pub fn verify_candidate(
     }
     Ok(())
 }
+
+pub fn marker_folder(root: &Root, input: &str, limit: Limit<'_>) -> io::Result<(String, File)> {
+    if archive_name(input) {
+        let dir = root.archive(input)?;
+        read_manifest(&dir)?;
+        return Ok((input.into(), dir));
+    }
+    if !package_id(input) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a package ID or archive name",
+        ));
+    }
+    let mut found = None;
+    for (raw, stat) in entries(&root.dir, limit)? {
+        limit.poll()?;
+        let Ok(name) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        if inspect(root, name, &stat).is_ok_and(|archive| archive.manifest.id == input) {
+            if found.is_some() {
+                return Err(io::Error::other(
+                    "package ID matches multiple archives; use the archive name",
+                ));
+            }
+            let dir = root.archive(name)?;
+            if read_manifest(&dir)?.0.id != input {
+                return Err(io::Error::other("package manifest changed"));
+            }
+            found = Some((name.into(), dir));
+        }
+    }
+    found.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "package ID was not found in the archive root",
+        )
+    })
+}

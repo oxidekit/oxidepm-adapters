@@ -35,7 +35,7 @@ const USAGE: &str =
        unreal-package retain --help
 ";
 const WORK: &str = ".oxidepm/unreal";
-const DEFAULT_ARCHIVE_ROOT: &str = ".oxidepm/unreal/archives";
+pub(crate) const DEFAULT_ARCHIVE_ROOT: &str = ".oxidepm/unreal/archives";
 const VERB_LIMIT_SECS: u64 = 3600;
 // Leave time for the adapter to stop UAT, sync state and reply before the relay closes.
 const BUDGET_LIMIT_SECS: u64 = 3500;
