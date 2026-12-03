@@ -11,6 +11,7 @@ mod result;
 mod run;
 mod runtime;
 mod service;
+mod swap;
 
 use oxidepm_adapter_sdk::Exit;
 

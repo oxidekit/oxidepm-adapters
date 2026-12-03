@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::flags::PackageFlags;
 use crate::gate::FailKind;
+use crate::swap;
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -99,6 +100,8 @@ pub struct Recipe {
     pub engine: PathBuf,
     pub engine_version: Option<String>,
     pub variant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_config: Option<swap::Config>,
     pub platform: String,
     pub config: String,
     pub commit: String,

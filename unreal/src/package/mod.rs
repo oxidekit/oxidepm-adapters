@@ -1,6 +1,6 @@
 //! Build, cook and archive a project in separately resumable phases.
 
-mod record;
+pub(crate) mod record;
 mod revision;
 
 use std::fs;
@@ -18,12 +18,15 @@ use crate::flags::{self, Kind};
 use crate::gate::{self, FailKind, GateOpts};
 use crate::mutex::EngineLock;
 use crate::run::{self, Refused, Request};
+use crate::swap;
 
 use record::{Evidence, Name, Phase, Recipe, State, Status, Store};
 
-const USAGE: &str = "usage: unreal-package build --engine DIR --project FILE [--variant normal]
+const USAGE: &str =
+    "usage: unreal-package build --engine DIR --project FILE [--variant normal|sm5-low]
        [--archive-root DIR] [--phase build|cook|package|all] [--budget SECS]
        [--resume ID] [--platform P] [--config C]
+       [--low-config FILE] [--swap-target Config/DefaultEngine.ini]
        unreal-package status ID
 ";
 const WORK: &str = ".oxidepm/unreal";
@@ -46,14 +49,11 @@ trait Variant {
 struct Normal;
 impl Variant for Normal {}
 
-fn variant(name: &str) -> Result<&'static dyn Variant, Refused> {
+fn check_variant(name: &str) -> Result<(), Refused> {
     match name {
-        "normal" => Ok(&Normal),
-        "sm5-low" => Err(Refused(
-            "sm5-low is available in the next release of this adapter".into(),
-        )),
+        "normal" | "sm5-low" => Ok(()),
         _ => Err(Refused(format!(
-            "unknown package variant {name:?}; use normal"
+            "unknown package variant {name:?}. Use normal or sm5-low"
         ))),
     }
 }
@@ -96,6 +96,8 @@ struct Build {
     engine: Option<PathBuf>,
     project: Option<PathBuf>,
     variant: Option<String>,
+    low_config: Option<PathBuf>,
+    swap_target: Option<PathBuf>,
     archive_root: Option<PathBuf>,
     phase: Selection,
     budget: Option<u64>,
@@ -121,9 +123,11 @@ impl Build {
                 "--engine" => build.engine = Some(value.into()),
                 "--project" => build.project = Some(value.into()),
                 "--variant" => {
-                    variant(value)?;
+                    check_variant(value)?;
                     build.variant = Some(value.clone());
                 }
+                "--low-config" => build.low_config = Some(value.into()),
+                "--swap-target" => build.swap_target = Some(value.into()),
                 "--archive-root" => build.archive_root = Some(value.into()),
                 "--phase" => build.phase = Selection::parse(value)?,
                 "--budget" => {
@@ -161,6 +165,17 @@ impl Build {
             .ok_or_else(|| Refused("build needs --project".into()))?;
         let engine = check_engine(cwd, engine)?;
         let project = check_project(cwd, project)?;
+        let project_dir = project.parent().expect("project file has a parent");
+        let variant = self.variant.as_deref().unwrap_or("normal");
+        let swap_config = self.swap_config(cwd, project_dir, variant)?;
+        if let Some(config) = &swap_config {
+            if !dry_run {
+                config.check_writable(cwd, project_dir)?;
+                return Err(Refused(
+                    "sm5-low is available in the next release of this adapter".into(),
+                ));
+            }
+        }
         let archive_root = self
             .archive_root
             .as_deref()
@@ -191,7 +206,8 @@ impl Build {
                 project,
                 engine,
                 engine_version,
-                variant: self.variant.clone().unwrap_or_else(|| "normal".into()),
+                variant: variant.into(),
+                swap_config,
                 platform: self.platform.clone().unwrap_or_else(|| "Linux".into()),
                 config: self.config.clone().unwrap_or_else(|| "Development".into()),
                 commit,
@@ -201,6 +217,28 @@ impl Build {
             },
             created_ms,
         ))
+    }
+
+    fn swap_config(
+        &self,
+        cwd: &Path,
+        project_dir: &Path,
+        variant: &str,
+    ) -> Result<Option<swap::Config>, Refused> {
+        if variant == "sm5-low" {
+            let low = self
+                .low_config
+                .as_deref()
+                .ok_or_else(|| Refused("sm5-low needs --low-config".into()))?;
+            return swap::Config::validate(cwd, project_dir, low, self.swap_target.as_deref())
+                .map(Some);
+        }
+        if self.low_config.is_some() || self.swap_target.is_some() {
+            return Err(Refused(
+                "--low-config and --swap-target need --variant sm5-low".into(),
+            ));
+        }
+        Ok(None)
     }
 
     fn check_resume(&self, cwd: &Path, recipe: &Recipe) -> Result<(), Refused> {
@@ -458,7 +496,7 @@ impl Runner<'_> {
         archive: &fs::File,
         selection: &Selection,
     ) -> Result<InvokeResult, Refused> {
-        let variant = variant(&state.recipe.variant)?;
+        let variant = Normal;
         self.out.stdout(format!(
             "package {}\narchive: {}\n",
             state.id,

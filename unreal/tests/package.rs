@@ -497,10 +497,10 @@ fn dry_run_prints_each_argv_and_creates_nothing() {
 }
 
 #[test]
-fn the_low_variant_reports_when_it_will_be_available() {
+fn the_low_variant_requires_a_config_file() {
     let fixture = Fixture::new("");
     let result = fixture.run_build(&["--variant", "sm5-low"], 2);
-    assert!(text(&result, "error").contains("available in the next release of this adapter"));
+    assert!(text(&result, "error").contains("needs --low-config"));
     assert!(!fixture.packages().exists());
     assert!(fixture.argv().is_empty());
 }
