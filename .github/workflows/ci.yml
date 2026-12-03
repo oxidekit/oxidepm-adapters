@@ -52,10 +52,15 @@ jobs:
           ref: ${{ inputs.core_ref || steps.core.outputs.ref || 'prod' }}
           path: oxidepm
           persist-credentials: false
-      - name: Record the core revision
+      - name: Report runner and revisions
         id: core_revision
         run: |
+          printf 'Runner image: %s (%s)\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          printf 'Kernel: '
+          uname -sr
+          git log -1 --format='Adapters SHA: %H'
           sha=$(git -C ../oxidepm rev-parse HEAD)
+          printf 'Core SHA: %s\n' "$sha"
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -90,6 +95,13 @@ jobs:
           ref: ${{ needs.ci.outputs.core_sha }}
           path: oxidepm
           persist-credentials: false
+      - name: Report runner and revisions
+        run: |
+          printf 'Runner image: %s (%s)\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          printf 'Kernel: '
+          uname -sr
+          git log -1 --format='Adapters SHA: %H'
+          git -C ../oxidepm log -1 --format='Core SHA: %H'
       - uses: dtolnay/rust-toolchain@stable
       - name: Test the dashboard in Chromium
         shell: bash
@@ -102,10 +114,28 @@ jobs:
           trap 'rm -rf -- "$OXIDEPM_HOME"' EXIT
           export TMPDIR="$OXIDEPM_HOME/tmp"
           mkdir -p "$TMPDIR"
+          # Match the browser names and search order used by the test.
+          browser=
+          for name in chromium chromium-browser google-chrome; do
+            if candidate=$(type -P "$name") && [[ -f "$candidate" && -x "$candidate" ]]; then
+              browser=$candidate
+              break
+            fi
+          done
+          if [[ -z "$browser" ]]; then
+            echo 'No supported Chromium executable is on PATH' >&2
+            exit 1
+          fi
+          printf 'Browser executable: %s\n' "$browser"
+          "$browser" --version
           cargo fetch --locked --manifest-path ../oxidepm/Cargo.toml
           test_name=the_dashboard_shows_live_lanes_and_records_one_confirmed_answer
           log="$TMPDIR/browser.log"
-          cargo test --locked -p oxidepm-adapter-ui-web --test browser -- --nocapture --color never 2>&1 | tee "$log"
+          cargo test --locked -p oxidepm-adapter-ui-web --test browser -- --nocapture --color never 2>&1 | tee "$log" || {
+            status=$?
+            printf 'Browser smoke command failed (exit %s): %s\n' "$status" "$test_name" >&2
+            exit "$status"
+          }
           # With --nocapture, test output can appear between the test name and its status.
           if grep -Fq 'SKIPPED:' "$log" ||
              ! grep -Eq "^test $test_name \.\.\.([[:space:]]|$)" "$log" ||
@@ -113,6 +143,7 @@ jobs:
             printf 'Browser smoke did not pass: %s\n' "$test_name" >&2
             exit 1
           fi
+          printf 'Browser smoke passed: %s\n' "$test_name"
 
   audit:
     runs-on: ubuntu-latest
