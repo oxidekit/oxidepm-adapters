@@ -437,7 +437,7 @@ impl Retention<'_> {
             let detail = format!("could not finish recording retention: {error}");
             let message = result.error.get_or_insert_with(String::new);
             if !message.is_empty() {
-                message.push_str("\n");
+                message.push('\n');
             }
             message.push_str(&detail);
             result.ok = false;
