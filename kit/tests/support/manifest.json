@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "name": "kit-probe",
+  "version": "0.5.0-rc.4",
+  "kind": "service",
+  "summary": "Exercises shared adapter helpers in tests.",
+  "protocol": [1],
+  "min_daemon": "0.5.0-rc.4",
+  "exec": "oxidepm-kit-probe",
+  "provides": {
+    "verbs": [
+      {
+        "name": "probe",
+        "summary": "Exercise the adapter helpers.",
+        "tier": "caution",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 30
+      }
+    ]
+  },
+  "permissions": {
+    "host": {"level": "read", "scope": "opted-in"},
+    "network": {"mode": "none"},
+    "fs": {"read": ["$STATE"], "write": ["$STATE"]},
+    "spawn": {"mode": "none"},
+    "requires_enforcement": ["fs_read", "fs_write", "spawn"]
+  }
+}
