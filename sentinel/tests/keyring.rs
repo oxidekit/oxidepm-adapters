@@ -169,7 +169,9 @@ async fn a_reset_before_authentication_is_unknown() {
     let reset = async {
         let (stream, _) = listener.accept().await.unwrap();
         // Close with unread authentication bytes, before sending any bus reply.
-        stream.readable().await.unwrap();
+        while rustix::io::ioctl_fionread(&stream).unwrap() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
         drop(stream);
         pending::<()>().await;
     };
