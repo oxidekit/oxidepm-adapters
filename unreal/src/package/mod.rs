@@ -546,11 +546,7 @@ impl Runner<'_> {
             let ran = self.run_phases(&mut state, store, phases);
             match ran {
                 Ok(phase_error) => error = phase_error,
-                Err(Refused(why)) => {
-                    self.out.stderr(format!("unreal-package: {why}\n"));
-                    let code = if state.restore_blocked() { 1 } else { 2 };
-                    return Ok(reply(&state, false, None, Some(&why), code));
-                }
+                Err(error) => return self.execution_error(&state, None, error),
             }
             if state.phase(Name::Package).status != Status::Done {
                 if state.paused {
@@ -580,15 +576,26 @@ impl Runner<'_> {
                 report.restored = true;
             }
         }
-        let evidence = state
-            .write_manifest(archive)
-            .map_err(io_error("write package manifest"))?;
+        let evidence = match state.write_manifest(archive) {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                return self.execution_error(
+                    &state,
+                    None,
+                    io_error("write package manifest")(error),
+                );
+            }
+        };
         state.finished = true;
         state.next_phase = None;
         state.paused = false;
-        store
-            .save(&state, true)
-            .map_err(io_error("finish package state"))?;
+        if let Err(error) = store.save(&state, true) {
+            return self.execution_error(
+                &state,
+                Some(&evidence),
+                io_error("finish package state")(error),
+            );
+        }
         self.out
             .stdout(format!("manifest: {}\n", state.manifest_path().display()));
         self.out.stdout(format!("{}\n", json!(evidence)));
@@ -599,6 +606,20 @@ impl Runner<'_> {
             error.as_deref(),
             i32::from(state.restore_blocked()),
         ))
+    }
+
+    fn execution_error(
+        &self,
+        state: &State,
+        evidence: Option<&Evidence>,
+        error: Refused,
+    ) -> Result<InvokeResult, Refused> {
+        if state.swap.is_none() {
+            return Err(error);
+        }
+        self.out.stderr(format!("unreal-package: {}\n", error.0));
+        let code = if state.restore_blocked() { 1 } else { 2 };
+        Ok(reply(state, false, evidence, Some(&error.0), code))
     }
 
     fn run_phases(
@@ -811,7 +832,11 @@ fn reply(
     exit_code: i32,
 ) -> InvokeResult {
     let manifest = (state.finished || evidence.is_some()).then(|| state.manifest_path());
-    let fail_kind = state.phases.iter().find_map(|phase| phase.fail_kind);
+    let fail_kind = if state.restore_blocked() {
+        json!("restore_blocked")
+    } else {
+        json!(state.phases.iter().find_map(|phase| phase.fail_kind))
+    };
     let running = state
         .phases
         .iter()
@@ -828,7 +853,11 @@ fn reply(
         "dry_run": dry_run,
         "evidence": evidence,
     });
+    if let Some(swap) = &state.swap {
+        result["swap"] = json!(swap);
+    }
     if let Some(error) = error {
+        result["ok"] = Value::Bool(false);
         result["error"] = Value::String(error.to_owned());
     }
     InvokeResult {
