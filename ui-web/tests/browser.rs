@@ -59,7 +59,8 @@ impl Browser {
             .spawn()
             .expect("start Chromium");
         let mut browser = Self(child);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // A cold Chromium on a busy machine can take well over 15 s to open DevTools.
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let stderr = fs::read_to_string(&log).unwrap();
             if let Some(endpoint) = stderr.lines().find_map(|line| {
