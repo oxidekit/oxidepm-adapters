@@ -25,7 +25,9 @@ env:
 jobs:
   ci:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    outputs:
+      core_sha: ${{ steps.core_revision.outputs.sha }}
     defaults:
       run:
         working-directory: oxidepm-adapters
@@ -50,6 +52,11 @@ jobs:
           ref: ${{ inputs.core_ref || steps.core.outputs.ref || 'prod' }}
           path: oxidepm
           persist-credentials: false
+      - name: Record the core revision
+        id: core_revision
+        run: |
+          sha=$(git -C ../oxidepm rev-parse HEAD)
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -64,7 +71,48 @@ jobs:
           export TMPDIR="$OXIDEPM_HOME/tmp"
           mkdir -p "$TMPDIR"
           cargo fetch --locked --manifest-path ../oxidepm/Cargo.toml
-          cargo test --workspace --no-fail-fast --locked
+          cargo test --workspace --no-fail-fast --locked -- --skip the_dashboard_shows_live_lanes_and_records_one_confirmed_answer
+
+  browser:
+    name: Dashboard browser smoke
+    needs: ci
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: oxidepm-adapters
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: oxidepm-adapters
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CORE_REPOSITORY }}
+          ref: ${{ needs.ci.outputs.core_sha }}
+          path: oxidepm
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test the dashboard in Chromium
+        shell: bash
+        env:
+          OXIDEPM_REQUIRE_BROWSER: "1"
+        run: |
+          exec 3<&- 6<&-
+          export OXIDEPM_HOME
+          OXIDEPM_HOME=$(mktemp -d /tmp/op.XXXXXX)
+          trap 'rm -rf -- "$OXIDEPM_HOME"' EXIT
+          export TMPDIR="$OXIDEPM_HOME/tmp"
+          mkdir -p "$TMPDIR"
+          cargo fetch --locked --manifest-path ../oxidepm/Cargo.toml
+          test_name=the_dashboard_shows_live_lanes_and_records_one_confirmed_answer
+          log="$TMPDIR/browser.log"
+          cargo test --locked -p oxidepm-adapter-ui-web --test browser -- --nocapture --color never 2>&1 | tee "$log"
+          # With --nocapture, test output can appear between the test name and its status.
+          if grep -Fq 'SKIPPED:' "$log" ||
+             ! grep -Eq "^test $test_name \.\.\.([[:space:]]|$)" "$log" ||
+             ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' "$log"; then
+            printf 'Browser smoke did not pass: %s\n' "$test_name" >&2
+            exit 1
+          fi
 
   audit:
     runs-on: ubuntu-latest
