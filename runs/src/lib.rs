@@ -8,6 +8,7 @@ pub mod line_judge;
 pub mod record;
 mod result_json;
 pub mod skeleton;
+mod soak;
 pub mod spec;
 pub mod summary;
 pub mod verbs;

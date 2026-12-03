@@ -40,6 +40,7 @@ pub fn execute(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
         "runs" => runs(state, call),
         "runs-exec" => exec(state, call),
         "runs-campaign" => crate::campaign::invoke(state, call),
+        "runs-soak" => crate::soak::invoke(call),
         _ => Err(usage("unknown verb")),
     }
 }
