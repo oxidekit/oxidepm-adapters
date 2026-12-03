@@ -463,6 +463,10 @@ fn campaign_start_requires_an_enforcing_daemon_sandbox() {
         &package.archive_sha,
     ]);
     assert_eq!(imported.code, 0, "{}", imported.all());
+    let daemon_status = env.rpc(serde_json::json!({"type": "daemon_status"}));
+    let can_restrict_pathname_sockets = daemon_status["sandbox"]["landlock_unix_connect"]
+        .as_bool()
+        .expect("daemon status must report pathname Unix-socket enforcement");
     let enabled = env.cli_raw(&[
         "adapter",
         "enable",
@@ -470,7 +474,7 @@ fn campaign_start_requires_an_enforcing_daemon_sandbox() {
         "--accept",
         &package.fingerprint,
     ]);
-    if std::env::var("OXIDEPM_TEST_LANDLOCK_ABI").as_deref() == Ok("8") {
+    if !can_restrict_pathname_sockets {
         assert_ne!(enabled.code, 0, "{}", enabled.all());
         assert!(
             enabled
