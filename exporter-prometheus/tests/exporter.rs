@@ -281,6 +281,7 @@ fn a_non_loopback_address_with_a_key_needs_the_key() {
 
 #[test]
 fn loopback_with_a_key_needs_the_key() {
+    const KEY: &str = "0123456789abcdef-._~+/=";
     let (_env, port) = with_exporter(
         Ipv4Addr::LOCALHOST,
         &format!("key = \"{KEY}\""),

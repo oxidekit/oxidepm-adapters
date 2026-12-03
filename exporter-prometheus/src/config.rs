@@ -67,6 +67,9 @@ pub fn parse(text: &str) -> Result<Config, String> {
             if key.chars().any(|c| c.is_control() || c.is_whitespace()) {
                 return Err("key must not contain spaces or control characters".to_string());
             }
+            if !key.is_ascii() {
+                return Err("key must contain only visible ASCII characters".to_string());
+            }
             Some(key)
         }
     };
