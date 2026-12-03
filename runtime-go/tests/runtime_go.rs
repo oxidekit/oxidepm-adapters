@@ -13,14 +13,15 @@ fn adapter() -> Adapter {
     )
 }
 
-/// A directory with a `go` that writes its arguments, one per line, and its working directory to
-/// `go.seen` of the directory it runs in, and then waits.
+/// A directory with a `go` that writes its working directory and its arguments, one per line, to
+/// `go.seen` of the directory it runs in (complete before the file appears), and then waits.
 fn fake_go() -> tempfile::TempDir {
     let bin = tempfile::tempdir().unwrap();
     let path = bin.path().join("go");
     std::fs::write(
         &path,
-        "#!/bin/sh\n{ pwd; printf '%s\\n' \"$@\"; } > go.seen\nexec sleep 300\n",
+        // Write under a temporary name and rename, so a reader never sees a half-written file.
+        "#!/bin/sh\n{ pwd; printf '%s\\n' \"$@\"; } > go.seen.tmp\nmv go.seen.tmp go.seen\nexec sleep 300\n",
     )
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
