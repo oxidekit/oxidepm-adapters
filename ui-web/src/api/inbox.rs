@@ -15,9 +15,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{success, ApiError, Shared};
+use crate::audit::{Outcome, Route};
 use crate::confirm::{Generation, EXPIRES_IN};
 use crate::guard::{self, Refusal};
-use crate::inbox_audit::{Outcome, Route};
 use crate::questions::{self, Submission, WriteError};
 use crate::sources::Unavailable;
 
@@ -44,13 +44,8 @@ pub(super) fn authorize(
     route: Route,
     headers: &HeaderMap,
 ) -> Result<Authorization, Failure> {
-    let generation = {
-        // Observe the same key and generation while rotation holds this lock.
-        let confirmations = sh.confirmations.lock().unwrap_or_else(|p| p.into_inner());
-        guard::check_inbox(&sh.rules, headers, &sh.key.borrow()).map_err(Failure::from_guard)?;
-        confirmations.generation()
-    };
-    if !inbox_actor_ok(headers) {
+    let generation = sh.write_generation(headers).map_err(Failure::from_guard)?;
+    if !guard::write_actor_ok(headers) {
         return Err(ACTOR_REFUSED);
     }
     Ok(Authorization { route, generation })
@@ -72,11 +67,11 @@ pub(super) struct Authorization {
 #[derive(Clone, Copy)]
 pub(super) struct Failure {
     status: StatusCode,
-    code: &'static str,
+    pub(super) code: &'static str,
     message: &'static str,
 }
 
-const CONFIRM_REQUIRED: Failure = Failure::new(
+pub(super) const CONFIRM_REQUIRED: Failure = Failure::new(
     StatusCode::FORBIDDEN,
     "E_CONFIRM_REQUIRED",
     "a valid unused X-OXD-Confirm is required",
@@ -103,7 +98,7 @@ const INVALID_ID: Failure = Failure::new(
 );
 
 impl Failure {
-    const fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
+    pub(super) const fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
         Self {
             status,
             code,
@@ -111,7 +106,7 @@ impl Failure {
         }
     }
 
-    fn from_guard(refusal: Refusal) -> Self {
+    pub(super) fn from_guard(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Host => Self::new(
                 StatusCode::FORBIDDEN,
@@ -193,7 +188,7 @@ impl Failure {
         Self::new(status, code, message)
     }
 
-    fn response(self) -> Response {
+    pub(super) fn response(self) -> Response {
         let mut response = ApiError {
             status: self.status,
             code: Some(self.code.to_string()),
@@ -213,16 +208,8 @@ impl Failure {
     }
 }
 
-fn inbox_actor_ok(headers: &HeaderMap) -> bool {
-    use oxidepm_core::actor::{parse_claim, Claim};
-
-    !headers.contains_key("x-oxd-actor")
-        || guard::single_header(headers, "x-oxd-actor")
-            .is_some_and(|claim| matches!(parse_claim(claim), Claim::Human(_)))
-}
-
 pub(super) async fn refused(sh: &Shared, route: Route, failure: Failure) -> Response {
-    sh.inbox_audit
+    sh.audit
         .record_async(route, Outcome::Refused, failure.code)
         .await;
     failure.response()
@@ -280,7 +267,7 @@ async fn mint_confirmation(
         }
     };
     if !sh
-        .inbox_audit
+        .audit
         .record_async(auth.route, Outcome::Succeeded, "OK")
         .await
     {
@@ -332,7 +319,7 @@ async fn submit_answer(
         }
     };
 
-    let audit = sh.inbox_audit.clone();
+    let audit = sh.audit.clone();
     let route = auth.route;
     // Keep the result audit with the blocking write, even if the HTTP request goes away.
     let result = sh

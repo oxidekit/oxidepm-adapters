@@ -1,4 +1,4 @@
-//! Local audit for inbox writes and a best-effort daemon note.
+//! Local audit for confirmed web actions and best-effort daemon notes.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -53,6 +53,7 @@ impl Route {
 #[derive(Clone, Copy)]
 pub enum Outcome {
     Authorized,
+    Planned,
     Refused,
     Succeeded,
     Failed,
@@ -62,11 +63,25 @@ impl Outcome {
     fn name(self) -> &'static str {
         match self {
             Self::Authorized => "authorized",
+            Self::Planned => "planned",
             Self::Refused => "refused",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct ControlEvent {
+    pub action: &'static str,
+    pub app: Option<u32>,
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+enum Event {
+    Inbox(Route),
+    Control(ControlEvent),
 }
 
 pub struct Audit {
@@ -92,11 +107,32 @@ impl Audit {
         outcome: Outcome,
         reason: &'static str,
     ) -> bool {
+        self.record_event_async(Event::Inbox(route), outcome, reason)
+            .await
+    }
+
+    pub async fn record_control(
+        self: &Arc<Self>,
+        control: ControlEvent,
+        outcome: Outcome,
+        reason: &'static str,
+    ) -> bool {
+        self.record_event_async(Event::Control(control), outcome, reason)
+            .await
+    }
+
+    async fn record_event_async(
+        self: &Arc<Self>,
+        event: Event,
+        outcome: Outcome,
+        reason: &'static str,
+    ) -> bool {
         let audit = self.clone();
-        match tokio::task::spawn_blocking(move || audit.record(route, outcome, reason)).await {
+        match tokio::task::spawn_blocking(move || audit.record_event(event, outcome, reason)).await
+        {
             Ok(recorded) => recorded,
             Err(_) => {
-                diagnostic();
+                diagnostic(event);
                 false
             }
         }
@@ -104,18 +140,41 @@ impl Audit {
 
     /// Call from a blocking thread. The local record is synced before returning.
     pub fn record(&self, route: Route, outcome: Outcome, reason: &'static str) -> bool {
-        let route = route.name();
+        self.record_event(Event::Inbox(route), outcome, reason)
+    }
+
+    fn record_event(&self, event: Event, outcome: Outcome, reason: &'static str) -> bool {
         let outcome = outcome.name();
-        let recorded = self.write(route, outcome, reason).is_ok();
+        let at = Utc::now();
+        let (line, subject) = match event {
+            Event::Inbox(route) => (
+                json!({"at": at, "route": route.name(), "outcome": outcome, "reason": reason}),
+                format!("web inbox {}", route.name()),
+            ),
+            Event::Control(control) => (
+                json!({
+                    "at": at, "action": control.action, "app": control.app,
+                    "dry_run": control.dry_run, "outcome": outcome, "reason": reason,
+                }),
+                format!(
+                    "web control {} app {}",
+                    control.action,
+                    control
+                        .app
+                        .map_or_else(|| "unknown".into(), |app| app.to_string())
+                ),
+            ),
+        };
+        let recorded = self.write(&line).is_ok();
         if !recorded {
-            diagnostic();
+            diagnostic(event);
         }
         if self.limiter.take() {
             let daemon = self.daemon.clone();
             let note = if recorded {
-                format!("web inbox {route} {outcome} {reason}")
+                format!("{subject} {outcome} {reason}")
             } else {
-                format!("web inbox {route} failed E_AUDIT_UNAVAILABLE")
+                format!("{subject} failed E_AUDIT_UNAVAILABLE")
             };
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(MIRROR_TIMEOUT, daemon.audit_note(note)).await;
@@ -124,14 +183,9 @@ impl Audit {
         recorded
     }
 
-    fn write(&self, route: &str, outcome: &str, reason: &str) -> io::Result<()> {
+    fn write(&self, event: &serde_json::Value) -> io::Result<()> {
         let _lock = self.file_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut line = serde_json::to_vec(&json!({
-            "at": Utc::now(),
-            "route": route,
-            "outcome": outcome,
-            "reason": reason,
-        }))?;
+        let mut line = serde_json::to_vec(event)?;
         line.push(b'\n');
 
         let dir = self.sources.checked_state()?;
@@ -182,6 +236,9 @@ fn check_audit(stat: &Stat) -> io::Result<()> {
     }
 }
 
-fn diagnostic() {
-    eprintln!("ui-web: could not record inbox audit");
+fn diagnostic(event: Event) {
+    match event {
+        Event::Inbox(_) => eprintln!("ui-web: could not record inbox audit"),
+        Event::Control(_) => eprintln!("ui-web: could not record control audit"),
+    }
 }

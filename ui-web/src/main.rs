@@ -3,12 +3,12 @@
 
 mod agents;
 mod api;
+mod audit;
 mod config;
 mod confirm;
 mod daemon;
 mod guard;
 mod hub;
-mod inbox_audit;
 mod items;
 mod lanes;
 mod questions;

@@ -432,7 +432,7 @@ mod tests {
             },
             Hub::new(),
             Sources::new(state.path().to_path_buf(), Default::default()),
-            LanesConfig::default(),
+            &crate::config::Config::default(),
         );
         serde_json::to_value(shared.lanes().await.unwrap()).unwrap()
     }

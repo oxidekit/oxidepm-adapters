@@ -168,13 +168,22 @@ pub fn check(
     Ok(())
 }
 
-/// Inbox POSTs use the same peer rules and require their own HTTP key header.
-pub fn check_inbox(rules: &Rules, headers: &HeaderMap, key: &str) -> Result<(), Refusal> {
+/// Confirmed writes use the same peer rules and require their own HTTP key header.
+pub fn check_write(rules: &Rules, headers: &HeaderMap, key: &str) -> Result<(), Refusal> {
     check_peer(rules, &Method::POST, headers)?;
     match single_header(headers, "x-api-key") {
         Some(given) if same(given.as_bytes(), key.as_bytes()) => Ok(()),
         _ => Err(Refusal::Key),
     }
+}
+
+/// An explicit actor claim on a confirmed write must be a single human claim.
+pub fn write_actor_ok(headers: &HeaderMap) -> bool {
+    use oxidepm_core::actor::{parse_claim, Claim};
+
+    !headers.contains_key("x-oxd-actor")
+        || single_header(headers, "x-oxd-actor")
+            .is_some_and(|claim| matches!(parse_claim(claim), Claim::Human(_)))
 }
 
 pub fn single_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {

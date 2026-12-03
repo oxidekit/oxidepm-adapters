@@ -148,8 +148,8 @@ impl Web {
             rules,
             self.grant,
             self.hub.clone(),
-            Sources::new(self.state_dir.clone(), config.sources),
-            config.lanes,
+            Sources::new(self.state_dir.clone(), config.sources.clone()),
+            &config,
         );
         let task = tokio::spawn(accept(config.listen, api::router(shared.clone())));
         let mut inner = self.lock();

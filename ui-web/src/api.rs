@@ -12,7 +12,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{
-    HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ORIGIN, VARY, WWW_AUTHENTICATE,
+    HeaderMap, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ORIGIN, VARY, WWW_AUTHENTICATE,
 };
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -22,23 +22,26 @@ use axum::{Extension, Router};
 use futures::{SinkExt, StreamExt};
 use oxidepm_adapter_proto::messages::Grant;
 use oxidepm_adapter_proto::HostLevel;
+use oxidepm_adapter_sdk::RequestOptions;
 use oxidepm_core::{AppSpec, Runtime, Selector};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::sync::{watch, Semaphore};
 
 use crate::agents::{AgentData, Hold};
-use crate::config::LanesConfig;
-use crate::confirm::Confirmations;
+use crate::audit::Audit;
+use crate::config::{Config, LanesConfig};
+use crate::confirm::{Confirmations, Generation};
 use crate::daemon::{Daemon, Fail, Limiter};
 use crate::guard::{self, Refusal, Rules, WS_PROTOCOL};
 use crate::hub::Hub;
-use crate::inbox_audit::Audit;
 use crate::items::Items;
 use crate::lanes::Document;
 use crate::questions::Inbox;
 use crate::sources::{Source, SourceFile, SourceResponse, Sources, Unavailable};
 
+#[path = "controls.rs"]
+mod controls;
 mod inbox;
 
 /// The adapter's name, as an app lists it under `adapters`.
@@ -86,6 +89,14 @@ impl ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, message)
     }
 
+    fn coded(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: Some(code.into()),
+            message: message.into(),
+        }
+    }
+
     fn from_fail(fail: Fail) -> ApiError {
         match fail {
             Fail::Gone => ApiError::new(
@@ -131,10 +142,10 @@ pub fn status_of_code(code: &str) -> StatusCode {
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
+impl ApiError {
+    fn response_with_data(self, data: Value) -> Response {
         let body =
-            json!({ "success": false, "data": null, "error": self.message, "code": self.code });
+            json!({ "success": false, "data": data, "error": self.message, "code": self.code });
         let mut response = (self.status, axum::Json(body)).into_response();
         if self.status == StatusCode::TOO_MANY_REQUESTS {
             response
@@ -142,6 +153,12 @@ impl IntoResponse for ApiError {
                 .insert("retry-after", HeaderValue::from_static("1"));
         }
         response
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        self.response_with_data(Value::Null)
     }
 }
 
@@ -162,7 +179,9 @@ pub struct Shared {
     pub daemon: Arc<dyn Daemon>,
     key: watch::Sender<String>,
     confirmations: Mutex<Confirmations>,
-    inbox_audit: Arc<Audit>,
+    audit: Arc<Audit>,
+    controls: bool,
+    control_plans: Mutex<controls::Plans>,
     pub rules: Rules,
     pub grant: Grant,
     pub hub: Hub,
@@ -184,15 +203,17 @@ impl Shared {
         grant: Grant,
         hub: Hub,
         sources: Sources,
-        lanes_config: LanesConfig,
+        config: &Config,
     ) -> Arc<Shared> {
         let limiter = Arc::new(Limiter::standard());
-        let inbox_audit = Arc::new(Audit::new(sources.clone(), daemon.clone(), limiter.clone()));
+        let audit = Arc::new(Audit::new(sources.clone(), daemon.clone(), limiter.clone()));
         Arc::new(Shared {
             daemon,
             key: watch::channel(key).0,
             confirmations: Mutex::new(Confirmations::default()),
-            inbox_audit,
+            audit,
+            controls: config.controls,
+            control_plans: Mutex::new(controls::Plans::default()),
             rules,
             grant,
             hub,
@@ -200,7 +221,7 @@ impl Shared {
             status: tokio::sync::Mutex::new(None),
             status_snapshot: tokio::sync::Mutex::new(None),
             sources,
-            lanes_config,
+            lanes_config: config.lanes,
             source_scan: Arc::new(tokio::sync::Mutex::new(())),
             ws_slots: Arc::new(Semaphore::new(MAX_WS)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
@@ -211,11 +232,26 @@ impl Shared {
     pub fn set_key(&self, key: String) {
         let mut confirmations = self.confirmations.lock().unwrap_or_else(|p| p.into_inner());
         confirmations.rotate();
+        self.control_plans
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.key.send_replace(key);
+    }
+
+    /// Observe the key and its confirmation generation together.
+    fn write_generation(&self, headers: &HeaderMap) -> Result<Generation, Refusal> {
+        let confirmations = self.confirmations.lock().unwrap_or_else(|p| p.into_inner());
+        guard::check_write(&self.rules, headers, &self.key.borrow())?;
+        Ok(confirmations.generation())
     }
 
     /// Ask the daemon, within this adapter's own rate.
     async fn ask(&self, request: Value) -> Result<Value, ApiError> {
+        self.ask_with(request, RequestOptions::default()).await
+    }
+
+    async fn ask_with(&self, request: Value, options: RequestOptions) -> Result<Value, ApiError> {
         if !self.limiter.take() {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -224,7 +260,7 @@ impl Shared {
         }
         let response = self
             .daemon
-            .call(request)
+            .call_with(request, options)
             .await
             .map_err(ApiError::from_fail)?;
         if response["type"] == "error" {
@@ -340,7 +376,7 @@ impl Shared {
 // ---------------------------------------------------------------------------------------------
 
 pub fn router(shared: Arc<Shared>) -> Router {
-    Router::new()
+    let mut app = Router::new()
         .route(
             "/",
             get(|| async {
@@ -380,8 +416,11 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/processes/:selector/logs", get(logs))
         .route("/api/save", post(save))
         .route("/api/resurrect", post(resurrect))
-        .route("/ws", get(websocket))
-        .fallback(not_found)
+        .route("/ws", get(websocket));
+    if shared.controls {
+        app = app.merge(controls::routes());
+    }
+    app.fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(shared.clone(), guard_layer))
         .with_state(shared)
@@ -433,6 +472,7 @@ async fn guard_layer(State(sh): State<Arc<Shared>>, mut request: Request, next: 
         .map(str::to_string);
     let path = request.uri().path().to_string();
     let inbox_route = inbox::route(&request);
+    let control_route = controls::route(&request);
 
     // a preflight carries no key (the browser never sends credentials in it): answer it for the
     // configured origin and for nobody else
@@ -469,6 +509,20 @@ async fn guard_layer(State(sh): State<Arc<Shared>>, mut request: Request, next: 
             }
             Err(failure) => return inbox::refused(&sh, route, failure).await,
         }
+    } else if let Some(action) = control_route {
+        match sh.write_generation(headers) {
+            Ok(generation) => {
+                request.extensions_mut().insert(generation);
+            }
+            Err(refusal) => {
+                return controls::refuse_before_body(
+                    &sh,
+                    action,
+                    inbox::Failure::from_guard(refusal),
+                )
+                .await;
+            }
+        }
     } else {
         let mut key = sh.key.subscribe();
         let decision = guard::check(
@@ -499,13 +553,17 @@ async fn guard_layer(State(sh): State<Arc<Shared>>, mut request: Request, next: 
         if let Some(route) = inbox_route {
             return inbox::refused(&sh, route, inbox::BUSY).await;
         }
+        if let Some(action) = control_route {
+            return controls::refuse_before_body(&sh, action, inbox::BUSY).await;
+        }
         return refused(StatusCode::SERVICE_UNAVAILABLE, "too many requests at once");
     };
     let mut response = match tokio::time::timeout(REQUEST_LIMIT, next.run(request)).await {
         Ok(response) => response,
-        Err(_) => match inbox_route {
-            Some(route) => inbox::refused(&sh, route, inbox::TIMEOUT).await,
-            None => refused(StatusCode::GATEWAY_TIMEOUT, "the request took too long"),
+        Err(_) => match (inbox_route, control_route) {
+            (Some(route), _) => inbox::refused(&sh, route, inbox::TIMEOUT).await,
+            (_, Some(action)) => controls::refuse_before_body(&sh, action, inbox::TIMEOUT).await,
+            _ => refused(StatusCode::GATEWAY_TIMEOUT, "the request took too long"),
         },
     };
     if let Some(o) = origin.filter(|o| sh.rules.is_configured_origin(o)) {
@@ -1060,7 +1118,7 @@ mod tests {
             grant(level),
             Hub::new(),
             Sources::new(std::path::PathBuf::new(), Default::default()),
-            LanesConfig::default(),
+            &Config::default(),
         ))
     }
 
@@ -1153,7 +1211,7 @@ mod tests {
             grant(HostLevel::Lifecycle),
             Hub::new(),
             Sources::new(state.path().to_path_buf(), Default::default()),
-            LanesConfig::default(),
+            &Config::default(),
         ));
         for path in ["/", "/assets/app.js", "/assets/app.css"] {
             let request = HttpRequest::builder()
@@ -1654,7 +1712,7 @@ mod tests {
             grant(HostLevel::Lifecycle),
             Hub::new(),
             Sources::new(std::path::PathBuf::new(), Default::default()),
-            LanesConfig::default(),
+            &Config::default(),
         );
         let router = router(shared.clone());
         shared.set_key("another-key-another-key-another".to_string());
