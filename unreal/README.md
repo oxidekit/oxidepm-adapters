@@ -154,7 +154,7 @@ defaults to 3500 seconds. `--budget SECS` accepts 0 to 3600 and caps work at 350
 time for shutdown and the reply. A zero budget reserves a run without starting a phase.
 A phase that reaches its time limit is recorded as `phase_timeout`. Resume to retry it.
 A failed phase stops the run. Exit code 0 covers success and a resumable pause. Exit code 1
-indicates a failed phase and 2 indicates a refused request. Check `paused` and `next_phase`
+indicates a failed phase or a partial validation. Exit code 2 indicates a refused request. Check `paused` and `next_phase`
 in the JSON result to see whether to resume. A dry run prints each planned argument list without
 creating files. A new run preview uses `COMMIT8` in the archive path because Git runs only during
 the actual build.
@@ -166,7 +166,7 @@ is used. Run state is in the adapter's private `unreal/packages` state directory
 command reads it while a phase is running.
 
 A successful package phase writes `package-manifest.json` beside the archived output. It records
-the schema and version, package ID, commit and dirty flag captured at the start of the run,
+the schema and version, package ID, project path, commit and dirty flag captured at the start of the run,
 engine version, variant, platform, configuration, phase arguments, completion times and exit
 codes, and the flag table row and warnings. Times are Unix milliseconds. The verb writes the
 manifest once and prints an evidence snippet with the manifest path and SHA-256 checksum for
@@ -214,6 +214,62 @@ blocked restore reports `ok: false` and `fail_kind: restore_blocked`, even if UA
 Compare the reported paths and checksums. If the backup matches the original checksum,
 save any edits you want to keep, copy the backup over the target by hand, and run recovery
 again to verify the target and remove the backup and journal.
+
+### Checking a package
+
+A build that reaches the archive runs `validate` as its final phase, after restoring any
+temporary project config. A failed or partial validation gives the build exit code 1.
+If the work budget runs out during validation, resume the run to finish checking the same
+archive. Use the standalone commands to check an existing archive or verify its files later.
+
+```sh
+oxidepm unreal-package validate Archive --variant sm5-low --project Sample.uproject \
+  --expect-pak SampleGame-Linux.pak --min-pak-kib 1 --shader-marker CUSTOM_SM6_MARKER
+oxidepm unreal-package verify Archive
+```
+
+The archive must be inside the working directory. Validation uses the manifest's variant
+when available and defaults to `normal`. You can repeat `--expect-pak` and `--shader-marker`.
+A dry run inspects the archive without writing either report file. Git is skipped in a dry run.
+
+| Check | What it reports |
+| --- | --- |
+| Archive walk | `archive_walk` reports file counts, including files over 64 GiB. The walk refuses symlinks (`symlink_in_package`), special files (`unsupported_entry`), and more than 200,000 entries (`too_many_entries`). It uses `archive_busy` when another command holds the archive, `archive_read` for a read error and `unusable_name` for path components with a leading dash, newline, or backslash. |
+| Pak files | `paks` counts `.pak`, `.utoc` and `.ucas` files under any `Content/Paks` directory. `no_pak` means there were none. `pak_too_small` means a `.pak` was below the configured minimum, which defaults to 1 KiB. `missing_pak` names an absent exact filename. `incomplete_iostore` names a `.utoc` without a same-stem `.ucas` alongside it. |
+| Shader markers | `shader_markers` reports a clean scan. `sm6_marker` lists the file and marker for up to 20 hits. `shader_read` means a scan failed to read a file. |
+| Freshness | `freshness` compares the newest package file mtime with the current Git commit's committer time. `stale_package` means that mtime was earlier. `commit_mismatch` means the recorded commit differs from the current HEAD. A dirty tree recorded in the manifest produces the `dirty_tree` warning. |
+| Evidence | `checksums` reports a written or matching list. `checksum_read` and `checksum_write` report I/O errors. `checksum_conflict` and `validation_conflict` preserve a differing existing list or report. `manifest_read` reports an unreadable or invalid package manifest. |
+
+The shader check is crude. For `sm5-low`, it looks for `SM6` in filenames regardless of case.
+It also searches the first 64 KiB of `.ushaderbytecode`, `.upipelinecache`, `.ini` and `.json`
+files for the exact bytes `SF_VULKAN_SM6`, `PCD3D_SM6` and `SF_D3D12_SM6`. Custom markers
+use the same byte search for either variant. The check cannot see inside compressed shader
+libraries, past the first 64 KiB, or find an SM6 shader that uses none of the scanned markers.
+
+Freshness uses the `--project` file or the project path and commit in the package manifest.
+Pass `--project` when validating an older manifest without a project path. Missing provenance
+or unavailable Git produces a `SKIP` with a reason. The verdict is `PASS` (exit 0),
+`FAIL` (exit 1), or `PARTIAL PASS` (exit 1) when a check was skipped and none failed.
+The JSON result lists check statuses and codes. Displayed names have control characters
+removed and use at most 200 characters. Large failure lists include an omitted count.
+
+`SHA256SUMS` lists SHA-256 hashes in relative path order. Hashing streams each regular payload
+file from beginning to end. The three archive records at the root, `package-manifest.json`,
+`SHA256SUMS` and `validation.json`, are excluded. The latter stores the verdict and the
+SHA-256 of `SHA256SUMS`, so including it would make the list depend on its own hash.
+The adapter publishes each file once and reuses an identical existing file.
+
+`sha256sum -c SHA256SUMS` can check the hashes from inside the archive. Use
+`oxidepm unreal-package verify Archive` to also check completeness. It reports
+`changed_file`, `missing_file` and `extra_file`, and exits 1 on a difference.
+Keep the archive unchanged while running validation or verification.
+
+Validation prints an evidence snippet for manual attachment to the ledger. Compare its
+checksum to the SHA-256 of the list when checking previously recorded evidence.
+
+```json
+{"kind":"manifest","ref":"Archive/SHA256SUMS","checksum":"<sha256 of SHA256SUMS>"}
+```
 
 ## Standard flags
 
