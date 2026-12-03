@@ -228,6 +228,7 @@ fn audit_counts_distinct_allowed_requests_per_app_in_both_formats() {
                     "evidence_total": 10
                 }],
                 "invalid_audit_rows": 5,
+                "invalid_sent_rows": 0,
                 "omitted_suggestions": 0
             })
         );
@@ -289,4 +290,169 @@ why = "Watch for file changes."
     assert_eq!(shown[0]["evidence_total"], 20);
     assert_eq!(shown[0]["evidence_ids"].as_array().unwrap().len(), 16);
     assert_eq!(shown[15]["app"], "worker-15");
+}
+fn sent_row(sequence: u64, kind: &str, app: u32, first_seen: u64, transition: &str) -> Value {
+    let mut row: Value =
+        serde_json::from_str(include_str!("fixtures/advisor/sent-row.json")).unwrap();
+    row["sequence"] = json!(sequence);
+    row["at"] = json!(first_seen + 2000);
+    row["transition"] = json!(transition);
+    row["item"]["id"] = json!(format!("{kind}:{app}"));
+    row["item"]["kind"] = json!(kind);
+    row["item"]["subject"] = json!(app);
+    row["item"]["evidence_ids"] = json!([format!("event:{sequence}")]);
+    row["item"]["first_seen"] = json!(first_seen);
+    row["item"]["last_seen"] = json!(first_seen + 2000);
+    row
+}
+
+fn record_bundle(row: &Value, created: u64) -> oxidepm_adapter_explainer::Bundle {
+    use oxidepm_adapter_explainer::{Builder, RawItem};
+
+    let record = serde_json::from_value(row.clone()).unwrap();
+    let mut builder = Builder::new();
+    builder.item(RawItem::from_record(&record));
+    builder.build(created)
+}
+
+#[test]
+fn recent_bundle_reads_leave_fresh_state_absent_and_refuse_corruption() {
+    use oxidepm_adapter_explainer::BundleStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    assert!(BundleStore::recent_read_only(&state).unwrap().is_empty());
+    assert!(!state.exists());
+
+    let store = BundleStore::open(&state).unwrap();
+    let bundle_dir = state.join("bundles");
+    assert!(BundleStore::recent_read_only(&state).unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(&bundle_dir).unwrap().count(), 0);
+    let sent = sent_row(1, "crash_loop", 7, NOW - 5000, "NEW");
+    let bundle = record_bundle(&sent, NOW);
+    store.write(&bundle).unwrap();
+    assert_eq!(
+        BundleStore::recent_read_only(&state).unwrap(),
+        vec![bundle.clone()]
+    );
+    let path = bundle_dir.join(format!("{}.json", bundle.bundle_id));
+    std::fs::write(&path, b"damaged bundle").unwrap();
+    assert!(BundleStore::recent_read_only(&state).is_err());
+    std::fs::remove_file(bundle_dir.join("manifest.lock")).unwrap();
+    assert!(BundleStore::recent_read_only(&state).is_err());
+    assert!(!bundle_dir.join("manifest.lock").exists());
+}
+
+#[test]
+fn sent_records_and_bundles_share_new_item_identity_and_use_first_seen() {
+    use oxidepm_adapter_explainer::{advisor::Evidence, BundleStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = BundleStore::open(dir.path()).unwrap();
+    let day = 86_400_000;
+    let first = sent_row(1, "crash_loop", 7, NOW - day, "NEW");
+    let second = sent_row(2, "crash_loop", 7, NOW - 2 * day, "NEW");
+    let third = sent_row(3, "crash_loop", 7, NOW - 7 * day, "NEW");
+    let mut legacy = record_bundle(&third, NOW);
+    legacy.items[0].transition = None;
+    legacy.bundle_id = legacy.compute_id();
+    for bundle in [
+        record_bundle(&first, NOW),
+        record_bundle(&second, NOW),
+        legacy,
+    ] {
+        store.write(&bundle).unwrap();
+    }
+    let kb = KnowledgeBase::compiled().unwrap();
+    let mut evidence = Evidence::at(NOW);
+    evidence.add_retained(dir.path()).unwrap();
+    let mut missing = third.clone();
+    missing.as_object_mut().unwrap().remove("transition");
+    let mut old = sent_row(4, "crash_loop", 7, NOW - 7 * day - 1, "NEW");
+    old["at"] = json!(NOW);
+    let rows = json!({"result": [
+        first, first, missing, old,
+        sent_row(5, "crash_loop", 7, NOW - 3 * day, "WORSENING"),
+        sent_row(6, "crash_loop", 7, NOW - 4 * day, "RESOLVED"),
+        sent_row(7, "crash_loop", 7, NOW - 5 * day, "UNKNOWN"),
+        sent_row(8, "crash_loop", 8, NOW - day, "NEW"),
+        sent_row(9, "crash_loop", 7, NOW + 1, "NEW")
+    ]});
+    evidence.add_sent(&rows.to_string()).unwrap();
+    assert_eq!(
+        serde_json::to_value(evidence.recommend(&kb)).unwrap()["suggestions"],
+        json!([])
+    );
+    evidence.add_sent(&json!([third]).to_string()).unwrap();
+    assert_eq!(
+        serde_json::to_value(evidence.recommend(&kb)).unwrap()["suggestions"],
+        json!([{
+            "advice_id": "repeated-crash-loops", "adapter": "notifier", "app": "app:7",
+            "count": 3, "threshold": 3, "window_days": 7,
+            "why": "Send recurring crash-loop alerts to a chat channel.",
+            "docs": "https://oxidepm.com/docs/adapters/notifier",
+            "evidence_total": 3, "evidence_ids": ["event:1", "event:2", "event:3"]
+        }])
+    );
+}
+
+#[test]
+fn sent_threshold_needs_one_valid_reference_and_disk_is_host_wide() {
+    use oxidepm_adapter_explainer::advisor::Evidence;
+
+    let mut evidence = Evidence::at(NOW);
+    let unsupported: Vec<_> = (1..=5)
+        .map(|seq| {
+            let mut row = sent_row(seq, "unhealthy", 7, NOW - seq * 2500, "NEW");
+            row["item"]["evidence_ids"] = json!(["not a token"]);
+            row
+        })
+        .collect();
+    evidence.add_sent(&json!(unsupported).to_string()).unwrap();
+    let kb = KnowledgeBase::compiled().unwrap();
+    assert_eq!(
+        serde_json::to_value(evidence.recommend(&kb)).unwrap()["suggestions"],
+        json!([])
+    );
+
+    let healthy_ref = sent_row(5, "unhealthy", 7, NOW - 5 * 2500, "NEW");
+    evidence
+        .add_sent(&json!([healthy_ref]).to_string())
+        .unwrap();
+    let mut disks: Vec<_> = (1..=2)
+        .map(|seq| sent_row(seq, "disk", 7, NOW - seq * 5000, "NEW"))
+        .collect();
+    for (row, mount) in disks.iter_mut().zip(["/mnt/work a", "/mnt/work b"]) {
+        row["item"]["subject"] = json!(mount);
+        row["item"]["id"] = json!(format!("disk:{mount}"));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = oxidepm_adapter_explainer::BundleStore::open(dir.path()).unwrap();
+    store.write(&record_bundle(&disks[0], NOW)).unwrap();
+    evidence.add_retained(dir.path()).unwrap();
+    evidence.add_sent(&json!(disks).to_string()).unwrap();
+    let report = serde_json::to_value(evidence.recommend(&kb)).unwrap();
+    assert_eq!(report["suggestions"].as_array().unwrap().len(), 1);
+    assert_eq!(report["suggestions"][0]["count"], 5);
+    assert_eq!(report["suggestions"][0]["evidence_ids"], json!(["event:5"]));
+
+    let disk_kb = KnowledgeBase::parse(
+        r#"
+[[rules]]
+id = "disk-pattern"
+pattern = "disk_floor_repeat"
+threshold = 2
+window_days = 7
+adapter = "notifier"
+why = "Disk floor alerts keep recurring."
+"#,
+    )
+    .unwrap();
+    let report = serde_json::to_value(evidence.recommend(&disk_kb)).unwrap();
+    assert_eq!(report["suggestions"][0]["count"], 2);
+    assert_eq!(
+        report["suggestions"][0]["evidence_ids"],
+        json!(["event:1", "event:2"])
+    );
+    assert!(report["suggestions"][0].get("app").is_none());
 }

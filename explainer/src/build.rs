@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use oxidepm_adapter_sentinel::delta::{self, Feedback, Reading, Subject};
 use oxidepm_adapter_sentinel::store::Record;
+use serde::{de::DeserializeOwned, Deserialize};
 use sha2::{Digest, Sha256};
 
 use crate::model::{
@@ -11,6 +12,21 @@ use crate::model::{
     MAX_BUNDLE_BYTES, MAX_ENUM, MAX_EVIDENCE_IDS, MAX_FACTS, MAX_HISTORY, MAX_ITEMS, MAX_KEY,
     MAX_TOKEN, SCHEMA_VERSION,
 };
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SentInput<T> {
+    Relayed { result: Vec<T> },
+    Direct(Vec<T>),
+}
+
+/// Read the result of the Sentinel sent command or its extracted array.
+pub fn sent_records<T: DeserializeOwned>(input: &str) -> Result<Vec<T>, serde_json::Error> {
+    let records = match serde_json::from_str(input)? {
+        SentInput::Relayed { result } | SentInput::Direct(result) => result,
+    };
+    Ok(records)
+}
 
 /// Input for one item. Strings here may be hostile; the builder reduces each to a token.
 #[derive(Clone, Debug)]

@@ -1,12 +1,11 @@
 //! Bundle files under `<state>/bundles/` with a checksum manifest.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -53,11 +52,70 @@ impl BundleStore {
             fs::create_dir_all(&dir)?;
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         }
-        let meta = fs::symlink_metadata(&dir)?;
+        Self::check_dir(&dir)?;
+        Ok(Self { dir })
+    }
+
+    fn check_dir(dir: &Path) -> Result<(), Error> {
+        let meta = fs::symlink_metadata(dir)?;
         if !meta.is_dir() || meta.permissions().mode() & 0o022 != 0 {
             return Err(invalid("bundle directory is not private"));
         }
-        Ok(Self { dir })
+        Ok(())
+    }
+
+    /// Read the retained snapshot newest first, without creating a directory or lock.
+    pub fn recent_read_only(state: &Path) -> Result<Vec<Bundle>, Error> {
+        let dir = state.join("bundles");
+        match Self::check_dir(&dir) {
+            Ok(()) => {}
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new())
+            }
+            Err(error) => return Err(error),
+        }
+        let store = Self { dir };
+        let lock_path = store.dir.join(LOCK);
+        let _lock = match Lock::shared_existing(&lock_path)? {
+            Some(lock) => lock,
+            None if fs::read_dir(&store.dir)?.next().is_none() => return Ok(Vec::new()),
+            // A writer may have started since the first lookup.
+            None => Lock::shared_existing(&lock_path)?
+                .ok_or_else(|| invalid("bundle manifest lock is missing"))?,
+        };
+        let Some(manifest) = store.read_manifest()? else {
+            for entry in fs::read_dir(&store.dir)? {
+                if entry?.file_name() != LOCK {
+                    return Err(invalid("bundle manifest is missing"));
+                }
+            }
+            return Ok(Vec::new());
+        };
+        // Writers keep the manifest ordered by creation time and id.
+        if !manifest
+            .entries
+            .windows(2)
+            .all(|pair| (pair[0].created, &pair[0].id) < (pair[1].created, &pair[1].id))
+        {
+            return Err(invalid("bundle manifest entries are out of order"));
+        }
+        let mut ids = BTreeSet::new();
+        if !manifest.entries.iter().all(|entry| ids.insert(&entry.id)) {
+            return Err(invalid("bundle manifest contains duplicate ids"));
+        }
+        manifest
+            .entries
+            .iter()
+            .rev()
+            .take(MAX_KEPT)
+            .map(|entry| {
+                let bundle = store.read_entry(entry)?;
+                if bundle.created != entry.created {
+                    return Err(invalid("bundle creation time does not match the manifest"));
+                }
+                Ok(bundle)
+            })
+            .collect()
     }
 
     /// Validate and write a bundle, then record its checksum. Old bundles beyond the
@@ -247,37 +305,28 @@ impl BundleStore {
     }
 
     fn manifest(&self) -> Result<Manifest, Error> {
-        match self.get(MANIFEST, MAX_MANIFEST_BYTES) {
-            Ok(bytes) => {
-                let manifest: Manifest = serde_json::from_slice(&bytes)
-                    .map_err(|_| invalid("manifest is not valid JSON for the schema"))?;
-                if manifest
-                    .entries
-                    .iter()
-                    .any(|entry| !is_bundle_id(&entry.id))
-                {
-                    return Err(invalid("manifest contains an invalid bundle id"));
-                }
-                Ok(manifest)
-            }
-            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                Ok(Manifest::default())
-            }
-            Err(err) => Err(err),
+        Ok(self.read_manifest()?.unwrap_or_default())
+    }
+
+    fn read_manifest(&self) -> Result<Option<Manifest>, Error> {
+        let Some(bytes) = read_capped(&self.dir.join(MANIFEST), MAX_MANIFEST_BYTES)? else {
+            return Ok(None);
+        };
+        let manifest: Manifest = serde_json::from_slice(&bytes)
+            .map_err(|_| invalid("manifest is not valid JSON for the schema"))?;
+        if manifest
+            .entries
+            .iter()
+            .any(|entry| !is_bundle_id(&entry.id))
+        {
+            return Err(invalid("manifest contains an invalid bundle id"));
         }
+        Ok(Some(manifest))
     }
 
     fn get(&self, name: &str, cap: u64) -> Result<Vec<u8>, Error> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(self.dir.join(name))?;
-        let mut bytes = Vec::new();
-        file.take(cap + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > cap {
-            return Err(invalid("file is over its size cap"));
-        }
-        Ok(bytes)
+        read_capped(&self.dir.join(name), cap)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound).into())
     }
 
     fn put(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {

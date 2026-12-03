@@ -6,12 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_explainer::{
     build_request, bundle_token, explain, is_bundle_id, is_explanation_id, is_sentinel_item_id,
-    Budget, Builder, Bundle, BundleStore, ChatClient, Config, ConfigError, Endpoint, Error,
-    Explanation, ExplanationStore, Machine, Outcome, RawItem, ScriptedProvider, Severity,
+    sent_records, Budget, Builder, Bundle, BundleStore, ChatClient, Config, ConfigError, Endpoint,
+    Error, Explanation, ExplanationStore, Machine, Outcome, RawItem, ScriptedProvider, Severity,
     SkipReason, Stats, DEFAULT_ENDPOINT,
 };
 use oxidepm_adapter_sentinel::delta::{Feedback, Item};
-use oxidepm_adapter_sentinel::store::Record;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -265,13 +264,6 @@ fn sentinel_items(input: &str) -> Result<(Vec<SentinelItem>, Option<Machine>), R
     })
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SentInput {
-    Relayed { result: Vec<Record> },
-    Direct(Vec<Record>),
-}
-
 fn parse<T: DeserializeOwned>(input: &str, message: &str) -> Result<T, Refusal> {
     serde_json::from_str(input).map_err(|_| Refusal::usage(message))
 }
@@ -374,9 +366,8 @@ fn prepare_daily(
     let (items, machine) = sentinel_items(items)?;
     let sent = match sent {
         None => Vec::new(),
-        Some(input) => match parse(input, "expected a JSON list of sent sentinel records")? {
-            SentInput::Relayed { result } | SentInput::Direct(result) => result,
-        },
+        Some(input) => sent_records(input)
+            .map_err(|_| Refusal::usage("expected a JSON list of sent sentinel records"))?,
     };
     let digest = Digest::new(&items, &sent, machine.clone(), now, since);
     let reply = Reply {

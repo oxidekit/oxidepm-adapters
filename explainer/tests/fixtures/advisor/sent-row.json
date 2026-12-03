@@ -1,0 +1,20 @@
+{
+  "sequence": 1,
+  "at": 1767743991000,
+  "recipients": [],
+  "disposition": "would_publish",
+  "transition": "NEW",
+  "item": {
+    "id": "crash_loop:7",
+    "kind": "crash_loop",
+    "subject": 7,
+    "label": "web",
+    "severity": "critical",
+    "value": 3,
+    "evidence_ids": ["event:1"],
+    "first_seen": 1767743990000,
+    "last_seen": 1767743991000,
+    "detail": "extra private text",
+    "future_field": {"message": "unknown field"}
+  }
+}

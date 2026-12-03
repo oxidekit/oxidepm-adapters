@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
+use oxidepm_adapter_sentinel::delta::{Key, Subject};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{EvidenceId, KnowledgeBase, Pattern, Suggestion};
-use crate::model::{token_ok, MAX_TOKEN};
+use crate::build::{bundle_token, sent_records};
+use crate::model::{is_sentinel_item_id, token_ok, Error, Transition, MAX_TOKEN};
+use crate::BundleStore;
 // Input is passed as argv, so its encoded JSON also has to fit through the daemon relay.
 pub const MAX_INPUT_BYTES: usize = 100 * 1024;
 const MAX_SUGGESTIONS: usize = 16;
@@ -16,12 +20,15 @@ pub struct Evidence {
     now: u64,
     audit: BTreeMap<(String, u64), (i128, bool)>,
     invalid_audit_rows: usize,
+    sent: BTreeMap<(String, u64), Option<SentEvent>>,
+    invalid_sent_rows: usize,
 }
 
 #[derive(Serialize)]
 pub struct Advice<'a> {
     suggestions: Vec<Suggestion<'a>>,
     invalid_audit_rows: usize,
+    invalid_sent_rows: usize,
     omitted_suggestions: usize,
 }
 
@@ -31,6 +38,8 @@ impl Evidence {
             now: now_ms,
             audit: BTreeMap::new(),
             invalid_audit_rows: 0,
+            sent: BTreeMap::new(),
+            invalid_sent_rows: 0,
         }
     }
 
@@ -101,6 +110,7 @@ impl Evidence {
         let mut advice = Advice {
             suggestions: Vec::new(),
             invalid_audit_rows: self.invalid_audit_rows,
+            invalid_sent_rows: self.invalid_sent_rows,
             omitted_suggestions: 0,
         };
         let mut rules: Vec<_> = kb.rules().iter().collect();
@@ -116,6 +126,17 @@ impl Evidence {
                         let group = groups.entry(Some(app)).or_default();
                         group.events += 1;
                         group.evidence.insert(EvidenceId(format!("audit:{seq}")));
+                    }
+                }
+            } else {
+                for ((_, first_seen), event) in &self.sent {
+                    let Some(event) = event else {
+                        continue;
+                    };
+                    if *first_seen >= oldest && event.group.pattern == rule.0.pattern {
+                        let group = groups.entry(event.group.app.as_deref()).or_default();
+                        group.events += 1;
+                        group.evidence.extend(event.evidence.iter().cloned());
                     }
                 }
             }
@@ -211,4 +232,129 @@ fn audit_time(text: &str) -> Option<(i128, bool)> {
         i128::from(seconds) * 1_000_000_000 + i128::from(time.nanosecond),
         subnanosecond,
     ))
+}
+
+#[derive(Deserialize)]
+struct SentRow {
+    transition: Option<String>,
+    item: Option<SentItem>,
+}
+
+#[derive(Deserialize)]
+struct SentItem {
+    id: String,
+    #[serde(flatten)]
+    key: Key,
+    first_seen: u64,
+    #[serde(default)]
+    evidence_ids: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SentGroup {
+    pattern: Pattern,
+    app: Option<String>,
+}
+
+struct SentEvent {
+    group: SentGroup,
+    evidence: BTreeSet<EvidenceId>,
+}
+
+impl Pattern {
+    fn from_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "crash_loop" => Some(Self::CrashLoopRepeat),
+            "unhealthy" => Some(Self::UnhealthyRepeat),
+            "disk" => Some(Self::DiskFloorRepeat),
+            _ => None,
+        }
+    }
+}
+
+impl Evidence {
+    pub fn add_sent(&mut self, input: &str) -> Result<(), &'static str> {
+        if input.len() > MAX_INPUT_BYTES {
+            return Err("advice accepts at most 100 KiB of input");
+        }
+        let rows: Vec<Value> =
+            sent_records(input).map_err(|_| "expected a JSON list of sent sentinel records")?;
+        for row in rows {
+            let Ok(row) = serde_json::from_value::<SentRow>(row) else {
+                self.invalid_sent_rows += 1;
+                continue;
+            };
+            if row.transition.as_deref() != Some("NEW") {
+                continue;
+            }
+            let Some(item) = row.item else {
+                self.invalid_sent_rows += 1;
+                continue;
+            };
+            let Some(pattern) = Pattern::from_kind(&item.key.kind) else {
+                continue;
+            };
+            let app = match &item.key.subject {
+                Subject::App(id) if pattern != Pattern::DiskFloorRepeat => {
+                    Some(format!("app:{id}"))
+                }
+                Subject::Host(_) if pattern == Pattern::DiskFloorRepeat => None,
+                _ => {
+                    self.invalid_sent_rows += 1;
+                    continue;
+                }
+            };
+            if !is_sentinel_item_id(&item.id) || item.id != item.key.id() {
+                self.invalid_sent_rows += 1;
+                continue;
+            }
+            self.new_item(
+                (bundle_token(&item.id), item.first_seen),
+                SentGroup { pattern, app },
+                &item.evidence_ids,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn add_retained(&mut self, state: &Path) -> Result<(), Error> {
+        let bundles = BundleStore::recent_read_only(state)?;
+        for item in bundles.into_iter().flat_map(|bundle| bundle.items) {
+            if item.transition != Some(Transition::New) {
+                continue;
+            }
+            let Some(pattern) = Pattern::from_kind(&item.kind) else {
+                continue;
+            };
+            let app = (pattern != Pattern::DiskFloorRepeat).then_some(item.app);
+            self.new_item(
+                (bundle_token(&item.id), item.first_seen),
+                SentGroup { pattern, app },
+                &item.evidence_ids,
+            );
+        }
+        Ok(())
+    }
+
+    fn new_item(&mut self, identity: (String, u64), group: SentGroup, ids: &[String]) {
+        if identity.1 > self.now {
+            return;
+        }
+        let event = self.sent.entry(identity).or_insert_with(|| {
+            Some(SentEvent {
+                group: group.clone(),
+                evidence: BTreeSet::new(),
+            })
+        });
+        if let Some(prior) = event {
+            if prior.group == group {
+                prior
+                    .evidence
+                    .extend(ids.iter().filter_map(|id| EvidenceId::parse(id)));
+            } else {
+                // Conflicting classifications of the same occurrence cannot support advice.
+                *event = None;
+            }
+        }
+    }
 }

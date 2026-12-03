@@ -61,7 +61,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// An exclusive advisory lock on a file in the state directory, released on drop.
+/// An advisory lock on a file in the state directory, released on drop.
 pub(crate) struct Lock {
     _file: File,
 }
@@ -79,5 +79,25 @@ impl Lock {
         rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
             .map_err(|err| Error::Io(err.into()))?;
         Ok(Self { _file: file })
+    }
+
+    pub(crate) fn shared_existing(path: &Path) -> Result<Option<Self>, Error> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(crate::model::invalid(
+                "bundle manifest lock is not a regular file",
+            ));
+        }
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockShared)
+            .map_err(|err| Error::Io(err.into()))?;
+        Ok(Some(Self { _file: file }))
     }
 }
