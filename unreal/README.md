@@ -3,12 +3,13 @@
 Run Unreal Engine build tools, commandlets and packaged games under OxidePM, with the standard flags of
 the engine version, a time limit and a JSON result.
 
-The adapter has two parts:
+The adapter provides these interfaces.
 
 - the `unreal` **runtime**: the daemon runs what the adapter describes (it builds first when needed, then
   starts the program). The adapter itself reads no file and starts no process for this.
 - the `unreal` **command**: the adapter runs one engine program in its sandbox, keeps its log, stops it at
   the time limit and prints the result.
+- `unreal-package` builds, cooks and archives a project in resumable phases.
 
 It has been tested against stand-in programs (`tests/fixtures`), not against a real engine install.
 
@@ -126,6 +127,53 @@ command, a caller can check a Guard slot pool before starting the verb. The coun
 oxidepm guard gate --json | jq -e '.result.slots.build.free > 0' >/dev/null &&
   oxidepm unreal ubt --engine /opt/engine-view --project Sample.uproject
 ```
+
+## Packages
+
+Run the command from the project working directory. Give it an absolute engine directory outside
+the working directory. The project file and archive root must stay inside the working directory.
+The defaults are variant `normal`, platform `Linux` and configuration `Development`.
+
+```sh
+oxidepm unreal-package build --engine /opt/engine-view --project Sample.uproject --phase all
+oxidepm unreal-package status "$package_id"
+oxidepm unreal-package build --resume "$package_id"
+oxidepm --dry-run unreal-package build --engine /opt/engine-view --project Sample.uproject
+```
+
+Each phase makes a separate BuildCookRun call. `build` takes care of compilation, `cook` uses
+the build output, and `package` uses the cooked output to stage, pak and archive. Select one
+phase to run it on its own. For example, run `--phase cook` with the engine and project, then
+run `build --resume "$package_id" --phase package` from the same directory. Keep the project and
+its build and cook outputs in place between calls. A resume uses the recorded settings and skips
+completed phases.
+
+`--phase all` runs the phases in order and can pause between calls. Each phase has at most
+3300 seconds, including the heavy slot, engine lock and conflict retries. The invocation budget
+defaults to 3500 seconds. `--budget SECS` accepts 0 to 3600 and caps work at 3500 seconds to leave
+time for shutdown and the reply. A zero budget reserves a run without starting a phase.
+A phase that reaches its time limit is recorded as `phase_timeout`. Resume to retry it.
+A failed phase stops the run. Exit code 0 covers success and a resumable pause. Exit code 1
+indicates a failed phase and 2 indicates a refused request. Check `paused` and `next_phase`
+in the JSON result to see whether to resume. A dry run prints each planned argument list without
+creating files. A new run preview uses `COMMIT8` in the archive path because Git runs only during
+the actual build.
+
+By default archives go in `.oxidepm/unreal/archives/YYYYMMDD-HHMMSS-COMMIT8`. Override the
+root with `--archive-root DIR`. The name uses UTC and the first eight digits of the commit hash,
+or `nogit` outside a Git repository. If the name is already taken, the next available UTC second
+is used. Run state is in the adapter's private `unreal/packages` state directory. The status
+command reads it while a phase is running.
+
+A successful package phase writes `package-manifest.json` beside the archived output. It records
+the schema and version, package ID, commit and dirty flag captured at the start of the run,
+engine version, variant, platform, configuration, phase arguments, completion times and exit
+codes, and the flag table row and warnings. Times are Unix milliseconds. The verb writes the
+manifest once and prints an evidence snippet with the manifest path and SHA-256 checksum for
+manual attachment to the ledger.
+
+The BuildCookRun skip flags in `src/flags.json` still need verification against a real engine.
+Daemon integration tests use a fake engine. A real package is an owner step.
 
 ## Standard flags
 
