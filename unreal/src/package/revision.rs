@@ -31,14 +31,11 @@ fn git(project_dir: &Path, args: &[&str]) -> Result<Output, Refused> {
         .map_err(|error| Refused(format!("cannot run Git: {error}")))
 }
 
-pub fn read(project: &Path) -> Result<(String, bool), Refused> {
-    let dir = project
-        .parent()
-        .expect("an absolute project file has a parent");
+fn head(dir: &Path) -> Result<Option<String>, Refused> {
     let head = git(dir, &["rev-parse", "HEAD"])?;
     if !head.status.success() {
         if head.stderr.starts_with(b"fatal: not a git repository") {
-            return Ok(("nogit".to_owned(), false));
+            return Ok(None);
         }
         return Err(git_error("read the Git revision", &head));
     }
@@ -46,11 +43,41 @@ pub fn read(project: &Path) -> Result<(String, bool), Refused> {
     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Refused("Git returned an invalid revision".into()));
     }
+    Ok(Some(commit.to_owned()))
+}
+
+pub fn timestamp(dir: &Path) -> Result<Option<(String, i64)>, Refused> {
+    let Some(commit) = head(dir)? else {
+        return Ok(None);
+    };
+    let log = git(dir, &["log", "-1", "--format=%ct"])?;
+    if !log.status.success() {
+        return Err(git_error("read the Git commit time", &log));
+    }
+    let time = std::str::from_utf8(&log.stdout)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .ok_or_else(|| Refused("Git returned an invalid commit time".into()))?;
+    if head(dir)?.as_ref() != Some(&commit) {
+        return Err(Refused(
+            "Git HEAD changed while checking package freshness".into(),
+        ));
+    }
+    Ok(Some((commit, time)))
+}
+
+pub fn read(project: &Path) -> Result<(String, bool), Refused> {
+    let dir = project
+        .parent()
+        .expect("an absolute project file has a parent");
+    let Some(commit) = head(dir)? else {
+        return Ok(("nogit".into(), false));
+    };
     let status = git(dir, &["status", "--porcelain"])?;
     if !status.status.success() {
         return Err(git_error("read the Git worktree status", &status));
     }
-    Ok((commit.to_owned(), !status.stdout.is_empty()))
+    Ok((commit, !status.stdout.is_empty()))
 }
 
 fn git_error(action: &str, output: &Output) -> Refused {

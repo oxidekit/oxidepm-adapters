@@ -17,11 +17,11 @@ use crate::flags::PackageFlags;
 use crate::gate::FailKind;
 use crate::swap;
 
-const DIR_FLAGS: OFlags = OFlags::RDONLY
+pub(crate) const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
-const READ_FLAGS: OFlags = OFlags::RDONLY
+pub(crate) const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK)
     .union(OFlags::CLOEXEC);
@@ -31,8 +31,8 @@ const CREATE_FLAGS: OFlags = OFlags::WRONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 const STATE_SCHEMA: &str = "unreal-package-state";
-const MANIFEST_SCHEMA: &str = "unreal-package";
-const VERSION: u32 = 1;
+pub(crate) const MANIFEST_SCHEMA: &str = "unreal-package";
+pub(crate) const VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 1024 * 1024;
 pub const MANIFEST: &str = "package-manifest.json";
 
@@ -191,6 +191,7 @@ impl State {
             "version": VERSION,
             "id": self.id,
             "commit": recipe.commit,
+            "project": recipe.project,
             "dirty": recipe.dirty,
             "engine_version": recipe.engine_version,
             "variant": recipe.variant,
@@ -279,12 +280,17 @@ impl Store {
     }
 }
 
-pub(crate) fn read(dir: &File, name: &str, private: bool) -> io::Result<Vec<u8>> {
+pub(crate) fn open_read(dir: &File, name: &str, private: bool) -> io::Result<File> {
     let file: File = at::openat(dir, name, READ_FLAGS, Mode::empty())?.into();
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 || (private && meta.permissions().mode() & 0o077 != 0) {
         return Err(io::Error::other("invalid package record file"));
     }
+    Ok(file)
+}
+
+pub(crate) fn read(dir: &File, name: &str, private: bool) -> io::Result<Vec<u8>> {
+    let file = open_read(dir, name, private)?;
     let mut bytes = Vec::new();
     file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
@@ -307,6 +313,33 @@ pub(crate) fn publish(
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(io::Error::other("package record is too large"));
     }
+    publish_file(dir, name, mode, replace, |file| file.write_all(&bytes))?;
+    Ok(bytes)
+}
+
+pub(crate) fn publish_json_once(dir: &File, name: &str, value: &impl Serialize) -> io::Result<()> {
+    match publish(dir, name, value, 0o644, false) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let mut expected = serde_json::to_vec_pretty(value)?;
+            expected.push(b'\n');
+            if read(dir, name, false)? == expected {
+                Ok(())
+            } else {
+                Err(io::Error::other("existing validation report differs"))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn publish_file(
+    dir: &File,
+    name: &str,
+    mode: u32,
+    replace: bool,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let temp_name = format!(".{name}.{}.tmp", nonce()?);
     let mut file: File = at::openat(
         dir,
@@ -316,7 +349,7 @@ pub(crate) fn publish(
     )?
     .into();
     let result = (|| {
-        file.write_all(&bytes)?;
+        fill(&mut file)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
         if replace {
@@ -329,8 +362,7 @@ pub(crate) fn publish(
     if result.is_err() {
         let _ = at::unlinkat(dir, temp_name.as_str(), AtFlags::empty());
     }
-    result?;
-    Ok(bytes)
+    result
 }
 
 pub fn nonce() -> io::Result<String> {

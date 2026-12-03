@@ -3,6 +3,7 @@
 //! Two parts: the `unreal` runtime (the daemon runs what this program describes) and the
 //! `unreal` verb (this program runs one engine program in a sandbox and reports the result).
 
+mod checksum;
 mod flags;
 mod gate;
 mod mutex;
@@ -12,6 +13,7 @@ mod run;
 mod runtime;
 mod service;
 mod swap;
+mod validate;
 
 use oxidepm_adapter_sdk::Exit;
 

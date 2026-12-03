@@ -1,7 +1,7 @@
 //! Build, cook and archive a project in separately resumable phases.
 
 pub(crate) mod record;
-mod revision;
+pub(crate) mod revision;
 
 use std::fs;
 use std::io;
@@ -18,7 +18,7 @@ use crate::flags::{self, Kind};
 use crate::gate::{self, FailKind, GateOpts};
 use crate::mutex::EngineLock;
 use crate::run::{self, Refused, Request};
-use crate::swap;
+use crate::{swap, validate};
 
 use record::{Evidence, Name, Phase, Recipe, State, Status, Store};
 
@@ -27,6 +27,9 @@ const USAGE: &str =
        [--archive-root DIR] [--phase build|cook|package|all] [--budget SECS]
        [--resume ID] [--platform P] [--config C]
        [--low-config FILE] [--swap-target Config/DefaultEngine.ini]
+       unreal-package validate ARCHIVE_DIR [--variant normal|sm5-low] [--project FILE]
+         [--expect-pak NAME]... [--min-pak-kib N] [--shader-marker TEXT]...
+       unreal-package verify ARCHIVE_DIR
        unreal-package status ID
        unreal-package recover
 ";
@@ -37,7 +40,7 @@ const VERB_LIMIT_SECS: u64 = 3600;
 const BUDGET_LIMIT_SECS: u64 = 3500;
 const PHASE_LIMIT: Duration = Duration::from_secs(3300);
 
-fn check_variant(name: &str) -> Result<(), Refused> {
+pub(crate) fn check_variant(name: &str) -> Result<(), Refused> {
     match name {
         "normal" | "sm5-low" => Ok(()),
         _ => Err(Refused(format!(
@@ -331,7 +334,7 @@ fn check_engine(cwd: &Path, engine: &Path) -> Result<PathBuf, Refused> {
     Ok(engine)
 }
 
-fn check_project(cwd: &Path, project: &Path) -> Result<PathBuf, Refused> {
+pub(crate) fn check_project(cwd: &Path, project: &Path) -> Result<PathBuf, Refused> {
     let project = run::inside(cwd, project, "project")?;
     let project = project.canonicalize().map_err(io_error("project"))?;
     if !project.starts_with(cwd) {
@@ -896,6 +899,13 @@ fn dispatch(
                 exit_code: 0,
                 result: Some(json!({ "usage": USAGE })),
             })
+        }
+        [verb, archive, args @ ..] if matches!(verb.as_str(), "validate" | "verify") => {
+            let limit = validate::Limit {
+                stop,
+                deadline: start + Duration::from_secs(BUDGET_LIMIT_SECS),
+            };
+            validate::invoke(&cwd, verb, archive, args, call.dry_run, limit, out)
         }
         [verb, id] if verb == "status" => make_runner(0).status(id),
         [verb] if verb == "recover" => {
