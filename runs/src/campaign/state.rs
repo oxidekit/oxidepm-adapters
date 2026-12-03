@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::files::{check_private_dir, invalid, open_private, private_dir};
+use crate::files::{check_private_dir, invalid, open_private, private_dir, replace_private};
 use crate::record::now_ms;
 use crate::skeleton::valid_campaign;
 use crate::spec::MAX_BYTES;
@@ -235,14 +235,7 @@ impl CampaignFiles {
 
     fn write(&self, filename: &str, bytes: &[u8]) -> io::Result<()> {
         self.check()?;
-        let dir = File::open(&self.dir)?;
-        let mut file = tempfile::Builder::new()
-            .prefix(&format!(".{filename}-"))
-            .tempfile_in(&self.dir)?;
-        file.write_all(bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(self.dir.join(filename))?;
-        dir.sync_all()
+        replace_private(&self.dir.join(filename), |file| file.write_all(bytes))
     }
 }
 

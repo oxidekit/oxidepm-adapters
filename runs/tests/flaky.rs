@@ -123,12 +123,11 @@ fn labels_consistent_failures_and_regressions_between_scans() {
 #[test]
 fn a_known_failure_stops_being_excused_after_expiry() {
     let project = Project::new();
-    let today = std::process::Command::new("date")
-        .args(["-u", "+%F"])
-        .output()
-        .unwrap();
-    assert!(today.status.success());
-    let today = std::str::from_utf8(&today.stdout).unwrap().trim();
+    let tomorrow = chrono::Utc::now()
+        .date_naive()
+        .succ_opt()
+        .unwrap()
+        .to_string();
     let entry = |expires| {
         project.call(&[
             "known",
@@ -141,7 +140,7 @@ fn a_known_failure_stops_being_excused_after_expiry() {
             expires,
         ])
     };
-    assert_eq!(entry(today).exit_code, 0);
+    assert_eq!(entry(&tomorrow).exit_code, 0);
     let excused = project.scan("fixture", "3", FLUCTUATES);
     assert_eq!(result(&excused, "sample")["verdict"], "excused");
     assert_eq!(excused.exit_code, 0);

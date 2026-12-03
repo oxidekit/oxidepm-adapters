@@ -67,3 +67,24 @@ pub fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     result
 }
+
+/// Replace a private file atomically and sync its directory.
+pub(crate) fn replace_private(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("missing parent directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("missing filename"))?;
+    let dir = File::open(parent)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!(".{}-", name.to_string_lossy()))
+        .tempfile_in(parent)?;
+    write(file.as_file_mut())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    dir.sync_all()
+}

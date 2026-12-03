@@ -8,6 +8,7 @@ description = "OxidePM adapter: run work under caps and keep an append-only run 
 
 [dependencies]
 async-trait = { workspace = true }
+chrono = { workspace = true }
 libc = "0.2"
 oxidepm-adapter-proto = { workspace = true }
 oxidepm-adapter-sdk = { path = "../sdk" }
