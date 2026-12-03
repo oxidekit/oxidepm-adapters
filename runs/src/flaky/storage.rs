@@ -260,7 +260,7 @@ impl History {
             if end == len {
                 let mut last = [0_u8; 1];
                 file.read_exact_at(&mut last, end - 1)?;
-                if last != [b'\n'] {
+                if last[0] != b'\n' {
                     break;
                 }
             }
