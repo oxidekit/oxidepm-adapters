@@ -170,6 +170,17 @@ pub fn package_id(id: &str) -> bool {
     crate::package::check_id(id).is_ok()
 }
 
+pub fn stamped_id(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix)
+        .and_then(|text| text.split_once('-'))
+        .is_some_and(|(time, nonce)| {
+            time.parse::<u64>().is_ok()
+                && time.bytes().all(|byte| byte.is_ascii_digit())
+                && nonce.len() == 6
+                && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 pub fn needed(dir: &File) -> io::Result<bool> {
     match at::statat(dir, NEEDED, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => Ok(true),

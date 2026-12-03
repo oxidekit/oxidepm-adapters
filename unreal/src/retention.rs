@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult};
 use oxidepm_adapter_proto::Limits;
-use oxidepm_adapter_runs_kit::approval::HostCall;
+use oxidepm_adapter_runs_kit::actor::require_human;
+use oxidepm_adapter_runs_kit::approval::{Gate, HostCall};
+use oxidepm_adapter_runs_kit::plan::Plan;
 use oxidepm_adapter_sdk::Output;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,16 +25,21 @@ use archives::{Root, Snapshot};
 
 const USAGE: &str = "usage: unreal-package retain plan --archive-root DIR [--keep-last N]
        unreal-package retain list --archive-root DIR
+       unreal-package retain request PLAN_ID
 ";
+const KIND: &str = "unreal.retention";
+const MAX_AGE_MS: i64 = 30 * 60 * 1000;
 const DEFAULT_KEEP: usize = 3;
 // Leave room for the protocol envelope and the fields outside the plan.
 const MAX_PLAN_BYTES: usize = Limits::PROTOCOL_1.max_line - 4096;
 const OUTPUT_CHUNK_BYTES: usize = 32 * 1024;
+const STALE: &str = "plan is stale, make a new one";
 
 enum Command<'a> {
     Help,
     Plan(&'a str, usize),
     List(&'a str),
+    Request(&'a str),
 }
 
 impl<'a> Command<'a> {
@@ -56,6 +63,7 @@ impl<'a> Command<'a> {
             [verb, flag, root] if verb == "list" && flag == "--archive-root" => {
                 Ok(Self::List(root))
             }
+            [verb, id] if verb == "request" => Ok(Self::Request(id)),
             _ => Err(Failure::input(USAGE)),
         }
     }
@@ -81,6 +89,13 @@ impl Failure {
             message: message.into(),
         }
     }
+
+    fn stale() -> Self {
+        Self {
+            code: 3,
+            message: STALE.into(),
+        }
+    }
 }
 
 impl From<io::Error> for Failure {
@@ -102,6 +117,28 @@ struct RetentionPlan {
     snapshot: Snapshot,
 }
 
+impl RetentionPlan {
+    fn fresh(&self) -> bool {
+        Utc::now()
+            .timestamp_millis()
+            .checked_sub(self.created_ms)
+            .is_some_and(|age| (0..=MAX_AGE_MS).contains(&age))
+    }
+
+    fn binding(&self, fields: Value) -> io::Result<Plan> {
+        Plan::new(
+            KIND,
+            format!(
+                "retention {} ({} folders, {:.2} GiB)",
+                self.id,
+                self.snapshot.candidates.len(),
+                total_bytes(&self.snapshot)? as f64 / 1024f64.powi(3)
+            ),
+            fields,
+        )
+    }
+}
+
 struct Store(File);
 
 impl Store {
@@ -118,12 +155,29 @@ impl Store {
         record::publish(&self.0, &Self::filename(id), fields, 0o600, false)?;
         Ok(())
     }
+
+    fn load(&self, id: &str) -> Result<(RetentionPlan, Value), Failure> {
+        let load = || -> io::Result<_> {
+            if !archives::stamped_id(id, "ret-") {
+                return Err(io::Error::other("invalid retention plan ID"));
+            }
+            let bytes = record::read(&self.0, &Self::filename(id), true)?;
+            let fields: Value = serde_json::from_slice(&bytes)?;
+            check_reply_size(&fields)?;
+            let plan: RetentionPlan = serde_json::from_value(fields.clone())?;
+            if plan.id != id || !(1..=100).contains(&plan.keep_last) || !plan.fresh() {
+                return Err(io::Error::other(STALE));
+            }
+            Ok((plan, fields))
+        };
+        load().map_err(|_| Failure::stale())
+    }
 }
 
 struct Retention<'a> {
     cwd: PathBuf,
     state: &'a Path,
-    dry_run: bool,
+    gate: Gate<'a>,
     limit: Limit<'a>,
     out: &'a Output,
 }
@@ -135,6 +189,14 @@ impl Retention<'_> {
         }
         Root::open(&self.cwd, Path::new(path))
             .map_err(|error| Failure::input(format!("archive root: {error}")))
+    }
+
+    fn live_human(&self) -> Result<(), Failure> {
+        require_human(self.gate.actor).map_err(Failure::input)?;
+        if self.gate.dry_run {
+            return Err(Failure::input("dry run, no changes made"));
+        }
+        Ok(())
     }
 
     fn snapshot(&self, path: &str, keep_last: usize) -> Result<(PathBuf, Snapshot), Failure> {
@@ -205,15 +267,33 @@ impl Retention<'_> {
         }
     }
 
+    fn request(&self, id: &str) -> Result<Value, Failure> {
+        self.live_human()?;
+        let store = Store::open(self.state, false).map_err(|_| Failure::stale())?;
+        let (plan, fields) = store.load(id)?;
+        let binding = plan.binding(fields)?;
+        let approval = self.gate.request(
+            &binding,
+            "Delete the package archives in the retention plan",
+        )?;
+        let id = approval["id"]
+            .as_str()
+            .expect("approval gate verifies the ID");
+        self.out
+            .stdout(format!("approval {id}\noxidepm approvals approve {id}\n"));
+        Ok(json!({"ok": true, "approval": approval}))
+    }
+
     fn dispatch(&self, command: Command<'_>) -> Result<InvokeResult, Failure> {
         let value = match command {
             Command::Help => {
                 self.out.stdout(USAGE);
                 json!({"usage": USAGE})
             }
-            Command::Plan(root, count) if self.dry_run => self.list(root, count)?,
+            Command::Plan(root, count) if self.gate.dry_run => self.list(root, count)?,
             Command::Plan(root, count) => self.preview(root, count)?,
             Command::List(root) => self.list(root, DEFAULT_KEEP)?,
+            Command::Request(id) => self.request(id)?,
         };
         Ok(InvokeResult {
             exit_code: 0,
@@ -246,7 +326,7 @@ pub fn invoke(
     args: &[String],
     call: &InvokeParams,
     state: &Path,
-    _host: &dyn HostCall,
+    host: &dyn HostCall,
     out: &Output,
     stop: &AtomicBool,
 ) -> InvokeResult {
@@ -256,7 +336,12 @@ pub fn invoke(
         let retention = Retention {
             cwd,
             state,
-            dry_run: call.dry_run,
+            gate: Gate {
+                adapter: "unreal",
+                actor: &call.actor,
+                host,
+                dry_run: call.dry_run,
+            },
             limit: Limit {
                 stop,
                 deadline: Instant::now() + Duration::from_secs(3500),
