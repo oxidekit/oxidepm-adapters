@@ -3,7 +3,8 @@
 mod archives;
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -14,18 +15,21 @@ use oxidepm_adapter_proto::Limits;
 use oxidepm_adapter_runs_kit::actor::require_human;
 use oxidepm_adapter_runs_kit::approval::{Gate, HostCall};
 use oxidepm_adapter_runs_kit::plan::Plan;
+use oxidepm_adapter_runs_kit::safe_rm::{remove_tree, RemoveReport};
 use oxidepm_adapter_sdk::Output;
+use rustix::fs::{self as at, AtFlags, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::package::record;
 use crate::validate::Limit;
 
-use archives::{Root, Snapshot};
+use archives::{Candidate, Root, Snapshot};
 
 const USAGE: &str = "usage: unreal-package retain plan --archive-root DIR [--keep-last N]
        unreal-package retain list --archive-root DIR
        unreal-package retain request PLAN_ID
+       unreal-package retain apply PLAN_ID --approval ID
 ";
 const KIND: &str = "unreal.retention";
 const MAX_AGE_MS: i64 = 30 * 60 * 1000;
@@ -40,6 +44,7 @@ enum Command<'a> {
     Plan(&'a str, usize),
     List(&'a str),
     Request(&'a str),
+    Apply(&'a str, &'a str),
 }
 
 impl<'a> Command<'a> {
@@ -64,6 +69,10 @@ impl<'a> Command<'a> {
                 Ok(Self::List(root))
             }
             [verb, id] if verb == "request" => Ok(Self::Request(id)),
+            [verb] | [verb, _, _] if verb == "apply" => Err(Failure::stale()),
+            [verb, id, flag, approval] if verb == "apply" && flag == "--approval" => {
+                Ok(Self::Apply(id, approval))
+            }
             _ => Err(Failure::input(USAGE)),
         }
     }
@@ -172,6 +181,69 @@ impl Store {
         };
         load().map_err(|_| Failure::stale())
     }
+
+    fn open_log(&self) -> io::Result<File> {
+        let file: File = at::openat(
+            &self.0,
+            "log.jsonl",
+            OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::CREATE
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?
+        .into();
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other(
+                "retention log must be a private regular file",
+            ));
+        }
+        Ok(file)
+    }
+
+    fn finish(&self, id: &str, log: &mut File, result: &ApplyResult) -> io::Result<()> {
+        let mut line = serde_json::to_vec(result)?;
+        line.push(b'\n');
+        at::flock(&*log, FlockOperation::LockExclusive)?;
+        log.write_all(&line)?;
+        log.sync_all()?;
+        self.0.sync_all()?;
+        if result.ok {
+            at::unlinkat(&self.0, Self::filename(id), AtFlags::empty())?;
+            self.0.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct Deleted<'a> {
+    name: &'a str,
+    files: u64,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct Skipped<'a> {
+    name: &'a str,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct ApplyResult<'a> {
+    ok: bool,
+    plan_id: &'a str,
+    archive_root: &'a Path,
+    approval_id: &'a str,
+    approved_by: &'a str,
+    applied_ms: i64,
+    deleted: Vec<Deleted<'a>>,
+    skipped: Vec<Skipped<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 struct Retention<'a> {
@@ -284,6 +356,125 @@ impl Retention<'_> {
         Ok(json!({"ok": true, "approval": approval}))
     }
 
+    fn apply(&self, id: &str, approval_id: &str) -> Result<InvokeResult, Failure> {
+        self.live_human()?;
+        let store = Store::open(self.state, false).map_err(|_| Failure::stale())?;
+        let (plan, fields) = store.load(id)?;
+        let root = Root::open(&self.cwd, &plan.archive_root).map_err(|_| Failure::stale())?;
+        root.lock(true)?;
+        let current =
+            archives::scan(&root, plan.keep_last, self.limit).map_err(|_| Failure::stale())?;
+        if current != plan.snapshot || !plan.fresh() {
+            return Err(Failure::stale());
+        }
+        root.check_identity(&self.cwd)
+            .map_err(|_| Failure::stale())?;
+        let binding = plan.binding(fields)?;
+        self.limit.poll()?;
+        let approval = self.gate.consume(&binding, approval_id)?;
+        let mut log = store.open_log()?;
+        let mut result = ApplyResult {
+            ok: true,
+            plan_id: id,
+            archive_root: &root.path,
+            approval_id: &approval.id,
+            approved_by: &approval.decider,
+            applied_ms: Utc::now().timestamp_millis(),
+            deleted: Vec::new(),
+            skipped: Vec::new(),
+            error: None,
+        };
+        let mut candidates = current.candidates.iter();
+        for candidate in candidates.by_ref() {
+            match self.delete(&root, candidate, &current.newest) {
+                Ok(Some(report)) => result.deleted.push(Deleted {
+                    name: &candidate.name,
+                    files: report.files,
+                    bytes: report.bytes,
+                }),
+                Ok(None) => result.skipped.push(Skipped {
+                    name: &candidate.name,
+                    reason: "archive vanished",
+                }),
+                Err(error) => {
+                    result.error = Some(format!(
+                        "could not finish deleting {}: {error}",
+                        candidate.name
+                    ));
+                    result.skipped.push(Skipped {
+                        name: &candidate.name,
+                        reason: "removal did not complete",
+                    });
+                    break;
+                }
+            }
+        }
+        result.skipped.extend(candidates.map(|candidate| Skipped {
+            name: &candidate.name,
+            reason: "removal stopped after an error",
+        }));
+        result.ok = result.skipped.is_empty();
+        if let Err(error) = store.finish(id, &mut log, &result) {
+            let detail = format!("could not finish recording retention: {error}");
+            let message = result.error.get_or_insert_with(String::new);
+            if !message.is_empty() {
+                message.push_str("\n");
+            }
+            message.push_str(&detail);
+            result.ok = false;
+        }
+        let mut output = String::new();
+        for entry in &result.deleted {
+            output.push_str(&format!(
+                "deleted {}: {} bytes, {} files\n",
+                entry.name, entry.bytes, entry.files
+            ));
+        }
+        for entry in &result.skipped {
+            output.push_str(&format!("skipped {}: {}\n", entry.name, entry.reason));
+        }
+        self.out.stdout(output);
+        if let Some(error) = &result.error {
+            self.out.stderr(format!("unreal-package: {error}\n"));
+        }
+        Ok(InvokeResult {
+            exit_code: i32::from(!result.ok),
+            result: Some(json!(result)),
+        })
+    }
+
+    fn delete(
+        &self,
+        root: &Root,
+        candidate: &Candidate,
+        newest: &[String],
+    ) -> io::Result<Option<RemoveReport>> {
+        self.limit.poll()?;
+        root.check_identity(&self.cwd)?;
+        let archive = match root.archive(&candidate.name) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // Use the same directory lock as package validation.
+        at::flock(&archive, FlockOperation::NonBlockingLockExclusive)?;
+        let protection = archives::verify_candidate(root, &archive, candidate, newest, self.limit);
+        let current = match root.archive(&candidate.name) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        protection?;
+        if archives::Identity::of(&current)? != candidate.identity {
+            return Err(io::Error::other("archive directory changed"));
+        }
+        match remove_tree(&root.path.join(&candidate.name), &root.path) {
+            Ok(report) => Ok(Some(report)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn dispatch(&self, command: Command<'_>) -> Result<InvokeResult, Failure> {
         let value = match command {
             Command::Help => {
@@ -294,6 +485,7 @@ impl Retention<'_> {
             Command::Plan(root, count) => self.preview(root, count)?,
             Command::List(root) => self.list(root, DEFAULT_KEEP)?,
             Command::Request(id) => self.request(id)?,
+            Command::Apply(id, approval) => return self.apply(id, approval),
         };
         Ok(InvokeResult {
             exit_code: 0,

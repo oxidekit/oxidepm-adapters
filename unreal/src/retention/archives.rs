@@ -411,3 +411,32 @@ pub fn scan(root: &Root, keep_last: usize, limit: Limit<'_>) -> io::Result<Snaps
     }
     Ok(snapshot)
 }
+
+pub fn verify_candidate(
+    root: &Root,
+    dir: &File,
+    candidate: &Candidate,
+    newest: &[String],
+    limit: Limit<'_>,
+) -> io::Result<()> {
+    if Identity::of(dir)? != candidate.identity {
+        return Err(io::Error::other("archive directory changed"));
+    }
+    let (_, manifest_sha256) = read_manifest(dir)?;
+    if manifest_sha256 != candidate.manifest_sha256 {
+        return Err(io::Error::other("package manifest changed"));
+    }
+    // The archives that put this candidate outside the newest set must still be newer.
+    for name in newest {
+        limit.poll()?;
+        let newer = root.archive(name)?;
+        let (manifest, _) = read_manifest(&newer)?;
+        if (manifest.created_ms, name) <= (candidate.created_ms, &candidate.name) {
+            return Err(io::Error::other("newest archives changed"));
+        }
+    }
+    if root.keep_names()?.contains(&candidate.name) || needed(dir)? {
+        return Err(io::Error::other("archive is protected"));
+    }
+    Ok(())
+}
