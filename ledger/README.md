@@ -450,8 +450,11 @@ See [the morning report script](../examples/ledger/morning-report.sh) for
 an example that refreshes the files and prints the report. Run it from the
 bound artifact root with the Ledger state directory, ledger name, artifact
 root name and a private questions JSON file. It counts manifest rows created
-in the last 24 hours, files currently in quarantine, and mismatches in a
-complete verification run.
+in the last 24 hours, files currently in quarantine, and mismatches across
+the verification pages checked during the run. The script follows each
+advancing verification cursor, up to 100 pages. If verification fails,
+returns no usable cursor before completion, or reaches the page limit
+without completing, the refresh stops and keeps the previous feed files.
 
 ## Exports
 
