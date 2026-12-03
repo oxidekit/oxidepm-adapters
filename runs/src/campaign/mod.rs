@@ -28,7 +28,7 @@ use crate::STOPPING;
 use self::state::{Campaign, CampaignFiles, RowState, RowStatus, Status};
 
 const USAGE: &str =
-    "usage: runs-campaign start SPEC [--budget SECS] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--rerun-interrupted] | stop NAME | status NAME";
+    "usage: runs-campaign start SPEC [--budget SECS] [--only AREA[,AREA]] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--only AREA[,AREA]] [--rerun-interrupted] | stop NAME | status NAME";
 const ROW_VERB: &str = "campaign-row";
 const CAMPAIGN_VERB: &str = "runs-campaign";
 const DEFAULT_BUDGET: u64 = 3000;
@@ -37,6 +37,7 @@ struct Options<'a> {
     action: &'a str,
     budget: u64,
     rerun_interrupted: bool,
+    only: Option<&'a str>,
 }
 
 impl<'a> Options<'a> {
@@ -48,6 +49,7 @@ impl<'a> Options<'a> {
             action,
             budget: DEFAULT_BUDGET,
             rerun_interrupted: false,
+            only: None,
         };
         let mut flags = flags.iter();
         let mut budget_set = false;
@@ -62,6 +64,11 @@ impl<'a> Options<'a> {
                         .filter(|n| (1..=MAX_ROW_SECS).contains(n))
                         .ok_or_else(|| usage("--budget must be 1 to 3300 seconds"))?;
                     budget_set = true;
+                }
+                "--only"
+                    if matches!(action.as_str(), "start" | "resume") && options.only.is_none() =>
+                {
+                    options.only = Some(flags.next().ok_or_else(|| usage(USAGE))?);
                 }
                 "--rerun-interrupted" if action == "resume" && !options.rerun_interrupted => {
                     options.rerun_interrupted = true;
@@ -95,10 +102,11 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
 
     if action == "start" {
         let (spec, bytes) = Spec::load(arg, &cwd)?;
+        let areas = selected_areas(&spec, options.only)?;
         if call.dry_run {
-            return plan(&spec, &cwd, budget);
+            return plan(&spec, &cwd, budget, areas.as_ref());
         }
-        check_programs(&spec, &cwd)?;
+        check_programs(&spec, &cwd, areas.as_ref())?;
         let store = Store::open(state_dir)?;
         let files = CampaignFiles::new(store.dir(), &spec.name)?;
         let _lock = step_lock(&store, &spec.name)?;
@@ -126,7 +134,8 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
                     return Ok(refused(interrupted_reason(row)));
                 }
             }
-            return plan(&spec, &cwd, budget);
+            let areas = selected_areas(&spec, options.only)?;
+            return plan(&spec, &cwd, budget, areas.as_ref());
         }
         let store = Store::open(state_dir)?;
         let _lock = step_lock(&store, arg)?;
@@ -278,17 +287,40 @@ fn row_program(row: &Row, cwd: &Path) -> io::Result<PathBuf> {
     resolve(&row.argv[0], cwd).map_err(|error| usage(&format!("row {}: {error}", row.id)))
 }
 
-fn check_programs(spec: &Spec, cwd: &Path) -> io::Result<()> {
-    for row in &spec.rows {
+fn selected_areas<'a>(spec: &Spec, only: Option<&'a str>) -> io::Result<Option<BTreeSet<&'a str>>> {
+    let Some(only) = only else { return Ok(None) };
+    let declared = spec.areas.as_deref().unwrap_or_default();
+    let selected: BTreeSet<_> = only.split(',').collect();
+    for area in &selected {
+        if area.is_empty() || !declared.iter().any(|declared| declared == area) {
+            return Err(usage(&format!("area {area:?} is not declared in the spec")));
+        }
+    }
+    if !spec
+        .rows
+        .iter()
+        .any(|row| area_selected(row, Some(&selected)))
+    {
+        return Err(usage("no rows are assigned to the selected areas"));
+    }
+    Ok(Some(selected))
+}
+
+fn area_selected(row: &Row, areas: Option<&BTreeSet<&str>>) -> bool {
+    areas.is_none_or(|areas| row.area.as_deref().is_some_and(|area| areas.contains(area)))
+}
+
+fn check_programs(spec: &Spec, cwd: &Path, areas: Option<&BTreeSet<&str>>) -> io::Result<()> {
+    for row in spec.rows.iter().filter(|row| area_selected(row, areas)) {
         row_program(row, cwd)?;
     }
     Ok(())
 }
 
-fn plan(spec: &Spec, cwd: &Path, budget: u64) -> io::Result<Reply> {
+fn plan(spec: &Spec, cwd: &Path, budget: u64, areas: Option<&BTreeSet<&str>>) -> io::Result<Reply> {
     let mut rows = Vec::with_capacity(spec.rows.len());
     let mut text = format!("campaign {} dry run, budget {budget} seconds\n", spec.name);
-    for row in &spec.rows {
+    for row in spec.rows.iter().filter(|row| area_selected(row, areas)) {
         let program = row_program(row, cwd)?;
         let dir = row.work_dir(cwd)?;
         text.push_str(&format!("{} ({}s) {program:?}\n", row.id, row.timeout_secs));
@@ -492,6 +524,7 @@ fn advance(
     clock: Instant,
     options: &Options,
 ) -> io::Result<Reply> {
+    let areas = selected_areas(spec, options.only)?;
     recover_running_row(store, files, spec, cwd, campaign)?;
     if campaign.status.is_final() {
         let evidence = (campaign.status == Status::Passed)
@@ -512,6 +545,18 @@ fn advance(
         for row in &mut campaign.rows {
             if row.status == RowStatus::Interrupted {
                 *row = RowState::new(&row.id);
+            }
+        }
+        files.save(campaign)?;
+    }
+    if let Some(areas) = &areas {
+        for (state, row) in campaign.rows.iter_mut().zip(&spec.rows) {
+            if matches!(state.status, RowStatus::Pending | RowStatus::Skipped) {
+                state.status = if area_selected(row, Some(areas)) {
+                    RowStatus::Pending
+                } else {
+                    RowStatus::Skipped
+                };
             }
         }
         files.save(campaign)?;
@@ -814,6 +859,7 @@ fn publish_summary(store: &Store, campaign: &Campaign, spec: &Spec) -> io::Resul
     let rows: Vec<_> = campaign
         .rows
         .iter()
+        .filter(|row| row.status != RowStatus::Skipped)
         .map(|row| {
             row.summary
                 .clone()
@@ -822,8 +868,9 @@ fn publish_summary(store: &Store, campaign: &Campaign, spec: &Spec) -> io::Resul
         .collect::<io::Result<_>>()?;
     let last = campaign
         .rows
-        .last()
-        .ok_or_else(|| invalid("campaign has no rows"))?;
+        .iter()
+        .rfind(|row| row.summary.is_some())
+        .ok_or_else(|| invalid("campaign has no completed rows"))?;
     let run_id = last
         .run_id
         .clone()

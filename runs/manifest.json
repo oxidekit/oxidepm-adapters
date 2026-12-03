@@ -39,7 +39,7 @@
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 3600,
-        "args_summary": "start SPEC [--budget SECS] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--rerun-interrupted] | stop NAME | status NAME"
+        "args_summary": "start SPEC [--budget SECS] [--only AREA[,AREA]] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--only AREA[,AREA]] [--rerun-interrupted] | stop NAME | status NAME"
       }
     ]
   },
