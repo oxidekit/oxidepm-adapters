@@ -27,13 +27,13 @@
       },
       {
         "name": "unreal-package",
-        "summary": "Build and check an Unreal package, or verify an existing archive.",
+        "summary": "Build, check and retain Unreal package archives.",
         "tier": "dangerous",
         "mode": "relayed",
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 3600,
-        "args_summary": "build [OPTIONS] | validate ARCHIVE_DIR [OPTIONS] | verify ARCHIVE_DIR | status ID | recover"
+        "args_summary": "build [OPTIONS] | validate ARCHIVE_DIR [OPTIONS] | verify ARCHIVE_DIR | status ID | recover | retain"
       }
     ]
   },

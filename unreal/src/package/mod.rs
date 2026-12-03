@@ -32,6 +32,7 @@ const USAGE: &str =
        unreal-package verify ARCHIVE_DIR
        unreal-package status ID
        unreal-package recover
+       unreal-package retain --help
 ";
 const WORK: &str = ".oxidepm/unreal";
 const DEFAULT_ARCHIVE_ROOT: &str = ".oxidepm/unreal/archives";
@@ -296,7 +297,7 @@ fn build_setting(name: &str, value: &str) -> Result<String, Refused> {
     Ok(value.to_owned())
 }
 
-fn check_id(id: &str) -> Result<(), Refused> {
+pub(crate) fn check_id(id: &str) -> Result<(), Refused> {
     let valid = id
         .strip_prefix("pkg-")
         .and_then(|s| s.split_once('-'))

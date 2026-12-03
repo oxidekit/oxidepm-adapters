@@ -9,6 +9,7 @@ mod gate;
 mod mutex;
 mod package;
 mod result;
+mod retention;
 mod run;
 mod runtime;
 mod service;
@@ -20,8 +21,8 @@ use oxidepm_adapter_sdk::Exit;
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if let Exit::Refused(why) =
-        oxidepm_adapter_sdk::run("unreal", env!("CARGO_PKG_VERSION"), |init| {
-            service::Adapter::new(init.paths.state.clone().into())
+        oxidepm_adapter_sdk::run_with_host("unreal", env!("CARGO_PKG_VERSION"), |init, host| {
+            service::Adapter::new(init.paths.state.clone().into(), host)
         })
         .await
     {

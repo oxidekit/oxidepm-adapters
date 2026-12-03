@@ -10,22 +10,23 @@ use oxidepm_adapter_proto::messages::{
     EventParams, InvokeParams, InvokeResult, PlanParams, PlanResult, PrepareParams, PrepareResult,
 };
 use oxidepm_adapter_proto::ErrorObject;
-use oxidepm_adapter_sdk::{Output, RuntimeProvider, Service};
+use oxidepm_adapter_sdk::{Host, Output, RuntimeProvider, Service};
 use serde_json::json;
 
 use crate::flags::Kind;
 use crate::gate::{self, FailKind, GateOpts, GatedResult};
-use crate::package;
 use crate::run::{self, Request};
 use crate::runtime::Unreal;
+use crate::{package, retention};
 
 pub struct Adapter {
     state: PathBuf,
+    host: Host,
 }
 
 impl Adapter {
-    pub fn new(state: PathBuf) -> Self {
-        Self { state }
+    pub fn new(state: PathBuf, host: Host) -> Self {
+        Self { state, host }
     }
 }
 
@@ -242,7 +243,12 @@ impl Service for Adapter {
         let progress = out.clone();
         let mut blocking = tokio::task::spawn_blocking(move || {
             if package {
-                package::invoke(&call, &self.state, &out, &STOPPING)
+                match call.argv.as_slice() {
+                    [verb, args @ ..] if verb == "retain" => {
+                        retention::invoke(args, &call, &self.state, &self.host, &out, &STOPPING)
+                    }
+                    _ => package::invoke(&call, &self.state, &out, &STOPPING),
+                }
             } else {
                 invoke_blocking(call, &self.state, &out)
             }
