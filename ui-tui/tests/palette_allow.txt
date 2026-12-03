@@ -1,0 +1,1 @@
+# Each exception is one line: theme pair reason (include the measured contrast ratio).
