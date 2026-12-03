@@ -1,7 +1,7 @@
 //! Campaign specifications and their validation.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -69,7 +69,15 @@ fn invalid(message: impl Into<String>) -> io::Error {
 impl Spec {
     pub fn load(path: &str, cwd: &Path) -> io::Result<(Self, Vec<u8>)> {
         let cwd = cwd.canonicalize()?;
-        let path = inside(path, &cwd).map_err(|e| invalid(format!("spec path: {e}")))?;
+        let file = Self::open(path, &cwd)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        let spec = Self::parse(&bytes, &cwd)?;
+        Ok((spec, bytes))
+    }
+
+    pub(crate) fn open(path: &str, cwd: &Path) -> io::Result<File> {
+        let path = inside(path, cwd).map_err(|e| invalid(format!("spec path: {e}")))?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -77,10 +85,7 @@ impl Spec {
         if !file.metadata()?.is_file() {
             return Err(invalid("the spec must be a regular file"));
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-        let spec = Self::parse(&bytes, &cwd)?;
-        Ok((spec, bytes))
+        Ok(file)
     }
 
     pub fn parse(bytes: &[u8], cwd: &Path) -> io::Result<Self> {

@@ -28,7 +28,7 @@ use crate::STOPPING;
 use self::state::{Campaign, CampaignFiles, RowStatus, Status};
 
 const USAGE: &str =
-    "usage: runs-campaign start SPEC [--budget SECS] | step NAME [--budget SECS] | status NAME";
+    "usage: runs-campaign start SPEC [--budget SECS] | step NAME [--budget SECS] | resume NAME [--budget SECS] | status NAME";
 const ROW_VERB: &str = "campaign-row";
 const CAMPAIGN_VERB: &str = "runs-campaign";
 const DEFAULT_BUDGET: u64 = 3000;
@@ -38,7 +38,7 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
     let (action, arg, budget) = match call.argv.as_slice() {
         [action, arg] => (action.as_str(), arg, DEFAULT_BUDGET),
         [action, arg, flag, value]
-            if matches!(action.as_str(), "start" | "step") && flag == "--budget" =>
+            if matches!(action.as_str(), "start" | "step" | "resume") && flag == "--budget" =>
         {
             let budget = value
                 .parse::<u64>()
@@ -56,7 +56,7 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
         let files = CampaignFiles::new(&state_dir.join("runs"), arg)?;
         return reply(&files.read()?, None, true);
     }
-    if !matches!(action, "start" | "step") {
+    if !matches!(action, "start" | "step" | "resume") {
         return Err(usage(USAGE));
     }
     let cwd = PathBuf::from(&call.cwd);
@@ -80,21 +80,98 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
             campaign_scope(&spec, &cwd),
             spec.rows.iter().map(|row| row.id.as_str()),
         );
+        campaign.spec_path = Some(arg.clone());
+        campaign.cwd = Some(cwd.clone());
         files.create(&campaign, &bytes)?;
         advance(&store, &files, &spec, &cwd, &mut campaign, clock, budget)
     } else {
         let files = CampaignFiles::new(&state_dir.join("runs"), arg)?;
+        let resume = action == "resume";
         if call.dry_run {
             let campaign = files.read()?;
-            let spec = saved_spec(&files, &campaign, &cwd)?;
+            let spec = match spec_for_call(&files, &campaign, &cwd, resume)? {
+                Ok(spec) => spec,
+                Err(reason) => return Ok(refused(reason)),
+            };
             return plan(&spec, &cwd, budget);
         }
         let store = Store::open(state_dir)?;
         let _lock = step_lock(&store, arg)?;
         let mut campaign = files.read()?;
-        let spec = saved_spec(&files, &campaign, &cwd)?;
+        let spec = match spec_for_call(&files, &campaign, &cwd, resume)? {
+            Ok(spec) => spec,
+            Err(reason) => return Ok(refused(reason)),
+        };
         advance(&store, &files, &spec, &cwd, &mut campaign, clock, budget)
     }
+}
+
+fn refused(reason: String) -> Reply {
+    Reply {
+        text: format!("{reason}\n"),
+        exit_code: 3,
+        data: json!({"error": reason}),
+    }
+}
+
+fn spec_for_call(
+    files: &CampaignFiles,
+    campaign: &Campaign,
+    cwd: &Path,
+    resume: bool,
+) -> io::Result<Result<Spec, String>> {
+    if resume && campaign.status.is_final() {
+        let status = json!(campaign.status);
+        return Ok(Err(format!(
+            "campaign {} is {} and cannot be resumed",
+            campaign.name,
+            status.as_str().unwrap()
+        )));
+    }
+    if campaign.cwd.as_deref().is_some_and(|saved| saved != cwd) {
+        let message = "campaign scope differs from the saved state";
+        return if resume {
+            Ok(Err(message.into()))
+        } else {
+            Err(usage(message))
+        };
+    }
+    let bytes = files.read_spec(campaign)?;
+    if resume {
+        let Some(path) = &campaign.spec_path else {
+            return Ok(Err(
+                "campaign has no original spec path; use step with the saved spec".into(),
+            ));
+        };
+        let sha = (|| {
+            let mut hash = Sha256::new();
+            io::copy(&mut Spec::open(path, cwd)?, &mut hash)?;
+            Ok::<_, io::Error>(format!("{:x}", hash.finalize()))
+        })();
+        match sha {
+            Ok(sha) if sha != campaign.spec_sha256 => {
+                return Ok(Err(format!(
+                    "scope changed: the spec file differs from the one the campaign started with (old {}, new {}); start a new campaign name to run a different list",
+                    &campaign.spec_sha256[..8],
+                    &sha[..8]
+                )));
+            }
+            Err(error) => {
+                return Ok(Err(format!(
+                    "scope changed: cannot read the original spec file ({error})"
+                )));
+            }
+            _ => {}
+        }
+    }
+    let spec = match saved_spec(&bytes, campaign, cwd) {
+        Ok(spec) => spec,
+        Err(error) if resume && error.kind() == io::ErrorKind::InvalidInput => {
+            return Ok(Err(error.to_string()));
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Ok(spec))
 }
 
 fn step_lock(store: &Store, name: &str) -> io::Result<CampaignLock> {
@@ -115,8 +192,8 @@ fn campaign_scope(spec: &Spec, cwd: &Path) -> String {
     scope_hash(CAMPAIGN_VERB, &spec.name, cwd, &argv)
 }
 
-fn saved_spec(files: &CampaignFiles, campaign: &Campaign, cwd: &Path) -> io::Result<Spec> {
-    let spec = Spec::parse(&files.read_spec(campaign)?, cwd)?;
+fn saved_spec(bytes: &[u8], campaign: &Campaign, cwd: &Path) -> io::Result<Spec> {
+    let spec = Spec::parse(bytes, cwd)?;
     if spec.name != campaign.name
         || campaign.scope_hash != campaign_scope(&spec, cwd)
         || !campaign
