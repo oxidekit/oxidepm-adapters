@@ -4,6 +4,7 @@
 //! token from a small character set, and numbers are plain integers. Log text, environment
 //! values and paths have no field to land in.
 
+pub mod advisor;
 mod answer;
 mod budget;
 mod build;

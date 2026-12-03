@@ -1,0 +1,25 @@
+[[rules]]
+id = "manual-restarts"
+pattern = "manual_restart"
+threshold = 10
+window_days = 3
+adapter = "watch"
+why = "If you restart after file changes, Watch can restart the app when its files change."
+
+[[rules]]
+id = "repeated-crash-loops"
+pattern = "crash_loop_repeat"
+threshold = 3
+window_days = 7
+adapter = "notifier"
+why = "Send recurring crash-loop alerts to a chat channel."
+docs = "adapters/notifier"
+
+[[rules]]
+id = "repeated-health-failures"
+pattern = "unhealthy_repeat"
+threshold = 5
+window_days = 7
+adapter = "exporter-prometheus"
+why = "Graph app availability and restart counts alongside recurring health alerts."
+docs = "adapters/exporter-prometheus"

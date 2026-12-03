@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Explainer advice rules",
+  "description": "JSON representation of the compiled TOML rules. Rule IDs are unique.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["rules"],
+  "properties": {
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "pattern", "threshold", "window_days", "adapter", "why"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._:-]+$"},
+          "pattern": {"enum": ["manual_restart", "crash_loop_repeat", "unhealthy_repeat", "disk_floor_repeat"]},
+          "threshold": {"type": "integer", "minimum": 1, "maximum": 1000},
+          "window_days": {"type": "integer", "minimum": 1, "maximum": 90},
+          "adapter": {
+            "enum": ["check", "deploy", "exporter-prometheus", "git-start", "init", "notifier", "runtime-go", "runtime-node", "runtime-python", "runtime-rust", "ui-tui", "ui-web", "watch"]
+          },
+          "why": {"type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F\\u2028\\u2029]+$"},
+          "docs": {"enum": ["adapters/notifier", "adapters/exporter-prometheus"]}
+        }
+      }
+    }
+  }
+}
