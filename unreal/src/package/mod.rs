@@ -73,10 +73,10 @@ impl Selection {
     fn phases(&self, state: &State) -> Vec<Name> {
         match *self {
             Self::One(name) => vec![name],
-            Self::All => Name::ALL.to_vec(),
+            Self::All => Name::UAT.to_vec(),
             Self::Continue => {
                 let start = state.next_phase.unwrap_or(Name::Build);
-                Name::ALL[start as usize..].to_vec()
+                Name::UAT[start as usize..].to_vec()
             }
         }
     }
@@ -484,12 +484,13 @@ impl Runner<'_> {
             }
             let archive = record::open_below(cwd, &state.recipe.archive_dir, false, false)
                 .map_err(io_error("archive directory"))?;
-            if state
-                .read_evidence(&archive)
-                .map_err(io_error("package manifest"))?
-                .is_some()
+            if state.phase(Name::Package).status != Status::Done
+                && state
+                    .read_evidence(&archive)
+                    .map_err(io_error("package manifest"))?
+                    .is_some()
             {
-                return Err(Refused(format!("package {id} is already finished")));
+                return Err(Refused(format!("package {id} already has a manifest")));
             }
             if dry_run {
                 return self.preview(state, &build.phase);
@@ -520,7 +521,10 @@ impl Runner<'_> {
             state.recipe.archive_dir.display()
         ));
         self.warnings(&state);
-        for name in selection.phases(&state) {
+        let phases = selection.phases(&state);
+        let preview_validation =
+            phases.contains(&Name::Package) || state.phase(Name::Package).status == Status::Done;
+        for name in phases {
             if state.phase(name).status == Status::Done {
                 continue;
             }
@@ -528,6 +532,9 @@ impl Runner<'_> {
             self.out
                 .stdout(format!("{}: {}\n", name.as_str(), json!(preview.argv)));
             state.phase_mut(name).argv = preview.argv;
+        }
+        if preview_validation {
+            self.out.stdout("validate: inspect the completed archive\n");
         }
         Ok(reply(&state, true, None, None, 0))
     }
@@ -581,7 +588,12 @@ impl Runner<'_> {
                 report.restored = true;
             }
         }
-        let evidence = match state.write_manifest(archive) {
+        let evidence = match state
+            .read_evidence(archive)
+            .and_then(|existing| match existing {
+                Some(evidence) => Ok(evidence),
+                None => state.write_manifest(archive),
+            }) {
             Ok(evidence) => evidence,
             Err(error) => {
                 return self.execution_error(
@@ -591,9 +603,20 @@ impl Runner<'_> {
                 );
             }
         };
-        state.finished = true;
-        state.next_phase = None;
-        state.paused = false;
+        self.out
+            .stdout(format!("manifest: {}\n", state.manifest_path().display()));
+        self.out.stdout(format!("{}\n", json!(evidence)));
+        let mut validation = None;
+        if !state.restore_blocked() {
+            match self.validate_archive(&mut state, store, archive) {
+                Ok(result) => validation = result,
+                Err(error) => return self.execution_error(&state, Some(&evidence), error),
+            }
+        }
+        state.finished = !state.paused;
+        if state.finished {
+            state.next_phase = None;
+        }
         if let Err(error) = store.save(&state, true) {
             return self.execution_error(
                 &state,
@@ -601,16 +624,73 @@ impl Runner<'_> {
                 io_error("finish package state")(error),
             );
         }
-        self.out
-            .stdout(format!("manifest: {}\n", state.manifest_path().display()));
-        self.out.stdout(format!("{}\n", json!(evidence)));
-        Ok(reply(
+        let mut result = reply(
             &state,
             false,
             Some(&evidence),
             error.as_deref(),
-            i32::from(state.restore_blocked()),
-        ))
+            i32::from(state.failed()),
+        );
+        if let (Some(validation), Some(value)) = (validation, &mut result.result) {
+            value["validation"] = validation;
+        }
+        Ok(result)
+    }
+
+    fn validate_archive(
+        &self,
+        state: &mut State,
+        store: &Store,
+        archive: &fs::File,
+    ) -> Result<Option<Value>, Refused> {
+        let limit = validate::Limit {
+            stop: self.stop,
+            deadline: self.deadline,
+        };
+        state.next_phase = Some(Name::Validate);
+        if limit.poll().is_err() {
+            state.paused = true;
+            self.out.stdout("paused; next phase: validate\n");
+            return Ok(None);
+        }
+        let mut phase = Phase::new(Name::Validate);
+        phase.status = Status::Running;
+        phase.started_ms = Some(Utc::now().timestamp_millis());
+        *state.phase_mut(Name::Validate) = phase;
+        state.paused = false;
+        store
+            .save(state, true)
+            .map_err(io_error("start package validation"))?;
+        self.out.stderr("unreal-package: starting validate\n");
+
+        let recipe = &state.recipe;
+        let options = validate::Options::from_build(&recipe.variant, &recipe.project);
+        let result = validate::inspect(
+            &recipe.cwd,
+            &recipe.archive_dir,
+            archive,
+            &options,
+            false,
+            limit,
+            self.out,
+        )?;
+        let stopped = limit.poll().is_err();
+        let validation = state.phase_mut(Name::Validate);
+        validation.ended_ms = Some(Utc::now().timestamp_millis());
+        if stopped {
+            validation.status = Status::PhaseTimeout;
+            validation.fail_kind = Some(FailKind::Timeout);
+            state.paused = true;
+            self.out.stdout("paused; next phase: validate\n");
+        } else {
+            validation.exit_code = Some(result.exit_code);
+            validation.status = if result.exit_code == 0 {
+                Status::Done
+            } else {
+                Status::Failed
+            };
+        }
+        Ok(result.result)
     }
 
     fn execution_error(
@@ -790,6 +870,7 @@ impl Runner<'_> {
                 .iter()
                 .map(|arg| arg.replace("{archive}", &recipe.archive_dir.to_string_lossy()))
                 .collect(),
+            Name::Validate => unreachable!("validation runs inside the adapter"),
         };
         Request {
             kind: Kind::Uat,
@@ -839,6 +920,8 @@ fn reply(
     let manifest = (state.finished || evidence.is_some()).then(|| state.manifest_path());
     let fail_kind = if state.restore_blocked() {
         json!("restore_blocked")
+    } else if state.phase(Name::Validate).status == Status::Failed {
+        json!("validation_failed")
     } else {
         json!(state.phases.iter().find_map(|phase| phase.fail_kind))
     };

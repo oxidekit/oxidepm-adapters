@@ -11,7 +11,10 @@ use std::time::Instant;
 
 use oxidepm_adapter_proto::messages::InvokeResult;
 use oxidepm_adapter_sdk::Output;
-use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::fs::{
+    self as at, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, ResolveFlags, Stat,
+};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 use crate::checksum;
@@ -130,6 +133,21 @@ impl Report {
             self.omitted_failure |= check.status == Status::Fail;
             self.omitted_skip |= check.status == Status::Skip;
         }
+    }
+
+    pub fn record_walk(&mut self, archive: &Archive<'_>) {
+        for entry in archive.files.iter().filter(|entry| payload(&entry.path)) {
+            self.files += 1;
+            self.files_over_64_gib += usize::from(entry.size() > LARGE_FILE_BYTES);
+        }
+        self.add(Check::new(
+            Status::Pass,
+            "archive_walk",
+            format!(
+                "{} files, {} over 64 GiB",
+                self.files, self.files_over_64_gib
+            ),
+        ));
     }
 
     pub fn verdict(&self) -> Verdict {
@@ -272,6 +290,26 @@ pub fn payload(path: &Path) -> bool {
         .any(|name| path == Path::new(name))
 }
 
+pub fn lock(dir: &File, writing: bool) -> Result<File, Check> {
+    let guard: File = at::openat(dir, ".", record::DIR_FLAGS, Mode::empty())
+        .map_err(|error| Check::io("archive_read", error.into()))?
+        .into();
+    let operation = if writing {
+        FlockOperation::NonBlockingLockExclusive
+    } else {
+        FlockOperation::NonBlockingLockShared
+    };
+    match at::flock(&guard, operation) {
+        Ok(()) => Ok(guard),
+        Err(Errno::AGAIN) => Err(Check::new(
+            Status::Fail,
+            "archive_busy",
+            "another command is checking this archive",
+        )),
+        Err(error) => Err(Check::io("archive_read", error.into())),
+    }
+}
+
 pub fn walk<'a>(dir: &'a File, limit: Limit<'_>) -> Result<Archive<'a>, Check> {
     let mut pending = vec![PathBuf::new()];
     let mut files = Vec::new();
@@ -363,6 +401,14 @@ impl Default for Options {
 }
 
 impl Options {
+    pub fn from_build(variant: &str, project: &Path) -> Self {
+        Self {
+            variant: Some(variant.into()),
+            project: Some(project.into()),
+            ..Self::default()
+        }
+    }
+
     fn parse(args: &[String]) -> Result<Self, Refused> {
         let mut options = Self::default();
         let (pairs, remainder) = args.as_chunks::<2>();
@@ -696,28 +742,25 @@ pub fn inspect(
     dry_run: bool,
     limit: Limit<'_>,
     out: &Output,
-) -> Result<serde_json::Value, Refused> {
+) -> Result<InvokeResult, Refused> {
     let mut report = Report::default();
+    let locked = match lock(dir, !dry_run) {
+        Ok(lock) => lock,
+        Err(check) => {
+            report.add(check);
+            report.print(out);
+            let mut value = report.value();
+            value["dry_run"] = serde_json::json!(dry_run);
+            return Ok(InvokeResult {
+                exit_code: 1,
+                result: Some(value),
+            });
+        }
+    };
+    let dir = &locked;
     match walk(dir, limit) {
         Ok(archive) => {
-            report.files = archive
-                .files
-                .iter()
-                .filter(|entry| payload(&entry.path))
-                .count();
-            report.files_over_64_gib = archive
-                .files
-                .iter()
-                .filter(|entry| payload(&entry.path) && entry.size() > LARGE_FILE_BYTES)
-                .count();
-            report.add(Check::new(
-                Status::Pass,
-                "archive_walk",
-                format!(
-                    "{} files, {} over 64 GiB",
-                    report.files, report.files_over_64_gib
-                ),
-            ));
+            report.record_walk(&archive);
             let manifest = Manifest::read(dir).unwrap_or_else(|error| {
                 report.add(Check::io("manifest_read", error).at(Path::new(record::MANIFEST)));
                 Manifest::default()
@@ -768,18 +811,27 @@ pub fn inspect(
         value = report.value();
     }
     report.print(out);
-    if let Some(hash) = report.sha256sums_sha256 {
+    if let Some(hash) = &report.sha256sums_sha256 {
         let evidence_path = path.join(checksum::NAME);
+        let absolute = evidence_path.to_string_lossy();
+        let mut reference = clean(&absolute);
+        if reference != absolute {
+            let relative = evidence_path.strip_prefix(cwd).unwrap_or(&evidence_path);
+            reference = clean(&relative.to_string_lossy());
+        }
         let evidence = serde_json::json!({
             "kind": "manifest",
-            "ref": clean(&evidence_path.to_string_lossy()),
+            "ref": reference,
             "checksum": hash,
         });
         out.stdout(format!("{evidence}\n"));
         value["evidence"] = evidence;
     }
     value["dry_run"] = serde_json::json!(dry_run);
-    Ok(value)
+    Ok(InvokeResult {
+        exit_code: report.verdict().exit_code(),
+        result: Some(value),
+    })
 }
 
 pub fn invoke(
@@ -807,11 +859,7 @@ pub fn invoke(
             });
         }
         let options = Options::parse(args)?;
-        let value = inspect(cwd, &path, &dir, &options, dry_run, limit, out)?;
-        Ok(InvokeResult {
-            exit_code: i32::from(value["ok"] != true),
-            result: Some(value),
-        })
+        inspect(cwd, &path, &dir, &options, dry_run, limit, out)
     })();
     result.map_err(|Refused(error)| Refused(clean(&error)))
 }

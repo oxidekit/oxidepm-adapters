@@ -121,7 +121,7 @@ pub fn write(archive: &Archive<'_>, limit: Limit<'_>) -> Result<String, Check> {
         Err(error) => return Err(read_error(error)),
     }
     let mut computed = None;
-    let written = record::publish_file(archive.dir, NAME, 0o644, false, |file| {
+    let written = record::publish_archive_file(archive.dir, NAME, |file| {
         let mut writer = BufWriter::new(file);
         computed = Some(lines(archive, limit, |line| writer.write_all(line)));
         if computed.as_ref().is_some_and(Result::is_err) {
@@ -236,8 +236,16 @@ fn differences(archive: &Archive<'_>, limit: Limit<'_>, report: &mut Report) -> 
 
 pub fn verify(dir: &File, limit: Limit<'_>) -> Report {
     let mut report = Report::default();
-    match validate::walk(dir, limit) {
+    let locked = match validate::lock(dir, false) {
+        Ok(lock) => lock,
+        Err(check) => {
+            report.add(check);
+            return report;
+        }
+    };
+    match validate::walk(&locked, limit) {
         Ok(archive) => {
+            report.record_walk(&archive);
             if let Err(error) = differences(&archive, limit, &mut report) {
                 report.add(Check::io("checksum_read", error).at(Path::new(NAME)));
             }

@@ -52,6 +52,29 @@ impl Fixture {
         Self { env, engine }
     }
 
+    fn commit(&self) {
+        for args in [
+            &["init"][..],
+            &["add", "SampleGame.uproject", "Config", "Low.ini"],
+            &["commit", "-m", "Add sample project"],
+        ] {
+            let output = Command::new("/usr/bin/git")
+                .current_dir(self.env.project())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &self.env.home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Fixture")
+                .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
+                .env("GIT_COMMITTER_NAME", "Fixture")
+                .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
+
     fn args(&self, extra: &[&str]) -> Vec<String> {
         [
             "--json",
@@ -198,6 +221,7 @@ fn result(run: Run, code: i32) -> Value {
 #[test]
 fn low_config_is_used_in_every_phase_and_the_archive_records_its_hash() {
     let fixture = Fixture::new("");
+    fixture.commit();
     let reply = fixture.low(&[], 0);
     assert_eq!(reply["swap"]["restored"], true);
     assert_eq!(reply["swap"]["blocked"], false);
@@ -506,6 +530,7 @@ fn a_cook_timeout_restores_the_config_before_returning() {
 #[test]
 fn a_partial_low_run_can_resume_with_the_same_config() {
     let fixture = Fixture::new("");
+    fixture.commit();
     let reply = fixture.low(&["--phase", "cook"], 0);
     let id = reply["id"].as_str().unwrap();
     let low = fixture.env.project().join("Low.ini");

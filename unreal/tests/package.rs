@@ -161,7 +161,7 @@ fn all_phases_archive_the_project_and_record_the_revision() {
         ],
         0,
     );
-    assert_eq!(statuses(&result), ["done", "done", "done"]);
+    assert_eq!(statuses(&result), ["done", "done", "done", "done"]);
     assert_eq!(result["ok"], true);
     assert_eq!(result["paused"], false);
     assert!(result["next_phase"].is_null());
@@ -247,15 +247,19 @@ fn all_phases_archive_the_project_and_record_the_revision() {
 #[test]
 fn a_cooked_run_can_resume_at_package_and_the_manifest_is_immutable() {
     let fixture = Fixture::new("");
+    fixture.commit();
     let result = fixture.run_build(&["--phase", "cook"], 0);
     let id = text(&result, "id");
-    assert_eq!(statuses(&result), ["pending", "done", "pending"]);
+    assert_eq!(statuses(&result), ["pending", "done", "pending", "pending"]);
     assert_eq!(result["next_phase"], "package");
     let state = fixture.packages().join(format!("{id}.json"));
     assert_eq!(
         fs::metadata(&state).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    let mut saved: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    saved["phases"].as_array_mut().unwrap().truncate(3);
+    fs::write(&state, serde_json::to_vec(&saved).unwrap()).unwrap();
     let finished = fixture.run(
         &[
             "--json",
@@ -269,7 +273,7 @@ fn a_cooked_run_can_resume_at_package_and_the_manifest_is_immutable() {
         0,
     );
     assert_eq!(finished["archive_dir"], result["archive_dir"]);
-    assert_eq!(statuses(&finished), ["pending", "done", "done"]);
+    assert_eq!(statuses(&finished), ["pending", "done", "done", "done"]);
     assert_eq!(fixture.argv().len(), 2);
     let manifest = Path::new(text(&finished, "manifest"));
     let bytes = fs::read(manifest).unwrap();
@@ -286,12 +290,37 @@ fn a_cooked_run_can_resume_at_package_and_the_manifest_is_immutable() {
 }
 
 #[test]
+fn a_run_can_resume_validation_after_publishing_its_manifest() {
+    let fixture = Fixture::new("");
+    fixture.commit();
+    let complete = fixture.run_build(&["--phase", "package"], 0);
+    let id = text(&complete, "id");
+    let path = fixture.packages().join(format!("{id}.json"));
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["finished"] = false.into();
+    saved["next_phase"] = "validate".into();
+    saved["phases"][3]["status"] = "running".into();
+    fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let manifest = Path::new(text(&complete, "manifest"));
+    let modified = fs::metadata(manifest).unwrap().modified().unwrap();
+    let reply = fixture.run(&["--json", "unreal-package", "build", "--resume", id], 0);
+    assert_eq!(reply["validation"], complete["validation"]);
+    assert_eq!(reply["evidence"], complete["evidence"]);
+    assert_eq!(
+        fs::metadata(manifest).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_eq!(fixture.argv().len(), 1);
+}
+
+#[test]
 fn a_failed_cook_stops_before_packaging() {
     let fixture = Fixture::new(
         r#"for arg in "$@"; do [ "$arg" != -cook ] || export FAKE_MODE=nonzero; done"#,
     );
     let result = fixture.run_build(&[], 1);
-    assert_eq!(statuses(&result), ["done", "failed", "pending"]);
+    assert_eq!(statuses(&result), ["done", "failed", "pending", "pending"]);
     assert_eq!(result["ok"], false);
     assert_eq!(result["paused"], false);
     assert_eq!(result["fail_kind"], "build");
@@ -305,8 +334,12 @@ fn a_failed_cook_stops_before_packaging() {
 #[test]
 fn an_empty_budget_pauses_without_starting_uat_and_resume_skips_done_phases() {
     let fixture = Fixture::new("");
+    fixture.commit();
     let result = fixture.run_build(&["--budget", "0"], 0);
-    assert_eq!(statuses(&result), ["pending", "pending", "pending"]);
+    assert_eq!(
+        statuses(&result),
+        ["pending", "pending", "pending", "pending"]
+    );
     assert_eq!(result["paused"], true);
     assert_eq!(result["next_phase"], "build");
     assert!(fixture.argv().is_empty());
@@ -324,7 +357,7 @@ fn an_empty_budget_pauses_without_starting_uat_and_resume_skips_done_phases() {
         0,
     );
     let result = fixture.run(&["--json", "unreal-package", "build", "--resume", id], 0);
-    assert_eq!(statuses(&result), ["done", "done", "done"]);
+    assert_eq!(statuses(&result), ["done", "done", "done", "done"]);
     assert_eq!(fixture.argv().len(), 3);
 }
 
@@ -333,7 +366,10 @@ fn a_cook_timeout_pauses_at_cook() {
     let fixture =
         Fixture::new(r#"for arg in "$@"; do [ "$arg" != -cook ] || export FAKE_MODE=hang; done"#);
     let result = fixture.run_build(&["--phase", "cook", "--budget", "3"], 0);
-    assert_eq!(statuses(&result), ["pending", "phase_timeout", "pending"]);
+    assert_eq!(
+        statuses(&result),
+        ["pending", "phase_timeout", "pending", "pending"]
+    );
     assert_eq!(result["paused"], true);
     assert_eq!(result["fail_kind"], "timeout");
     assert_eq!(result["next_phase"], "cook");
@@ -344,11 +380,12 @@ fn a_cook_timeout_pauses_at_cook() {
 #[test]
 fn close_runs_get_distinct_archives_and_record_nogit() {
     let fixture = Fixture::new("");
-    let first = fixture.run_build(&["--phase", "package"], 0);
-    let second = fixture.run_build(&["--phase", "package"], 0);
+    let first = fixture.run_build(&["--phase", "package"], 1);
+    let second = fixture.run_build(&["--phase", "package"], 1);
     assert_ne!(first["id"], second["id"]);
     assert_ne!(first["archive_dir"], second["archive_dir"]);
     for result in [first, second] {
+        assert_eq!(result["validation"]["verdict"], "PARTIAL PASS");
         let manifest: Value =
             serde_json::from_slice(&fs::read(text(&result, "manifest")).unwrap()).unwrap();
         assert_eq!(manifest["commit"], "nogit");
@@ -473,7 +510,7 @@ fn status_reads_a_running_phase_while_the_heavy_slot_is_held() {
     assert!(code.success(), "{code}");
     assert_eq!(
         statuses(&fixture.status(id)),
-        ["done", "pending", "pending"]
+        ["done", "pending", "pending", "pending"]
     );
 }
 
@@ -484,7 +521,10 @@ fn dry_run_prints_each_argv_and_creates_nothing() {
     args.insert(1, "--dry-run".into());
     let result = fixture.run(&args.iter().map(String::as_str).collect::<Vec<_>>(), 0);
     assert_eq!(result["dry_run"], true);
-    assert_eq!(statuses(&result), ["pending", "pending", "pending"]);
+    assert_eq!(
+        statuses(&result),
+        ["pending", "pending", "pending", "pending"]
+    );
     for (index, flag) in ["-build", "-cook", "-archive"].into_iter().enumerate() {
         let argv = result["phases"][index]["argv"].as_array().unwrap();
         assert_eq!(argv[1], "BuildCookRun");

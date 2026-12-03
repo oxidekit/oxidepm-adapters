@@ -195,6 +195,8 @@ fn rejects_each_kind_of_missing_or_invalid_pak() {
     ];
     let reply = result(fixture.env.cli(&args), 1);
     check(&reply, "no_pak", "FAIL");
+    assert!(!fixture.archive.join("SHA256SUMS").exists());
+    assert!(!fixture.archive.join("validation.json").exists());
     fixture.write(PAK, &[3; 1024]);
     fixture.write(&format!("{PAK_DIR}/Missing.ucas.utoc"), b"toc");
     fixture.write(
@@ -372,6 +374,23 @@ fn existing_checksums_are_never_replaced() {
 }
 
 #[test]
+fn an_archive_lock_keeps_checks_from_racing() {
+    use rustix::fs::{flock, FlockOperation};
+
+    let fixture = Fixture::new();
+    fixture.commit();
+    let dir = fs::File::open(&fixture.archive).unwrap();
+    flock(&dir, FlockOperation::LockExclusive).unwrap();
+    let options = ["--project", "Sample.uproject"];
+    check(&fixture.validate(&options, 1), "archive_busy", "FAIL");
+    check(&fixture.verify(1), "archive_busy", "FAIL");
+    assert!(!fixture.archive.join("SHA256SUMS").exists());
+    assert!(!fixture.archive.join("validation.json").exists());
+    drop(dir);
+    assert_eq!(fixture.validate(&options, 0)["verdict"], "PASS");
+}
+
+#[test]
 fn unusable_names_are_rejected_without_raw_output() {
     for name in ["name\nwith-linebreak", "with\\backslash", "-dash"] {
         let fixture = Fixture::new();
@@ -386,7 +405,7 @@ fn unusable_names_are_rejected_without_raw_output() {
         assert!(!fixture.archive.join("SHA256SUMS").exists());
     }
     let fixture = Fixture::new();
-    let name = format!("{}\x1bhit-SM6.bin", "x".repeat(205));
+    let name = format!("x\x1b{}-SM6.bin", "x".repeat(205));
     fixture.write(&name, b"data");
     let reply = fixture.validate(&["--variant", "sm5-low"], 1);
     let path = check(&reply, "sm6_marker", "FAIL")["path"]
@@ -423,18 +442,32 @@ fn only_the_first_64_kib_are_scanned_and_large_files_are_streamed() {
     let mut shader = vec![b'x'; 64 * 1024];
     shader.extend_from_slice(b"PCD3D_SM6");
     fixture.write("Cache.upipelinecache", &shader);
-    let sparse = fixture.write("sparse.bin", b"");
-    fs::OpenOptions::new()
-        .write(true)
-        .open(sparse)
-        .unwrap()
-        .set_len(2 * 1024 * 1024 * 1024)
-        .unwrap();
+    let sparse = fixture.write("sparse.ini", b"");
+    let file = fs::OpenOptions::new().write(true).open(sparse).unwrap();
+    file.set_len(64 * 1024 * 1024 * 1024 + 1).unwrap();
+    let preview = result(
+        fixture.env.cli(&[
+            "--dry-run",
+            "--json",
+            "unreal-package",
+            "validate",
+            "Archive",
+            "--variant",
+            "sm5-low",
+        ]),
+        1,
+    );
+    assert_eq!(preview["files_over_64_gib"], 1);
+    check(&preview, "shader_markers", "PASS");
+    assert!(!fixture.archive.join("SHA256SUMS").exists());
+    assert!(!fixture.archive.join("validation.json").exists());
+    file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+    drop(file);
     let reply = fixture.validate(&["--variant", "sm5-low", "--project", "Sample.uproject"], 0);
     check(&reply, "shader_markers", "PASS");
     assert!(fs::read_to_string(fixture.archive.join("SHA256SUMS"))
         .unwrap()
-        .contains("  sparse.bin\n"));
+        .contains("  sparse.ini\n"));
 }
 
 #[test]
@@ -458,4 +491,75 @@ fn custom_markers_are_checked_for_normal_packages_and_hits_are_capped() {
     assert!(hits.iter().all(|check| check["marker"] == "NEEDLE"));
     assert_eq!(hits[0]["path"], "Config/00.ini");
     assert_eq!(hits[19]["path"], "Config/19.ini");
+}
+
+fn build_low(fixture: &Fixture, stage: &str, code: i32) -> Value {
+    let project = fixture.env.project();
+    fs::create_dir(project.join("Config")).unwrap();
+    fs::write(project.join("Config/DefaultEngine.ini"), "[Engine]\n").unwrap();
+    fs::write(project.join("Low.ini"), "[Engine]\nQuality=low\n").unwrap();
+    fixture.commit();
+    let engine = tempfile::tempdir().unwrap();
+    let program = engine.path().join("Engine/Build/BatchFiles/RunUAT.sh");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-uat");
+    fs::write(&program, format!(
+        "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    -archivedirectory=*) archive=\"${{arg#-archivedirectory=}}\"; {stage} ;;\n  esac\ndone\nexec '{}' \"$@\"\n",
+        fake.display()
+    )).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    result(
+        fixture.env.cli(&[
+            "--json",
+            "unreal-package",
+            "build",
+            "--phase",
+            "all",
+            "--engine",
+            engine.path().to_str().unwrap(),
+            "--project",
+            "Sample.uproject",
+            "--variant",
+            "sm5-low",
+            "--low-config",
+            "Low.ini",
+        ]),
+        code,
+    )
+}
+
+#[test]
+fn build_ends_with_validation_after_restoring_the_low_config() {
+    let fixture = Fixture::new();
+    let reply = build_low(&fixture, ":", 0);
+    assert_eq!(reply["phases"][3]["name"], "validate");
+    assert_eq!(reply["phases"][3]["status"], "done");
+    assert_eq!(reply["validation"]["verdict"], "PASS");
+    assert_eq!(reply["swap"]["restored"], true);
+    assert_eq!(
+        fs::read(fixture.env.project().join("Config/DefaultEngine.ini")).unwrap(),
+        b"[Engine]\n"
+    );
+}
+
+#[test]
+fn an_sm6_marker_in_a_low_build_fails_the_build_and_leaves_the_original_config() {
+    let fixture = Fixture::new();
+    let reply = build_low(
+        &fixture,
+        r#"printf 'PCD3D_SM6' > "$archive/Bad.ushaderbytecode""#,
+        1,
+    );
+    assert_eq!(reply["phases"][2]["status"], "done");
+    assert_eq!(reply["phases"][3]["status"], "failed");
+    assert_eq!(reply["validation"]["verdict"], "FAIL");
+    assert_eq!(
+        check(&reply["validation"], "sm6_marker", "FAIL")["path"],
+        "Bad.ushaderbytecode"
+    );
+    assert_eq!(reply["swap"]["restored"], true);
+    assert_eq!(
+        fs::read(fixture.env.project().join("Config/DefaultEngine.ini")).unwrap(),
+        b"[Engine]\n"
+    );
 }

@@ -2,7 +2,8 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -42,16 +43,19 @@ pub enum Name {
     Build,
     Cook,
     Package,
+    Validate,
 }
 
 impl Name {
-    pub const ALL: [Self; 3] = [Self::Build, Self::Cook, Self::Package];
+    pub const UAT: [Self; 3] = [Self::Build, Self::Cook, Self::Package];
+    pub const ALL: [Self; 4] = [Self::Build, Self::Cook, Self::Package, Self::Validate];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Build => "build",
             Self::Cook => "cook",
             Self::Package => "package",
+            Self::Validate => "validate",
         }
     }
 }
@@ -117,7 +121,7 @@ pub struct State {
     pub id: String,
     #[serde(flatten)]
     pub recipe: Recipe,
-    pub phases: [Phase; 3],
+    pub phases: Vec<Phase>,
     pub created_ms: i64,
     pub next_phase: Option<Name>,
     pub paused: bool,
@@ -133,7 +137,7 @@ impl State {
             version: VERSION,
             id,
             recipe,
-            phases: Name::ALL.map(Phase::new),
+            phases: Name::ALL.into_iter().map(Phase::new).collect(),
             created_ms,
             next_phase: None,
             paused: false,
@@ -179,6 +183,7 @@ impl State {
         let phases: Vec<_> = self
             .phases
             .iter()
+            .take(Name::UAT.len())
             .map(|phase| ManifestPhase {
                 name: phase.name,
                 argv: &phase.argv,
@@ -261,8 +266,11 @@ impl Store {
         if value["schema"] != STATE_SCHEMA || value["version"] != VERSION {
             return Err(io::Error::other("unknown package state schema or version"));
         }
-        let state: State = serde_json::from_value(value)?;
-        if state.id != id || state.phases.each_ref().map(|phase| phase.name) != Name::ALL {
+        let mut state: State = serde_json::from_value(value)?;
+        if state.phases.iter().map(|phase| phase.name).eq(Name::UAT) {
+            state.phases.push(Phase::new(Name::Validate));
+        }
+        if state.id != id || !state.phases.iter().map(|phase| phase.name).eq(Name::ALL) {
             return Err(io::Error::other("invalid package state"));
         }
         Ok(state)
@@ -318,11 +326,14 @@ pub(crate) fn publish(
 }
 
 pub(crate) fn publish_json_once(dir: &File, name: &str, value: &impl Serialize) -> io::Result<()> {
-    match publish(dir, name, value, 0o644, false) {
-        Ok(_) => Ok(()),
+    let mut expected = serde_json::to_vec_pretty(value)?;
+    expected.push(b'\n');
+    if expected.len() as u64 > MAX_RECORD_BYTES {
+        return Err(io::Error::other("package record is too large"));
+    }
+    match publish_archive_file(dir, name, |file| file.write_all(&expected)) {
+        Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let mut expected = serde_json::to_vec_pretty(value)?;
-            expected.push(b'\n');
             if read(dir, name, false)? == expected {
                 Ok(())
             } else {
@@ -333,7 +344,44 @@ pub(crate) fn publish_json_once(dir: &File, name: &str, value: &impl Serialize) 
     }
 }
 
-pub(crate) fn publish_file(
+/// Keep the archive free of partial output while hashing and writing a report.
+pub(crate) fn publish_archive_file(
+    dir: &File,
+    name: &str,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let flags = OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC;
+    let mut file: File = match at::openat(dir, ".", flags, Mode::RUSR | Mode::WUSR) {
+        Ok(file) => file.into(),
+        Err(Errno::OPNOTSUPP | Errno::INVAL | Errno::ISDIR | Errno::ACCESS | Errno::PERM) => {
+            return publish_file(dir, name, 0o644, false, fill);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    fill(&mut file)?;
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    file.sync_all()?;
+    // Following our own proc descriptor links the completed inode without replacing a name.
+    let descriptor = format!("/proc/self/fd/{}", file.as_raw_fd());
+    match at::linkat(
+        at::CWD,
+        descriptor.as_str(),
+        dir,
+        name,
+        AtFlags::SYMLINK_FOLLOW,
+    ) {
+        Ok(()) => dir.sync_all(),
+        Err(Errno::ACCESS | Errno::PERM | Errno::NOENT | Errno::OPNOTSUPP | Errno::XDEV) => {
+            file.rewind()?;
+            publish_file(dir, name, 0o644, false, |output| {
+                io::copy(&mut file, output).map(|_| ())
+            })
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn publish_file(
     dir: &File,
     name: &str,
     mode: u32,

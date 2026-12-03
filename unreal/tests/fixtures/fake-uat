@@ -68,7 +68,7 @@ case "$mode" in
         emit_line "********** ARCHIVE COMMAND STARTED **********"
         if [ -n "$archive_dir" ]; then
             mkdir -p "${archive_dir}/Linux/${project}/Content/Paks"
-            printf 'fake-pak-header\n' > "${archive_dir}/Linux/${project}/Content/Paks/${project}-Linux.pak"
+            printf 'fake-pak-header%1024s\n' '' > "${archive_dir}/Linux/${project}/Content/Paks/${project}-Linux.pak"
             emit_line "Archiving to ${archive_dir}"
         else
             emit_line "Archiving to /workspace/${project}-pkg"
