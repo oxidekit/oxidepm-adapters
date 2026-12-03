@@ -432,21 +432,54 @@ impl Reply {
     }
 
     pub fn send(self, out: Output) -> InvokeResult {
-        let mut rest = self.text.as_str();
-        while !rest.is_empty() {
-            let (chunk, next) = rest.split_at(rest.floor_char_boundary(16 * 1024));
+        self.write_output(|chunk| {
             if self.code == 0 {
                 out.stdout(chunk);
             } else {
                 out.stderr(chunk);
             }
-            rest = next;
-        }
+        });
         InvokeResult {
             exit_code: self.code,
             result: Some(self.data),
         }
     }
+
+    fn write_output(&self, mut write: impl FnMut(&str)) {
+        let mut rest = self.text.as_str();
+        while !rest.is_empty() {
+            let (chunk, next) = rest.split_at(output_chunk_end(rest));
+            write(chunk);
+            rest = next;
+        }
+    }
+}
+
+fn output_chunk_end(text: &str) -> usize {
+    const LIMITS: Limits = Limits::PROTOCOL_1;
+    const JSON_TEXT_LIMIT: usize = LIMITS.max_line - 128;
+
+    // The relay limits the decoded text. The SDK separately limits the JSON line,
+    // so also budget for escaping and leave room for the notification envelope.
+    let mut end = text.floor_char_boundary(LIMITS.invoke_output_frame);
+    let mut escaped_len = 0;
+    for (at, ch) in text[..end].char_indices() {
+        escaped_len += match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            '\0'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        if escaped_len > JSON_TEXT_LIMIT {
+            end = at;
+            break;
+        }
+    }
+    if end == text.len() {
+        return end;
+    }
+    // Break at the last complete line. If the first line itself exceeds the
+    // limit, relay its prefix and continue from the next UTF-8 boundary.
+    text[..end].rfind('\n').map_or(end, |newline| newline + 1)
 }
 
 #[cfg(test)]
@@ -454,9 +487,105 @@ mod tests {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
 
+    use oxidepm_adapter_proto::messages::{method, InvokeOutputParams, OutputStream};
+    use oxidepm_adapter_proto::Frame;
     use oxidepm_adapter_sentinel::config::Config;
+    use oxidepm_adapter_sentinel::delta::{Key, Reading, Sample, Severity, Subject};
 
     use super::*;
+
+    fn chunks(reply: &Reply) -> Vec<String> {
+        let mut chunks = Vec::new();
+        reply.write_output(|text| chunks.push(text.to_owned()));
+        for chunk in &chunks {
+            assert!(chunk.len() <= Limits::PROTOCOL_1.invoke_output_frame);
+            Frame::notification(
+                method::INVOKE_OUTPUT,
+                &InvokeOutputParams {
+                    id: u64::MAX,
+                    stream: OutputStream::Stdout,
+                    text: chunk.clone(),
+                },
+            )
+            .unwrap()
+            .encode_limited(Limits::PROTOCOL_1.max_line)
+            .unwrap();
+        }
+        chunks
+    }
+
+    #[test]
+    fn bulk_items_fit_in_a_few_frames_without_changing_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let policy = Config::parse("debounce_ms = 0\nrate_limit_secs = 0")
+            .unwrap()
+            .policy();
+        let detail = "é \\\"".repeat(105);
+        store
+            .update(10, policy, |engine| {
+                for id in 1..=257 {
+                    engine.observe(
+                        Key {
+                            kind: "fixture".into(),
+                            subject: Subject::App(id),
+                        },
+                        Some(Sample {
+                            label: format!("worker-{id}"),
+                            severity: Severity::Warning,
+                            value: Reading::Value(1),
+                            evidence_ids: vec!["event:1:10".into()],
+                            detail: Some(detail.clone()),
+                        }),
+                        10,
+                        policy,
+                    );
+                }
+            })
+            .unwrap();
+        let reply = Command::Items(None)
+            .run(
+                &mut store,
+                PollStatus {
+                    source: Source::Ready,
+                    interval: 60,
+                    keyring: None,
+                },
+                10,
+                policy,
+                false,
+            )
+            .unwrap();
+        let items = reply.data.as_array().unwrap();
+        assert_eq!(items.len(), 257);
+        let mut expected = String::new();
+        for item in items {
+            let id = item["id"].as_str().unwrap();
+            let label = item["label"].as_str().unwrap();
+            writeln!(
+                expected,
+                "{id}  {label}  open  Warning  1 ({detail})  evidence event:1:10"
+            )
+            .unwrap();
+        }
+        let chunks = chunks(&reply);
+        assert_eq!(chunks.concat(), expected);
+        assert!(chunks.len() <= 8, "{} output frames", chunks.len());
+        assert!(chunks.iter().all(|chunk| chunk.ends_with('\n')));
+    }
+
+    #[test]
+    fn an_oversize_line_keeps_every_byte_in_order() {
+        let line = "\0".repeat(65_407) + &"é\\\"".repeat(10_000) + "\n";
+        let text = format!("before\n{line}after\n");
+        let frames = chunks(&Reply::ok(text.clone(), Value::Null));
+        assert!(frames.concat() == text, "the frames changed the reply text");
+        assert!(
+            frames[0] == "before\n",
+            "the first frame crossed a line boundary"
+        );
+        assert_eq!(frames.len(), 3);
+    }
 
     #[test]
     fn quiet_bar_prints_ok_and_class_ok() {

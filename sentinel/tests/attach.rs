@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -323,11 +325,48 @@ fn attachments_replace_and_keep_only_the_newest_256_items() {
         .contains("e-0123456789abcdef"));
     let items = support::result(&env, &["items"]).unwrap();
     assert_eq!(items.as_array().unwrap().len(), 257);
+    assert_eq!(items_from_a_slow_reader(&env), items);
     let item = support::result(&env, &["items", "fixture:2"]).unwrap();
     assert_eq!(
         item[0]["explanation"]["explanation_id"],
         "e-fedcba9876543210"
     );
+}
+
+fn items_from_a_slow_reader(env: &Env) -> Value {
+    let mut socket = UnixStream::connect(env.home.join("daemon.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let request = json!({
+        "protocol": 2, "request_id": "bulk-items",
+        "request": {"type": "adapter", "op": "invoke", "verb": "sentinel",
+                    "argv": ["items"], "cwd": env.project()}
+    });
+    writeln!(socket, "{request}").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let mut chunks = 0;
+    let mut lines = 0;
+    for line in BufReader::new(socket).lines() {
+        let envelope: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let response = &envelope["response"];
+        if envelope["more"] == true {
+            assert_eq!(response["type"], "invoke_output");
+            assert_eq!(response["stream"], "stdout");
+            let text = response["text"].as_str().unwrap();
+            assert!(text.ends_with('\n'));
+            chunks += 1;
+            lines += text.lines().count();
+            std::thread::sleep(Duration::from_millis(10));
+        } else {
+            assert_eq!(response["type"], "invoke_done", "{response}");
+            assert_eq!(response["exit_code"], 0, "{response}");
+            assert!((1..=11).contains(&chunks), "{chunks} output frames");
+            assert_eq!(lines, 257 + 256);
+            return response["result"].clone();
+        }
+    }
+    panic!("Sentinel closed the connection before completing the items reply");
 }
 
 #[test]
