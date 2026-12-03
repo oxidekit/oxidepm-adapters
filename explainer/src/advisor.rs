@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{token_ok, MAX_EVIDENCE_IDS, MAX_TOKEN};
 
+mod evidence;
+pub use evidence::{Advice, Evidence, MAX_INPUT_BYTES};
+
 pub const BUNDLED_ADAPTERS: &[&str] = &[
     "check",
     "deploy",
@@ -130,6 +133,8 @@ impl EvidenceId {
 pub struct Suggestion<'a> {
     advice_id: &'a str,
     adapter: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app: Option<String>,
     count: u32,
     threshold: u32,
     window_days: u32,
@@ -153,6 +158,7 @@ impl<'a> Suggestion<'a> {
         Some(Self {
             advice_id: &rule.id,
             adapter: &rule.adapter,
+            app: None,
             count,
             threshold: rule.threshold,
             window_days: rule.window_days,

@@ -151,3 +151,142 @@ fn suggestion_requires_count_and_valid_evidence() {
     assert_eq!(data["evidence_total"], 1);
     assert_eq!(data["evidence_ids"], json!(["audit:42"]));
 }
+fn audit_row(seq: u64, at: &str, names: &[&str]) -> Value {
+    let mut row: Value =
+        serde_json::from_str(include_str!("fixtures/advisor/audit-row.json")).unwrap();
+    row["seq"] = json!(seq);
+    row["ts"] = json!(at);
+    row["targets"] = names
+        .iter()
+        .map(|name| json!({"id": 7, "name": name}))
+        .collect();
+    row
+}
+
+const NOW: u64 = 1_767_744_000_000; // 2026-01-07T00:00:00Z
+const INSIDE: &str = "2026-01-06T12:00:00.123Z";
+const LOWER_EDGE: &str = "2026-01-04T00:00:00Z";
+
+#[test]
+fn audit_counts_distinct_allowed_requests_per_app_in_both_formats() {
+    let kb = KnowledgeBase::compiled().unwrap();
+    let mut rows: Vec<_> = (1..=9)
+        .map(|seq| audit_row(seq, INSIDE, &["api", "web", "web"]))
+        .collect();
+    rows.push(audit_row(10, LOWER_EDGE, &["web"]));
+    rows.push(audit_row(1, INSIDE, &["web", "api"]));
+    rows.push(audit_row(11, "2026-01-03T23:59:59.999Z", &["api", "web"]));
+    rows.push(audit_row(
+        12,
+        "2026-01-07T01:00:00.000001+01:00",
+        &["api", "web"],
+    ));
+    for (seq, key, value) in [
+        (13, "phase", json!("result")),
+        (14, "decision", json!("deny")),
+        (15, "actor", json!({"class": "ai", "label": "agent"})),
+        (16, "dry_run", json!(true)),
+        (17, "op", json!("stop")),
+        (18, "targets", json!([])),
+        (22, "phase", json!("dry_run")),
+    ] {
+        let mut row = audit_row(seq, INSIDE, &["api", "web"]);
+        row[key] = value;
+        rows.push(row);
+    }
+    let result_only = json!({"v": 1, "seq":19,"ts":INSIDE,"phase":"result","ok":true});
+    rows.push(result_only);
+    rows.push(audit_row(20, INSIDE, &["invalid\napp"]));
+    rows.push(audit_row(0, INSIDE, &["api", "web"]));
+    rows.push(audit_row(21, "invalid timestamp", &["api", "web"]));
+    rows.push(json!(42));
+
+    let lines = rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let array = json!(rows).to_string();
+    let mut reversed = rows;
+    reversed.reverse();
+    for input in [&array, &lines, &json!(reversed).to_string()] {
+        let mut evidence = oxidepm_adapter_explainer::advisor::Evidence::at(NOW);
+        evidence.add_audit(input).unwrap();
+        assert_eq!(
+            serde_json::to_value(evidence.recommend(&kb)).unwrap(),
+            json!({
+                "suggestions": [{
+                    "advice_id": "manual-restarts",
+                    "adapter": "watch",
+                    "app": "web",
+                    "count": 10,
+                    "threshold": 10,
+                    "window_days": 3,
+                    "why": "If you restart after file changes, Watch can restart the app when its files change.",
+                    "evidence_ids": ["audit:1", "audit:10", "audit:2", "audit:3", "audit:4",
+                                     "audit:5", "audit:6", "audit:7", "audit:8", "audit:9"],
+                    "evidence_total": 10
+                }],
+                "invalid_audit_rows": 5,
+                "omitted_suggestions": 0
+            })
+        );
+    }
+}
+
+#[test]
+fn malformed_audit_rows_are_counted_without_echoing_them() {
+    let kb = KnowledgeBase::compiled().unwrap();
+    let mut evidence = oxidepm_adapter_explainer::advisor::Evidence::at(NOW);
+    for n in 0..400 {
+        let mut row = audit_row(n + 1, INSIDE, &["web"]);
+        let text = format!("private free text {n}\n\u{1b}{}", "x".repeat(n as usize));
+        match n % 4 {
+            0 => row["ts"] = json!(text),
+            1 => row["op"] = json!(text),
+            2 => row["actor"] = json!([text]),
+            _ => row["targets"] = json!([{"name": text}]),
+        }
+        evidence.add_audit(&row.to_string()).unwrap();
+    }
+    evidence.add_audit("malformed audit row\n\t\n").unwrap();
+    assert!(evidence.add_audit("[{").is_err());
+    let report = serde_json::to_value(evidence.recommend(&kb)).unwrap();
+    assert_eq!(report["invalid_audit_rows"], 301);
+    assert_eq!(report["suggestions"], json!([]));
+    assert!(!report.to_string().contains("private free text"));
+}
+
+#[test]
+fn advice_bounds_shown_groups_and_evidence_ids() {
+    use oxidepm_adapter_explainer::advisor::Evidence;
+
+    let mut evidence = Evidence::at(NOW);
+    let mut rows = Vec::new();
+    for seq in 1..=20 {
+        let app = format!("worker-{seq:02}");
+        rows.push(audit_row(seq, INSIDE, &["main", &app]));
+    }
+    evidence.add_audit(&json!(rows).to_string()).unwrap();
+    let kb = KnowledgeBase::parse(
+        r#"
+[[rules]]
+id = "restart"
+pattern = "manual_restart"
+threshold = 1
+window_days = 3
+adapter = "watch"
+why = "Watch for file changes."
+"#,
+    )
+    .unwrap();
+    let report = serde_json::to_value(evidence.recommend(&kb)).unwrap();
+    assert_eq!(report["omitted_suggestions"], 5);
+    let shown = report["suggestions"].as_array().unwrap();
+    assert_eq!(shown.len(), 16);
+    assert_eq!(shown[0]["app"], "main");
+    assert_eq!(shown[0]["count"], 20);
+    assert_eq!(shown[0]["evidence_total"], 20);
+    assert_eq!(shown[0]["evidence_ids"].as_array().unwrap().len(), 16);
+    assert_eq!(shown[15]["app"], "worker-15");
+}
