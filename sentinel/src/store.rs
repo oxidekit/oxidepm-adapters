@@ -31,6 +31,7 @@ const FEEDBACK: &str = "feedback.jsonl";
 const FEEDBACK_PREVIOUS: &str = "feedback.jsonl.1";
 const FEEDBACK_BYTES: u64 = 256 * 1024;
 const NOTE_CHARS: usize = 200;
+const UNLOCK_REQUEST_INTERVAL_MS: u64 = 30 * 60 * 1000;
 
 #[derive(Serialize)]
 pub struct LogEvidence {
@@ -125,6 +126,14 @@ struct Checkpoint {
     canary_counts: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_feedback: Option<PendingFeedback>,
+    #[serde(default)]
+    unlock_requests: UnlockRequests,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+struct UnlockRequests {
+    locked: bool,
+    last_requested_at: Option<u64>,
 }
 
 impl Checkpoint {
@@ -210,6 +219,28 @@ impl Store {
             write_state: WriteState::Preview,
             outputs: Outputs::new(OutputConfig::default(), 0),
         })
+    }
+
+    pub(crate) fn observe_keyring_lock(&mut self, locked: bool, now: u64) -> io::Result<bool> {
+        self.ensure_writable()?;
+        let state = &mut self.checkpoint.unlock_requests;
+        if state.locked == locked {
+            return Ok(false);
+        }
+        state.locked = locked;
+        let request = locked
+            && state
+                .last_requested_at
+                .is_none_or(|last| now.saturating_sub(last) >= UNLOCK_REQUEST_INTERVAL_MS);
+        if request {
+            // Reserve the request before calling the daemon. A lost reply can still mean
+            // the daemon accepted it.
+            state.last_requested_at = Some(now);
+        }
+        self.write_state = WriteState::Failed;
+        save(&self.dir, &self.checkpoint)?;
+        self.write_state = WriteState::Ready;
+        Ok(request)
     }
 
     pub fn engine(&self) -> &Engine {
@@ -467,6 +498,7 @@ impl Store {
             stats,
             canary_counts,
             pending_feedback,
+            unlock_requests: self.checkpoint.unlock_requests,
         };
         // Save the baseline and records together. On reopen, append only sequences missing
         // from the ledger, including any record interrupted while its line was being written.

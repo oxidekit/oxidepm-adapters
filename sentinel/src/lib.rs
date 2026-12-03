@@ -3,6 +3,7 @@ pub mod config;
 pub mod dbus;
 pub mod delta;
 pub mod explain_attach;
+pub mod hook;
 mod out;
 pub mod probes;
 pub mod rules;

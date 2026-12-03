@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::{sample, Observation};
 use crate::dbus::{Client, Reply};
-use crate::delta::Severity;
+use crate::delta::{Engine, Key, Policy, Sample, Severity, Subject};
 
 pub const BUS_ENV: &str = "OXIDEPM_SESSION_BUS";
 const SUBJECT: &str = "secret-service";
@@ -109,6 +109,32 @@ impl Reading {
         let mut warning = sample(SUBJECT, Severity::Warning, value, self.evidence_id.clone());
         warning.detail.clone_from(&self.detail);
         Some(Observation::host(KIND, SUBJECT, Some(warning)))
+    }
+}
+
+fn observation_key() -> Key {
+    Key {
+        kind: KIND.into(),
+        subject: Subject::Host(SUBJECT.into()),
+    }
+}
+
+fn locked_sample<'a>(engine: &'a Engine, key: &Key, now: u64) -> Option<&'a Sample> {
+    let item = engine.active_item(key, now)?;
+    (item.sample.value.numeric() == Some(1)).then_some(&item.sample)
+}
+
+pub fn hook_detail(engine: &Engine, now: u64) -> Option<String> {
+    locked_sample(engine, &observation_key(), now)?
+        .detail
+        .clone()
+}
+
+pub fn update_hook_detail(engine: &mut Engine, now: u64, policy: Policy, detail: String) {
+    let key = observation_key();
+    if let Some(mut sample) = locked_sample(engine, &key, now).cloned() {
+        sample.detail = Some(detail);
+        engine.observe(key, Some(sample), now, policy);
     }
 }
 

@@ -113,6 +113,9 @@ impl Config {
                 "rules.keyring.interval_secs must be at least 10",
             ));
         }
+        if let Some(hook) = &config.rules.keyring.unlock_hook {
+            hook.validate()?;
+        }
         config.rules.disk.validate()?;
         config.outputs.validate()?;
         Ok(config)
@@ -191,6 +194,7 @@ pub struct Rules {
 pub struct KeyringRule {
     pub enabled: bool,
     pub interval_secs: u32,
+    pub unlock_hook: Option<UnlockHookConfig>,
 }
 
 impl Default for KeyringRule {
@@ -198,7 +202,41 @@ impl Default for KeyringRule {
         Self {
             enabled: false,
             interval_secs: 60,
+            unlock_hook: None,
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnlockHookConfig {
+    pub(crate) name: String,
+    #[serde(default = "unlock_hook_ttl")]
+    pub(crate) ttl_secs: u64,
+}
+
+fn unlock_hook_ttl() -> u64 {
+    600
+}
+
+impl UnlockHookConfig {
+    fn validate(&self) -> io::Result<()> {
+        if !(1..=32).contains(&self.name.len())
+            || !self
+                .name
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return Err(io::Error::other(
+                "rules.keyring.unlock_hook.name needs 1 to 32 lowercase ASCII letters, digits or hyphens",
+            ));
+        }
+        if !(60..=3600).contains(&self.ttl_secs) {
+            return Err(io::Error::other(
+                "rules.keyring.unlock_hook.ttl_secs must be between 60 and 3600",
+            ));
+        }
+        Ok(())
     }
 }
 

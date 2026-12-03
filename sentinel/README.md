@@ -137,6 +137,69 @@ Sentinel never reads, prompts for, stores or types a password or any secret. It
 never calls `Unlock`, `GetSecret`, `SearchItems` or any write method. The person
 enters the password directly in the keyring's own prompt when needed.
 
+## Keyring unlock hook
+
+Sentinel can ask for approval when it detects a locked keyring. Accept the updated
+Sentinel permission fingerprint to subscribe to the `approval` event family. It
+delivers changes to Sentinel's own approvals. The keyring check and this hook must
+both be configured.
+
+1. Add the named hook to Sentinel's `config.toml`. The name uses 1 to 32 lowercase
+   ASCII letters, digits or hyphens. The TTL defaults to 600 seconds and accepts
+   60 to 3,600 seconds, up to the daemon's configured limit.
+
+   ```toml
+   [rules.keyring]
+   enabled = true
+
+   [rules.keyring.unlock_hook]
+   name = "desktop"
+   ttl_secs = 600
+   ```
+
+2. Put one `name=command` entry per line in
+   `~/.config/oxidepm-sentinel-hook/hooks.conf` (or under `$XDG_CONFIG_HOME`).
+   Keep this file private. For example, if you already have an unlock program at
+   that path, use `desktop=/home/me/bin/unlock-session-keyring`. Start
+   `helpers/run-unlock-hook.sh` as yourself in the terminal where you want the
+   prompt. It uses `oxidepm`, `jq`, `flock` and the standard Linux utilities.
+3. On a confirmed lock, Sentinel sends this request for the example hook. The
+   digest is SHA-256 of the kind, a newline and the hook name. Sentinel requests
+   at most once per locked episode and once per 30 minutes. The checkpoint keeps
+   that limit across restarts.
+
+   ```json
+   {
+     "type": "approval.request",
+     "kind": "sentinel.keyring-unlock",
+     "subject": "desktop",
+     "subject_sha256": "bbc69fa2df32395fe2daf42b3e952f42150eaede3020e8f0c1ce17a4bed3d102",
+     "purpose": "Run the keyring unlock helper named desktop. The helper asks you for the password; Sentinel never sees it.",
+     "ttl_secs": 600
+   }
+   ```
+
+4. Find the ID in `oxidepm approvals list` or the Sentinel item. Review it and use
+   `oxidepm approvals approve ID` from a terminal on the main socket. Sentinel
+   claims the matching approval once and writes
+   `$OXIDEPM_HOME/adapters/state/sentinel/hooks/ready/desktop.json` after the
+   daemon confirms the claim. A declined, expired or cancelled approval only
+   updates the item. Sentinel acts on approvals requested by the running service.
+5. The helper checks the daemon with `oxidepm --json approvals show ID`. It
+   requires a consumed approval of kind `sentinel.keyring-unlock` for that hook
+   from `adapter:sentinel`. It records the ID in its own done list, runs the
+   configured command with a 60-second timeout, removes the signal and prints
+   one status line. The command uses the helper's terminal for input and output.
+   Type the password there if your command prompts for it. Approvals bind the
+   hook name, and the helper reads its command from the current config.
+
+A process running as the same user can forge the signal file. The helper treats
+that file as a notification and checks the daemon for a matching consumed
+approval. The command comes exclusively from your helper config. Log lines,
+alerts and approval text supply no arguments or substitutions to it. Sentinel
+does not start the helper, and the helper script itself does not connect to the
+session bus.
+
 ## Live log rules
 
 Add `[[log_rules]]` entries to the same `config.toml`. Select exact app names and supply

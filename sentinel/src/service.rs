@@ -12,6 +12,7 @@ use oxidepm_adapter_proto::messages::{EventParams, InitializeParams, InvokeParam
 use oxidepm_adapter_proto::permissions::HostLevel;
 use oxidepm_adapter_sdk::{Host, Output, Service};
 use oxidepm_adapter_sentinel::config::Config;
+use oxidepm_adapter_sentinel::hook::UnlockHook;
 use oxidepm_adapter_sentinel::probes::Linux;
 use oxidepm_adapter_sentinel::rules::logpat::{Action, LogBatch, LogMatch, LogRules};
 use oxidepm_adapter_sentinel::rules::{self, heartbeat, keyring, AppPoll};
@@ -38,6 +39,7 @@ pub struct Sentinel {
 
 enum Input {
     Lifecycle(Box<EventParams>, u64),
+    Approval(Box<EventParams>),
     Invoke {
         command: Command,
         reply: oneshot::Sender<Reply>,
@@ -84,6 +86,8 @@ impl Service for Sentinel {
                 .input
                 .send(Input::Lifecycle(Box::new(event), now_ms()))
                 .await;
+        } else if event.family == "approval" {
+            let _ = self.input.send(Input::Approval(Box::new(event))).await;
         }
     }
 
@@ -197,8 +201,14 @@ async fn run(
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tick.reset();
     let mut keyring_history = keyring::History::default();
-    let mut keyring_reading = None;
+    let mut keyring_reading: Option<keyring::Reading> = None;
     let keyring_enabled = config.rules.keyring.enabled;
+    let mut hook = config
+        .rules
+        .keyring
+        .unlock_hook
+        .as_ref()
+        .map(UnlockHook::new);
     let bus_path = keyring_enabled
         .then(|| std::env::var_os(keyring::BUS_ENV).map(PathBuf::from))
         .flatten();
@@ -246,6 +256,19 @@ async fn run(
                             }
                         })?;
                     }
+                    Some(Input::Approval(event)) => {
+                        if let Some(hook) = &mut hook {
+                            if let Some(detail) = hook.event(&event, &host, path).await {
+                                let now = now_ms();
+                                store.update(now, policy, |engine| {
+                                    keyring::update_hook_detail(engine, now, policy, detail.clone());
+                                })?;
+                                if let Some(reading) = keyring_reading.as_mut().filter(|reading| reading.state == keyring::State::Locked) {
+                                    reading.detail = Some(detail);
+                                }
+                            }
+                        }
+                    }
                     Some(Input::Invoke { command, reply }) => {
                         let view = command.run(
                             &mut store,
@@ -272,7 +295,13 @@ async fn run(
                     last_poll = Instant::now();
                     heartbeat_raised = false;
                 }
-                let reading = keyring_state.map(|state| keyring_history.record(state, now));
+                let mut reading = keyring_state.map(|state| keyring_history.record(state, now));
+                if let (Some(hook), Some(reading)) = (&mut hook, &mut reading) {
+                    let detail = hook.observe(reading.state, &mut store, &host, now).await?;
+                    if reading.state == keyring::State::Locked {
+                        reading.detail = detail.or_else(|| keyring::hook_detail(store.engine(), now));
+                    }
+                }
                 store.update_with_options(now, policy, |engine, options| {
                     if let Some(snapshot) = snapshot {
                         snapshot.apply(engine, options, &config.rules, &changed_during_poll, now, policy);

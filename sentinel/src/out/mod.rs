@@ -254,7 +254,7 @@ impl AlertRecord {
     }
 }
 
-fn private_directory(parent: &File, name: &str) -> io::Result<File> {
+pub(crate) fn private_directory(parent: &File, name: &str) -> io::Result<File> {
     const MODE: Mode = Mode::RWXU;
     match mkdirat(parent, name, MODE) {
         Ok(()) => rustix::fs::fsync(parent)?,
