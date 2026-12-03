@@ -182,6 +182,18 @@ impl CampaignFiles {
         Ok(bytes)
     }
 
+    pub(crate) fn request_stop(&self) -> io::Result<()> {
+        self.write("stop", b"")
+    }
+
+    pub(crate) fn stop_requested(&self) -> io::Result<bool> {
+        match self.open("stop") {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn save(&self, state: &mut Campaign) -> io::Result<()> {
         state.updated_ms = state.updated_ms.max(now_ms());
         self.write("state.json", &serde_json::to_vec(state)?)

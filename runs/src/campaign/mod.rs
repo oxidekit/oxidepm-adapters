@@ -15,7 +15,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::caps::{Caps, Ended, MoneyCap};
-use crate::exec::{resolve, run_row, Env};
+use crate::exec::{resolve, run_row_with_stop, Env};
 use crate::files::{invalid, open_private, private_dir};
 use crate::line_judge::{judge_row, RowInput, RowVerdict};
 use crate::record::{new_run_id, now_ms, scope_hash, Identity, Record, State, Store};
@@ -28,7 +28,7 @@ use crate::STOPPING;
 use self::state::{Campaign, CampaignFiles, RowState, RowStatus, Status};
 
 const USAGE: &str =
-    "usage: runs-campaign start SPEC [--budget SECS] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--rerun-interrupted] | status NAME";
+    "usage: runs-campaign start SPEC [--budget SECS] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--rerun-interrupted] | stop NAME | status NAME";
 const ROW_VERB: &str = "campaign-row";
 const CAMPAIGN_VERB: &str = "runs-campaign";
 const DEFAULT_BUDGET: u64 = 3000;
@@ -80,6 +80,9 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
     if action == "status" {
         let files = CampaignFiles::new(&state_dir.join("runs"), arg)?;
         return reply(&files.read()?, None, true);
+    }
+    if action == "stop" {
+        return stop(state_dir, arg, call.dry_run);
     }
     if !matches!(action, "start" | "step" | "resume") {
         return Err(usage(USAGE));
@@ -134,6 +137,40 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
         };
         advance(&store, &files, &spec, &cwd, &mut campaign, clock, &options)
     }
+}
+
+fn stop(state_dir: &Path, name: &str, dry_run: bool) -> io::Result<Reply> {
+    let files = CampaignFiles::new(&state_dir.join("runs"), name)?;
+    let mut campaign = files.read()?;
+    if dry_run {
+        return Ok(Reply {
+            text: format!("dry run: would request a stop for campaign {name}\n"),
+            exit_code: 0,
+            data: json!({"dry_run": true, "name": name}),
+        });
+    }
+    if !campaign.status.is_final() {
+        files.request_stop()?;
+        let store = Store::open(state_dir)?;
+        if let Some(_lock) = skeleton::lock_campaign(&store, &format!("{name}.step"))? {
+            campaign = files.read()?;
+            if !campaign.status.is_final() {
+                campaign.status = Status::Stopped;
+                files.save(&mut campaign)?;
+            }
+        }
+    }
+    reply(&campaign, None, true)
+}
+
+fn stopping(files: &CampaignFiles) -> io::Result<bool> {
+    Ok(STOPPING.load(Ordering::Relaxed) || files.stop_requested()?)
+}
+
+fn record_stop(files: &CampaignFiles, campaign: &mut Campaign) -> io::Result<Reply> {
+    campaign.status = Status::Stopped;
+    files.save(campaign)?;
+    reply(campaign, None, false)
 }
 
 fn refused(reason: String) -> Reply {
@@ -451,6 +488,9 @@ fn advance(
             .transpose()?;
         return reply(campaign, evidence, false);
     }
+    if stopping(files)? {
+        return record_stop(files, campaign);
+    }
     if let Some(row) = interrupted_row(campaign) {
         if options.action != "resume" {
             return reply(campaign, None, false);
@@ -475,9 +515,10 @@ fn advance(
         if campaign.rows[index].status != RowStatus::Pending {
             continue;
         }
-        if STOPPING.load(Ordering::Relaxed)
-            || row.timeout_secs > options.budget.saturating_sub(clock.elapsed().as_secs())
-        {
+        if stopping(files)? {
+            return record_stop(files, campaign);
+        }
+        if row.timeout_secs > options.budget.saturating_sub(clock.elapsed().as_secs()) {
             campaign.status = Status::Paused;
             files.save(campaign)?;
             return reply(campaign, None, false);
@@ -508,6 +549,9 @@ fn advance(
         }
     }
 
+    if stopping(files)? {
+        return record_stop(files, campaign);
+    }
     let evidence = publish_summary(store, campaign, spec)?;
     campaign.status = Status::Passed;
     files.save(campaign)?;
@@ -628,14 +672,22 @@ impl Phases for RowRun<'_> {
         self.campaign.status = Status::Active;
         self.files.save(self.campaign)?;
 
-        let result = run_row(&argv, &self.work_dir, &self.env, &run.caps, &log, |pid| {
-            let row = &mut self.campaign.rows[self.index];
-            row.pgid = Some(pid);
-            row.leader_pid = Some(pid);
-            row.spawned_ms = Some(now_ms().max(started_ms));
-            row.adapter_call_id = Some(self.call_id.into());
-            self.files.save(self.campaign)
-        })?;
+        let result = run_row_with_stop(
+            &argv,
+            &self.work_dir,
+            &self.env,
+            &run.caps,
+            &log,
+            |pid| {
+                let row = &mut self.campaign.rows[self.index];
+                row.pgid = Some(pid);
+                row.leader_pid = Some(pid);
+                row.spawned_ms = Some(now_ms().max(started_ms));
+                row.adapter_call_id = Some(self.call_id.into());
+                self.files.save(self.campaign)
+            },
+            || self.files.stop_requested(),
+        )?;
         self.campaign.rows[self.index].ended_ms = Some(now_ms().max(started_ms));
 
         let spent = run

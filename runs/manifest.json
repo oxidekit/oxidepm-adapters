@@ -33,13 +33,13 @@
       },
       {
         "name": "runs-campaign",
-        "summary": "Start, step or resume a campaign from a specification.",
+        "summary": "Start, step or resume and stop a campaign from a specification.",
         "tier": "dangerous",
         "mode": "relayed",
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 3600,
-        "args_summary": "start SPEC [--budget SECS] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--rerun-interrupted] | status NAME"
+        "args_summary": "start SPEC [--budget SECS] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--rerun-interrupted] | stop NAME | status NAME"
       }
     ]
   },

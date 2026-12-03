@@ -8,7 +8,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use crate::caps::{spawn_group, supervise_row, Caps, Supervised};
 
@@ -139,6 +140,18 @@ pub fn run_row(
     log: &File,
     on_spawn: impl FnOnce(u32) -> io::Result<()>,
 ) -> io::Result<Supervised> {
+    run_row_with_stop(argv, dir, env, caps, log, on_spawn, || Ok(false))
+}
+
+pub(crate) fn run_row_with_stop(
+    argv: &[OsString],
+    dir: &Path,
+    env: &Env,
+    caps: &Caps,
+    log: &File,
+    on_spawn: impl FnOnce(u32) -> io::Result<()>,
+    mut stop_requested: impl FnMut() -> io::Result<bool>,
+) -> io::Result<Supervised> {
     let (program, args) = argv
         .split_first()
         .filter(|(program, _)| Path::new(program).is_absolute())
@@ -149,10 +162,21 @@ pub fn run_row(
     command.args(args).current_dir(dir).env_clear().envs(&env.0);
     let mut child = spawn_group(&mut command, log)?;
     if let Err(error) = on_spawn(child.id()) {
-        let _ = supervise_row(&mut child, caps, &AtomicBool::new(true));
+        let _ = supervise_row(&mut child, caps, || Ok(true));
         return Err(error);
     }
-    supervise_row(&mut child, caps, &crate::STOPPING)
+    let mut next_check = Instant::now();
+    supervise_row(&mut child, caps, || {
+        if crate::STOPPING.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if now < next_check {
+            return Ok(false);
+        }
+        next_check = now + Duration::from_millis(250);
+        stop_requested()
+    })
 }
 #[cfg(test)]
 mod tests {

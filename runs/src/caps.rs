@@ -172,13 +172,13 @@ fn end_group(child: &mut Child) {
 /// Wait for the program, ending its group when a cap is reached or `stop` is set, and sweep
 /// the group when the program is over.
 pub fn supervise(child: &mut Child, caps: &Caps, stop: &AtomicBool) -> io::Result<Supervised> {
-    supervise_group(child, caps, stop, false)
+    supervise_group(child, caps, || Ok(stop.load(Ordering::Relaxed)), false)
 }
 
 pub(crate) fn supervise_row(
     child: &mut Child,
     caps: &Caps,
-    stop: &AtomicBool,
+    stop: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<Supervised> {
     supervise_group(child, caps, stop, true)
 }
@@ -186,7 +186,7 @@ pub(crate) fn supervise_row(
 fn supervise_group(
     child: &mut Child,
     caps: &Caps,
-    stop: &AtomicBool,
+    mut stop: impl FnMut() -> io::Result<bool>,
     terminate_on_exit: bool,
 ) -> io::Result<Supervised> {
     let pgid = child.id() as i32;
@@ -195,13 +195,21 @@ fn supervise_group(
     let mut meter = caps.money.map(MoneyMeter::new);
     let mut capped = None;
     let mut aborted = false;
+    let mut stop_error = None;
     loop {
         if leader_done(child.id()) {
             break;
         }
         let elapsed = start.elapsed();
-        if stop.load(Ordering::Relaxed) {
-            aborted = true;
+        aborted = match stop() {
+            Ok(stop) => stop,
+            Err(error) => {
+                stop_error = Some(error);
+                true
+            }
+        };
+        if aborted {
+            break;
         } else if elapsed >= wall {
             capped = Some(CapKind::Wall);
         } else if let Some(meter) = meter.as_mut() {
@@ -211,7 +219,7 @@ fn supervise_group(
                 capped = Some(CapKind::Money);
             }
         }
-        if aborted || capped.is_some() {
+        if capped.is_some() {
             break;
         }
         std::thread::sleep(POLL);
@@ -224,6 +232,9 @@ fn supervise_group(
     }
     let elapsed = start.elapsed();
     let status = child.wait()?;
+    if let Some(error) = stop_error {
+        return Err(error);
+    }
     let ended = if aborted {
         Ended::Aborted
     } else if let Some(kind) = capped {
