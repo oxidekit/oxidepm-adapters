@@ -116,11 +116,13 @@ impl DevTools {
             .unwrap();
         let stream = TcpStream::connect(addr).expect("connect to Chromium DevTools");
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
+            .set_write_timeout(Some(Duration::from_secs(30)))
             .unwrap();
+        // Generous socket timeouts: a busy CI machine can stall the handshake and replies for
+        // many seconds. The live-update limit the test checks is separate and stays tight.
         let (socket, _) = tungstenite::client(endpoint, stream).expect("DevTools handshake");
         let mut tools = Self {
             socket,
