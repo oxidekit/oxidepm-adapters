@@ -44,7 +44,7 @@ mod tests {
             format!("cd {expected} && git pull origin -- 'main'"),
         );
         assert_eq!(
-            super::super::diff::commands(&cwd_command(Some(dir)), 5)[0].2,
+            super::super::diff::commands(&cwd_command(Some(dir)), 5, false)[0].2,
             format!("cd {expected} && git log --oneline --no-decorate -n 5"),
         );
         assert_eq!(cwd_command(Some("-")), "cd './-' && ");

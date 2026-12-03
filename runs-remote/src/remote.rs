@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult, OutputStream};
 use oxidepm_adapter_runs_kit::{actor::require_human, approval::HostCall};
+use serde_json::json;
+use tokio::runtime::Handle;
 
+use crate::legacy::diff;
 use crate::legacy::service::{answer, Emit};
 use crate::legacy::ssh::run_program;
 use crate::{remote_deploy, SshOutput, SshRunner};
@@ -37,8 +40,6 @@ pub fn invoke(
     mut call: InvokeParams,
     emit: &mut Emit<'_>,
 ) -> InvokeResult {
-    use serde_json::json;
-
     if let Err(error) = require_human(&call.actor) {
         emit(OutputStream::Stderr, &error);
         return answer(1, json!({"error": error}));
@@ -55,6 +56,12 @@ pub fn invoke(
         Some("deploy") => {
             call.argv.remove(0);
             remote_deploy::run(runner, host, state, &call, emit)
+        }
+        Some("diff") => {
+            call.argv.remove(0);
+            Handle::current()
+                .block_on(diff::run_with_mode(runner, &call, emit, true))
+                .map_err(invalid)
         }
         _ => Err(invalid("Expected a deploy or diff subcommand")),
     };

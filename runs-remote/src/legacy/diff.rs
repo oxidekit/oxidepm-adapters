@@ -7,22 +7,31 @@ use super::ssh::{SshRunner, Step};
 
 pub const USAGE: &str = "Usage: oxidepm [--dry-run] diff <HOST> [--cwd DIR] [--count N]";
 
-pub fn commands(cwd: &str, count: u16) -> [(&'static str, &'static str, String); 3] {
+pub fn commands(
+    cwd: &str,
+    count: u16,
+    read_only: bool,
+) -> [(&'static str, &'static str, String); 3] {
+    let git = if read_only {
+        "GIT_OPTIONAL_LOCKS=0 git"
+    } else {
+        "git"
+    };
     [
         (
             "git_log",
             "Recent commits",
-            format!("{cwd}git log --oneline --no-decorate -n {count}"),
+            format!("{cwd}{git} log --oneline --no-decorate -n {count}"),
         ),
         (
             "git_status",
             "Working tree",
-            format!("{cwd}git status --short"),
+            format!("{cwd}{git} status --short"),
         ),
         (
             "git_diff",
             "Diff stat",
-            format!("{cwd}git diff --stat HEAD"),
+            format!("{cwd}{git} diff --stat HEAD"),
         ),
     ]
 }
@@ -31,6 +40,15 @@ pub async fn run(
     runner: &impl SshRunner,
     call: &InvokeParams,
     emit: &mut Emit<'_>,
+) -> Result<InvokeResult, String> {
+    run_with_mode(runner, call, emit, false).await
+}
+
+pub async fn run_with_mode(
+    runner: &impl SshRunner,
+    call: &InvokeParams,
+    emit: &mut Emit<'_>,
+    strict: bool,
 ) -> Result<InvokeResult, String> {
     let mut count = 5;
     let args = parse_args(call, |flag, value| {
@@ -45,9 +63,10 @@ pub async fn run(
         Ok(())
     })?;
     let fields = json!({ "host": args.host, "dry_run": args.dry_run });
-    let (labels, mut steps): (Vec<_>, Vec<_>) = commands(&cwd_command(args.cwd), count)
+    let make_step = if strict { Step::strict } else { Step::new };
+    let (labels, mut steps): (Vec<_>, Vec<_>) = commands(&cwd_command(args.cwd), count, strict)
         .into_iter()
-        .map(|(name, label, command)| (label, Step::new(name, args.host, command)))
+        .map(|(name, label, command)| (label, make_step(name, args.host, command)))
         .unzip();
     check_plan(&fields, &steps)?;
 

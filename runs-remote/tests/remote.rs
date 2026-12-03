@@ -432,3 +432,63 @@ fn requesting_without_a_branch_uses_the_current_remote_branch() {
     assert_eq!(rig.ssh.commands().len(), 3);
     assert!(rig.ssh.writes().is_empty());
 }
+
+#[test]
+fn diff_uses_the_explicit_fake_ssh_program() {
+    let rig = Rig::new(MockSsh::default());
+    let tools = oxidepm_adapter_runs_remote::Tools {
+        ssh: oxidepm_runtime_testkit::fixtures::runs_fixture("fake-ssh"),
+    };
+    let _guard = rig.runtime.enter();
+    let reply = invoke(
+        &tools,
+        &rig.inbox,
+        rig.state.path(),
+        InvokeParams {
+            verb: "runs-remote".into(),
+            argv: [
+                "diff",
+                "remote-fixture.invalid",
+                "--cwd",
+                "/srv/a'b",
+                "--count",
+                "2",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            cwd: "/local".into(),
+            dry_run: false,
+            actor: ActorView {
+                class: "human".into(),
+                label: "operator".into(),
+            },
+            tty: false,
+        },
+        &mut |_, _| {},
+    );
+    assert_eq!(reply.exit_code, 0, "{reply:?}");
+    let result = reply.result.unwrap();
+    let steps = result["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!(
+        steps[0]["argv"],
+        json!([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-a",
+            "--",
+            "remote-fixture.invalid",
+            r#"cd '/srv/a'"'"'b' && GIT_OPTIONAL_LOCKS=0 git log --oneline --no-decorate -n 2"#
+        ])
+    );
+    assert!(steps
+        .iter()
+        .all(|step| step["stdout"].as_str().unwrap().contains("REMOTE_OK")));
+    assert!(rig.inbox.requests.lock().unwrap().is_empty());
+    rig.no_records();
+}

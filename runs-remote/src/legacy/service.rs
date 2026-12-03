@@ -179,7 +179,7 @@ pub mod tests {
     fn escape_heavy_output_is_dropped_when_the_result_is_full() {
         let fields = json!({ "host": "origin", "dry_run": false });
         let cwd = super::super::shell::cwd_command(Some(&"x".repeat(43_300)));
-        let steps: Vec<_> = super::super::diff::commands(&cwd, 5)
+        let steps: Vec<_> = super::super::diff::commands(&cwd, 5, false)
             .into_iter()
             .map(|(name, _, command)| {
                 let mut step = Step::new(name, "origin", command);
