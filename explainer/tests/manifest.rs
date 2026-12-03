@@ -28,8 +28,12 @@ fn the_network_grant_lists_only_loopback_hosts() {
 fn the_relayed_verb_declares_dry_run_and_has_a_short_args_summary() {
     let manifest = manifest();
     let verbs = manifest["provides"]["verbs"].as_array().unwrap();
-    assert_eq!(verbs.len(), 1);
-    let verb = &verbs[0];
+    let explain: Vec<_> = verbs
+        .iter()
+        .filter(|verb| verb["name"] == "explain")
+        .collect();
+    assert_eq!(explain.len(), 1);
+    let verb = explain[0];
     assert_eq!(verb["name"], "explain");
     assert_eq!(verb["tier"], "caution");
     assert_eq!(verb["mode"], "relayed");
@@ -38,4 +42,23 @@ fn the_relayed_verb_declares_dry_run_and_has_a_short_args_summary() {
     assert_eq!(verb["max_runtime_secs"], 120);
     let summary = verb["args_summary"].as_str().unwrap();
     assert!(!summary.is_empty() && summary.len() <= 120);
+}
+
+#[test]
+fn advice_is_a_read_only_caution_verb_with_a_short_deadline() {
+    let manifest = manifest();
+    let verbs = manifest["provides"]["verbs"].as_array().unwrap();
+    let advice: Vec<_> = verbs
+        .iter()
+        .filter(|verb| verb["name"] == "advise")
+        .collect();
+    assert_eq!(advice.len(), 1);
+    let verb = advice[0];
+    assert_eq!(verb["tier"], "caution");
+    assert_eq!(verb["mode"], "relayed");
+    assert_eq!(verb["writes"], false);
+    assert_eq!(verb["dry_run"], false);
+    assert_eq!(verb["max_runtime_secs"], 30);
+    let args = verb["args_summary"].as_str().unwrap();
+    assert!(!args.is_empty() && args.len() <= 120);
 }

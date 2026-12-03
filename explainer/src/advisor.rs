@@ -131,6 +131,8 @@ impl EvidenceId {
 /// ```
 #[derive(Debug, Serialize)]
 pub struct Suggestion<'a> {
+    #[serde(skip)]
+    pattern: Pattern,
     advice_id: &'a str,
     adapter: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -156,6 +158,7 @@ impl<'a> Suggestion<'a> {
         let evidence_total = evidence.len();
         evidence.truncate(MAX_EVIDENCE_IDS);
         Some(Self {
+            pattern: rule.pattern,
             advice_id: &rule.id,
             adapter: &rule.adapter,
             app: None,
@@ -167,5 +170,45 @@ impl<'a> Suggestion<'a> {
             evidence_total,
             evidence_ids: evidence,
         })
+    }
+}
+impl Pattern {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ManualRestart => "allowed human restart requests",
+            Self::CrashLoopRepeat => "new Sentinel crash-loop items",
+            Self::UnhealthyRepeat => "new Sentinel unhealthy items",
+            Self::DiskFloorRepeat => "new Sentinel disk floor items",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ManualRestart => "manual_restart",
+            Self::CrashLoopRepeat => "crash_loop_repeat",
+            Self::UnhealthyRepeat => "unhealthy_repeat",
+            Self::DiskFloorRepeat => "disk_floor_repeat",
+        }
+    }
+}
+
+impl KnowledgeBase {
+    pub fn render(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut text = String::new();
+        for Rule(rule) in &self.rules {
+            writeln!(
+                text,
+                "{}: {} requires {} in {} days, suggests {}",
+                rule.id,
+                rule.pattern.name(),
+                rule.threshold,
+                rule.window_days,
+                rule.adapter
+            )
+            .expect("write to string");
+        }
+        text
     }
 }

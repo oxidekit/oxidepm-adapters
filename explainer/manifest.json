@@ -3,8 +3,8 @@
   "name": "explainer",
   "kind": "service",
   "version": "0.5.0-rc.4",
-  "summary": "Optional suggestions about alerts from a local model.",
-  "description": "Reads evidence bundles only and never reads logs. The model is off until you turn it on. It only talks to a model server on this machine. Its text is a suggestion and the adapter never acts on it.",
+  "summary": "Evidence bundles, optional explanations, and local adapter advice.",
+  "description": "Explainer can ask an optional model server on this machine to explain a bundle. Adapter advice counts supplied records and retained bundles. Explainer takes no actions on apps.",
   "tags": ["explainer"],
   "protocol": [1],
   "min_daemon": "0.5.0-rc.4",
@@ -20,6 +20,16 @@
         "dry_run": true,
         "max_runtime_secs": 120,
         "args_summary": "status | bundle | run | item | for | daily | wrong | list | show | verify"
+      },
+      {
+        "name": "advise",
+        "summary": "Suggest bundled adapters when local evidence reaches a threshold.",
+        "tier": "caution",
+        "mode": "relayed",
+        "writes": false,
+        "dry_run": false,
+        "max_runtime_secs": 30,
+        "args_summary": "[--audit TEXT] [--sent TEXT] | list-kb"
       }
     ]
   },

@@ -21,6 +21,10 @@ struct ExplainerService {
 
 impl ExplainerService {
     fn prepare(&self, call: &InvokeParams) -> Result<verbs::Invocation, verbs::Refusal> {
+        if call.verb == "advise" {
+            return verbs::prepare_advice(&self.state, &call.argv, &call.actor.class)
+                .map(verbs::Invocation::Answer);
+        }
         if call.verb != "explain" {
             return Err(verbs::Refusal {
                 code: 2,

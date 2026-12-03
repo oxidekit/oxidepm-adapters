@@ -358,3 +358,61 @@ impl Evidence {
         }
     }
 }
+
+impl Advice<'_> {
+    pub fn render(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut text = String::new();
+        for suggestion in &self.suggestions {
+            write!(
+                text,
+                "{}: {} {} in {} days (threshold {})",
+                suggestion.adapter,
+                suggestion.count,
+                suggestion.pattern.label(),
+                suggestion.window_days,
+                suggestion.threshold
+            )
+            .expect("write to string");
+            if let Some(app) = &suggestion.app {
+                write!(text, ", app {app}").expect("write to string");
+            }
+            writeln!(text, "\n  {}", suggestion.why).expect("write to string");
+            if let Some(link) = &suggestion.docs {
+                writeln!(text, "  {link}").expect("write to string");
+            }
+            write!(
+                text,
+                "  Evidence ({}/{}):",
+                suggestion.evidence_ids.len(),
+                suggestion.evidence_total
+            )
+            .expect("write to string");
+            for id in &suggestion.evidence_ids {
+                write!(text, " {}", id.0).expect("write to string");
+            }
+            text.push('\n');
+        }
+        if text.is_empty() {
+            text.push_str("No suggestion. Nothing in the supplied evidence reaches a threshold.\n");
+        }
+        if self.omitted_suggestions > 0 {
+            writeln!(
+                text,
+                "{} further suggestions omitted.",
+                self.omitted_suggestions
+            )
+            .expect("write to string");
+        }
+        if self.invalid_audit_rows + self.invalid_sent_rows > 0 {
+            writeln!(
+                text,
+                "Skipped invalid rows: {} audit, {} Sentinel.",
+                self.invalid_audit_rows, self.invalid_sent_rows
+            )
+            .expect("write to string");
+        }
+        text
+    }
+}

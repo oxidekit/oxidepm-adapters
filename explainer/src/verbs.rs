@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use oxidepm_adapter_explainer::advisor::{Evidence, KnowledgeBase, MAX_INPUT_BYTES};
 use oxidepm_adapter_explainer::{
     build_request, bundle_token, explain, is_bundle_id, is_explanation_id, is_sentinel_item_id,
     sent_records, Budget, Builder, Bundle, BundleStore, ChatClient, Config, ConfigError, Endpoint,
@@ -169,6 +170,59 @@ fn prepare_at(
         _ => return Err(Refusal::usage(HELP.trim_end())),
     };
     Ok(Invocation::Answer(reply))
+}
+
+pub fn prepare_advice(state: &Path, argv: &[String], actor_class: &str) -> Result<Reply, Refusal> {
+    const USAGE: &str = "Usage: oxidepm advise [--audit TEXT] [--sent TEXT] | list-kb";
+
+    if actor_class != "human" {
+        return Err(Refusal::denied(
+            "only a human actor may request adapter advice",
+        ));
+    }
+    let kb = KnowledgeBase::compiled().map_err(Refusal::denied)?;
+    if matches!(argv, [only] if only == "list-kb") {
+        return Ok(Reply {
+            text: kb.render(),
+            data: json!(kb),
+        });
+    }
+    let mut audit = None;
+    let mut sent = None;
+    let (flags, remainder) = argv.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(Refusal::usage(USAGE));
+    }
+    for [name, value] in flags {
+        let input = match name.as_str() {
+            "--audit" => &mut audit,
+            "--sent" => &mut sent,
+            _ => return Err(Refusal::usage(USAGE)),
+        };
+        if input.replace(value.as_str()).is_some() {
+            return Err(Refusal::usage("advice options may only be given once"));
+        }
+    }
+
+    if audit.map_or(0, str::len) + sent.map_or(0, str::len) > MAX_INPUT_BYTES {
+        return Err(Refusal::usage("advice accepts at most 100 KiB of input"));
+    }
+
+    let mut evidence = Evidence::at(now_ms());
+    if let Some(audit) = audit {
+        evidence.add_audit(audit).map_err(Refusal::usage)?;
+    }
+    if let Some(sent) = sent {
+        evidence.add_sent(sent).map_err(Refusal::usage)?;
+    }
+    evidence
+        .add_retained(state)
+        .map_err(|_| Refusal::denied("the retained bundle store is invalid or unreadable"))?;
+    let answer = evidence.recommend(&kb);
+    Ok(Reply {
+        text: answer.render(),
+        data: json!(answer),
+    })
 }
 
 fn now_ms() -> u64 {
@@ -876,6 +930,19 @@ mod tests {
     use oxidepm_adapter_explainer::{Answer, Recipient, Tokens};
 
     use super::*;
+
+    #[test]
+    fn advice_requires_a_human_actor_even_to_list_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        for class in ["ai", "adapter", ""] {
+            for args in [vec![], vec!["list-kb".to_owned()]] {
+                assert!(matches!(prepare_advice(&state, &args, class),
+                    Err(Refusal { code: 1, message }) if message == "only a human actor may request adapter advice"));
+            }
+        }
+        assert!(!state.exists());
+    }
 
     #[test]
     fn only_humans_can_run_or_preview_explanations() {
