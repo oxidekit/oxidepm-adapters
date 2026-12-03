@@ -1,13 +1,13 @@
 use std::fmt::Write as _;
 
+use crate::canary;
+use crate::delta::{Feedback, Item, Policy};
+use crate::explain_attach::{AttachError, Explanation};
+use crate::rules::keyring;
+use crate::store::{RuleStats, Store};
 use oxidepm_adapter_proto::messages::InvokeResult;
 use oxidepm_adapter_proto::Limits;
 use oxidepm_adapter_sdk::Output;
-use oxidepm_adapter_sentinel::canary;
-use oxidepm_adapter_sentinel::delta::{Feedback, Item, Policy};
-use oxidepm_adapter_sentinel::explain_attach::{AttachError, Explanation};
-use oxidepm_adapter_sentinel::rules::keyring;
-use oxidepm_adapter_sentinel::store::{RuleStats, Store};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -487,10 +487,10 @@ mod tests {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
 
+    use crate::config::Config;
+    use crate::delta::{Key, Reading, Sample, Severity, Subject};
     use oxidepm_adapter_proto::messages::{method, InvokeOutputParams, OutputStream};
     use oxidepm_adapter_proto::Frame;
-    use oxidepm_adapter_sentinel::config::Config;
-    use oxidepm_adapter_sentinel::delta::{Key, Reading, Sample, Severity, Subject};
 
     use super::*;
 

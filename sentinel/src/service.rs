@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::verbs::{Command, PollStatus, Reply, Source};
+use oxidepm_adapter_sentinel::verbs::{Command, PollStatus, Reply, Source};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_QUEUE: usize = 64;

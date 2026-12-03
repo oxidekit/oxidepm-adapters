@@ -49,7 +49,7 @@ impl Outputs {
         }
     }
 
-    pub fn emit<'a>(
+    pub(crate) fn emit<'a>(
         &mut self,
         dir: &Path,
         records: impl Iterator<Item = &'a Record> + Clone,
@@ -107,7 +107,7 @@ impl Outputs {
         }
     }
 
-    pub fn refresh_feed(
+    pub(crate) fn refresh_feed(
         &mut self,
         dir: &Path,
         engine: &Engine,

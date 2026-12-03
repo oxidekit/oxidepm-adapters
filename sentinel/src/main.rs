@@ -2,7 +2,6 @@
 
 mod breaker;
 mod service;
-mod verbs;
 
 use oxidepm_adapter_sdk::Exit;
 
