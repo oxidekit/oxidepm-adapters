@@ -77,7 +77,7 @@ while :; do
         | if .chain_error != null then error("artifact manifest chain check failed") else . end
         | .mismatch_count as $count
         # Keep the sum within the integer range that jq can represent exactly.
-        | if ($count | type) != "number" or $count < 0 or $count != ($count | floor)
+        | if ($count | type) != "number" or ($count | tostring | test("^[0-9]+$") | not)
              or $count > (9007199254740991 - $total)
           then error("invalid artifact mismatch count") else . end
         | (if $count > 0 then 4 elif .complete then 0 else 1 end) as $expected

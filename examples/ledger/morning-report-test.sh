@@ -168,6 +168,9 @@ case_fixture() {
                 refuses_a_wrong_root) filter='.result |= (.root = "other" | .complete = true | .next_after = null)' ;;
                 refuses_a_nonboolean_completion) filter='.result.complete = "true"' ;;
                 refuses_a_fractional_count) filter='.result |= (.mismatch_count = 1.5 | .complete = true | .next_after = null)' ;;
+                refuses_a_count_that_rounds_to_an_integer)
+                    filter='.result |= (.mismatch_count = 1.0000000000000000001 | .complete = true | .next_after = null)'
+                    ;;
                 refuses_an_unsafe_count) filter='.result |= (.mismatch_count = 9007199254740992 | .complete = true | .next_after = null)' ;;
                 refuses_a_chain_error)
                     filter='.result |= (.chain_error = "invalid history" | .next_after = null
@@ -194,6 +197,7 @@ if [ "$#" -eq 0 ]; then
         refuses_an_invalid_cursor refuses_a_nontext_cursor refuses_a_missing_cursor \
         refuses_a_page_without_progress refuses_a_repeated_cursor refuses_a_decreasing_cursor \
         refuses_a_wrong_root refuses_a_nonboolean_completion refuses_a_fractional_count \
+        refuses_a_count_that_rounds_to_an_integer \
         refuses_an_unsafe_count refuses_a_chain_error refuses_a_missing_chain_status \
         refuses_a_command_failure refuses_a_read_error refuses_an_inconsistent_exit_code \
         refuses_more_than_the_page_limit
