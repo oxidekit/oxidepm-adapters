@@ -5,7 +5,7 @@ use common::service::{config, invoke, model, refused, result, setup, write_confi
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_explainer::{Builder, Bundle, RawItem, Severity};
 use oxidepm_runtime_testkit::Env;
@@ -291,24 +291,28 @@ fn the_agent_socket_refuses_the_caution_verb() {
     let env = setup(Some(&config(&server, true, 20)));
     let bundle = bundle("disk", 1);
     add(&env, &bundle);
-    let mut socket = UnixStream::connect(env.home.join("agent.sock")).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let request = json!({
-        "protocol": 2, "request_id": "explain", "actor": "ai:builder",
-        "request": {"type": "adapter", "op": "invoke", "verb": "explain",
-            "cwd": env.project(), "argv": ["run", bundle.bundle_id]},
-    });
-    writeln!(socket, "{request}").unwrap();
-    let mut line = String::new();
-    BufReader::new(socket).read_line(&mut line).unwrap();
-    let response = serde_json::from_str::<Value>(&line).unwrap();
+    let response = agent_response(&env, "explain", json!(["run", bundle.bundle_id]));
     assert_eq!(
         response["response"]["code"], "E_POLICY_DENIED",
         "{response}"
     );
     assert_eq!(server.connections(), 0);
+}
+
+fn agent_response(env: &Env, verb: &str, argv: Value) -> Value {
+    let mut socket = UnixStream::connect(env.home.join("agent.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request = json!({
+        "protocol": 2, "request_id": verb, "actor": "ai:builder",
+        "request": {"type": "adapter", "op": "invoke", "verb": verb,
+            "cwd": env.project(), "argv": argv},
+    });
+    writeln!(socket, "{request}").unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
 }
 
 #[test]
@@ -373,5 +377,180 @@ fn malformed_ids_and_mismatched_bundle_contents_are_refused() {
     assert_eq!(
         result(invoke(&env, &[], &["bundles"]))["bundles"],
         json!([])
+    );
+}
+
+fn advise(env: &Env, argv: &[&str]) -> oxidepm_runtime_testkit::Run {
+    let mut args = vec!["--json", "advise"];
+    args.extend_from_slice(argv);
+    env.cli_raw(&args)
+}
+
+#[test]
+fn advice_counts_supplied_evidence_without_contacting_the_model_or_writing_state() {
+    let server = model("event:1", "This response should stay unused.");
+    let env = setup(Some(&config(&server, true, 20)));
+    let state = env.adapter_state_dir("explainer");
+    let before = fs::read(state.join("config.toml")).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let stamp = |at: u64| {
+        let sec = at / 1000;
+        format!(
+            "{}T{:02}:{:02}:{:02}.{:03}Z",
+            oxidepm_adapter_explainer::utc_day(at),
+            sec / 3600 % 24,
+            sec / 60 % 60,
+            sec % 60,
+            at % 1000
+        )
+    };
+    let mut audit = Vec::new();
+    for seq in 1..=11 {
+        let ts = stamp(now - if seq == 11 { 4 * 86_400_000 } else { 10_000 });
+        let mut row: Value =
+            serde_json::from_str(include_str!("fixtures/advisor/audit-row.json")).unwrap();
+        row["seq"] = json!(seq);
+        row["ts"] = json!(ts);
+        audit.push(row);
+    }
+    audit.push(audit[0].clone());
+    audit.push(json!({"v":1,"seq":12,"ts":stamp(now),"phase":"result","req":"r1","ok":true}));
+    let audit = audit
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut sent = Vec::new();
+    for seq in 1..=4 {
+        let at = now
+            - if seq == 4 {
+                8 * 86_400_000
+            } else {
+                seq * 10_000
+            };
+        let mut row: Value =
+            serde_json::from_str(include_str!("fixtures/advisor/sent-row.json")).unwrap();
+        row["sequence"] = json!(seq);
+        row["at"] = json!(at + 100);
+        row["item"]["evidence_ids"] = json!([format!("event:{seq}")]);
+        row["item"]["first_seen"] = json!(at);
+        row["item"]["last_seen"] = json!(at + 100);
+        sent.push(row);
+    }
+    sent.push(sent[0].clone());
+    let sent = json!({"exit_code": 0, "result": sent}).to_string();
+    let data = result(advise(&env, &["--audit", &audit, "--sent", &sent]));
+    assert_eq!(data["suggestions"].as_array().unwrap().len(), 2);
+    let notifier = &data["suggestions"][0];
+    assert_eq!(notifier["adapter"], "notifier");
+    assert_eq!(notifier["app"], "app:7");
+    assert_eq!(notifier["count"], 3);
+    assert_eq!(
+        notifier["evidence_ids"],
+        json!(["event:1", "event:2", "event:3"])
+    );
+    let watch = &data["suggestions"][1];
+    assert_eq!(watch["adapter"], "watch");
+    assert_eq!(watch["app"], "web");
+    assert_eq!(watch["count"], 10);
+    assert_eq!(watch["evidence_total"], 10);
+    assert_eq!(data["invalid_audit_rows"], 0);
+    assert_eq!(data["invalid_sent_rows"], 0);
+    assert!(!data.to_string().contains("extra private text"));
+    assert!(!data.to_string().contains("unknown field"));
+    let text = env.cli_raw(&["advise", "--audit", &audit]);
+    assert_eq!(text.code, 0, "{}", text.all());
+    assert!(text.stdout.contains("10 allowed human restart requests"));
+    assert!(!text.all().contains("extra private text"));
+
+    let kb = result(advise(&env, &["list-kb"]));
+    assert_eq!(kb["rules"].as_array().unwrap().len(), 3);
+
+    for argv in [json!([]), json!(["list-kb"])] {
+        let response = agent_response(&env, "advise", argv);
+        assert_eq!(
+            response["response"]["code"], "E_POLICY_DENIED",
+            "{response}"
+        );
+    }
+    assert_eq!(server.connections(), 0);
+    assert_eq!(fs::read(state.join("config.toml")).unwrap(), before);
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+}
+
+#[test]
+fn advice_bounds_relay_input_and_reports_malformed_data_without_echoing_it() {
+    let env = setup(None);
+    let state = env.adapter_state_dir("explainer");
+    assert_eq!(result(advise(&env, &[]))["suggestions"], json!([]));
+
+    let audit = format!("[]{}", "\t".repeat(60 * 1024 - 2));
+    let sent = format!("[]{}", "\n".repeat(40 * 1024 - 2));
+    assert_eq!(
+        result(advise(&env, &["--audit", &audit, "--sent", &sent]))["suggestions"],
+        json!([])
+    );
+    refused(
+        advise(&env, &["--audit", &audit, "--sent", &format!("{sent} ")]),
+        2,
+        "100 KiB",
+    );
+    refused(
+        advise(&env, &["--audit", "[]", "--audit", "[]"]),
+        2,
+        "only be given once",
+    );
+    refused(
+        advise(&env, &["--unknown", "private argument"]),
+        2,
+        "Usage:",
+    );
+    let invalid_sent = advise(&env, &["--sent", "{\"secret data\":42}"]);
+    assert!(!invalid_sent.all().contains("secret data"));
+    refused(invalid_sent, 2, "sent sentinel records");
+    let malformed_audit = result(advise(&env, &["--audit", "private malformed row\n"]));
+    assert_eq!(malformed_audit["invalid_audit_rows"], 1);
+    assert!(!malformed_audit
+        .to_string()
+        .contains("private malformed row"));
+    let text = env.cli_raw(&["advise"]);
+    assert_eq!(text.code, 0, "{}", text.all());
+    assert!(text.stdout.contains("reaches a threshold"));
+    assert!(!state.exists() || fs::read_dir(&state).unwrap().next().is_none());
+    write_config(&env, "malformed [");
+    assert_eq!(result(advise(&env, &[]))["suggestions"], json!([]));
+    assert_eq!(
+        result(advise(&env, &["list-kb"]))["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    refused(
+        invoke(&env, &[], &["status"]),
+        1,
+        "settings are not valid TOML",
+    );
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+}
+
+#[test]
+fn advice_refuses_a_corrupt_retained_bundle_store() {
+    let env = setup(None);
+    let state = env.adapter_state_dir("explainer");
+    let bundle = bundle("disk", 1);
+    add(&env, &bundle);
+    fs::write(
+        state.join(format!("bundles/{}.json", bundle.bundle_id)),
+        b"damaged",
+    )
+    .unwrap();
+    refused(
+        advise(&env, &[]),
+        1,
+        "retained bundle store is invalid or unreadable",
     );
 }

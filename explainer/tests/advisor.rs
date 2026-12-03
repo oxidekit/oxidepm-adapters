@@ -456,3 +456,21 @@ why = "Disk floor alerts keep recurring."
     );
     assert!(report["suggestions"][0].get("app").is_none());
 }
+
+#[test]
+fn advice_rejects_positional_sentinel_rows() {
+    use oxidepm_adapter_explainer::advisor::Evidence;
+
+    let rows: Vec<_> = (1..=3)
+        .map(|seq| {
+            let row = sent_row(seq, "crash_loop", 7, NOW - seq * 5000, "NEW");
+            json!(["NEW", row["item"]])
+        })
+        .collect();
+    let mut evidence = Evidence::at(NOW);
+    evidence.add_sent(&json!(rows).to_string()).unwrap();
+    let kb = KnowledgeBase::compiled().unwrap();
+    let report = serde_json::to_value(evidence.recommend(&kb)).unwrap();
+    assert_eq!(report["invalid_sent_rows"], 3);
+    assert_eq!(report["suggestions"], json!([]));
+}

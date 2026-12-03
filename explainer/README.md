@@ -1,6 +1,7 @@
 # Explainer
 
-Explainer builds evidence bundles and can ask a local model to suggest what to check next.
+Explainer builds evidence bundles, gives local adapter advice, and can ask a local model
+to suggest what to check next.
 It runs as an optional OxidePM service on Linux (x86_64 and aarch64 with glibc). The model is
 off by default.
 
@@ -119,10 +120,9 @@ Evidence ids beyond 16 per item and verdicts beyond 32 are also cut and set `tru
 and time of each bundle. The directory is created owner-only and is refused if other users can
 write to it. Files are written with an atomic rename. The newest 128 bundles are kept.
 
-A reader gets a bundle only through `BundleStore::read`, which accepts only ids of the exact
-bundle form, refuses links, bounds the bytes read, checks the manifest checksum, rejects unknown
-fields and validates the whole bundle again, including that the id matches the content.
-Validation does not trust the writer. Original mount IDs are kept in separate,
+Bundle reads check the exact ID format, file size, manifest checksum and bundle schema.
+The reader refuses links and checks the bundle ID against its content. The advisor reads
+a recent snapshot under a shared lock. Original mount IDs are kept in separate,
 owner-only state for the feedback command to print.
 
 ## Building from sentinel
@@ -177,6 +177,48 @@ items, within the same budget. Keep the combined arguments under the daemon’s 
 sent=$(oxidepm sentinel sent --json | jq -c '.result')
 oxidepm explain daily --items "$items" --sent "$sent" --since 24h
 ```
+
+## Advice
+
+Use `oxidepm advise list-kb` to see the compiled rules and their thresholds.
+`oxidepm advise` checks up to 128 recent retained Explainer bundles. Pass audit
+decision records and Sentinel sent records as arguments to include them.
+
+```sh
+audit=$(oxidepm --json audit --actor human --op restart --since 3d --tail 50)
+oxidepm advise --audit "$audit"
+
+sent=$(oxidepm --json sentinel sent)
+oxidepm --json advise --audit "$audit" --sent "$sent"
+```
+
+Both arguments together may contain up to 100 KiB of JSON. Reduce `--tail` to
+fit busy audit histories. Audit input accepts one JSON record per line or a JSON
+array. Sentinel input accepts the `sent` JSON reply or its result array. If the
+sent history is too large, pass a smaller array of its records. Advice counts
+only the supplied audit records, so a short tail can miss an otherwise
+qualifying pattern.
+
+Watch is suggested for at least 10 allowed human restart requests for one app in
+three days. Audit decisions record permission to proceed. Advice excludes dry
+runs, denied requests and result rows, and counts each audit sequence once per
+valid target app. The count measures requests, including those that later fail.
+
+Notifier is suggested for at least three distinct `NEW` crash-loop items for one
+app in seven days. Exporter Prometheus is suggested for at least five distinct
+`NEW` unhealthy items for one app in seven days. These rules use the first-seen
+time and deduplicate an item across sent records and retained bundles.
+Sentinel identifies apps as `app:<id>`. Bundles that lack a typed transition
+cannot satisfy a `NEW` rule. Every rule excludes future evidence and requires
+at least one valid evidence ID from the counted events.
+
+The command requires a human actor. It reads the supplied records and local
+bundles without consulting the model or writing adapter state. Replies show up to
+16 suggestions, sorted by adapter, rule ID and app. Each suggestion gives the count,
+threshold, window, evidence total and up to 16 evidence IDs. JSON replies also count
+invalid input rows and suggestions omitted from the bounded reply. A malformed
+input envelope or an unreadable retained store gets a short error. The authoring
+guide describes the supported patterns. [Advice rules](kb/AUTHORING.md)
 
 ## What it can not do
 

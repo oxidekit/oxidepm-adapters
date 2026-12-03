@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use oxidepm_adapter_sentinel::delta::{Key, Subject};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{EvidenceId, KnowledgeBase, Pattern, Suggestion};
@@ -62,10 +62,7 @@ impl Evidence {
     }
 
     fn audit_row(&mut self, row: Option<Value>) {
-        let Some(row) = row
-            .filter(Value::is_object)
-            .and_then(|row| serde_json::from_value::<AuditRow>(row).ok())
-        else {
+        let Some(row) = row.and_then(parse_object::<AuditRow>) else {
             self.invalid_audit_rows += 1;
             return;
         };
@@ -180,6 +177,13 @@ struct AuditRow {
     dry_run: bool,
 }
 
+fn parse_object<T: DeserializeOwned>(value: Value) -> Option<T> {
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::from_value(value).ok()
+}
+
 fn audit_app(name: &str) -> bool {
     token_ok(name, MAX_TOKEN, false)
         && !name.contains(['.', ':'])
@@ -280,7 +284,7 @@ impl Evidence {
         let rows: Vec<Value> =
             sent_records(input).map_err(|_| "expected a JSON list of sent sentinel records")?;
         for row in rows {
-            let Ok(row) = serde_json::from_value::<SentRow>(row) else {
+            let Some(row) = parse_object::<SentRow>(row) else {
                 self.invalid_sent_rows += 1;
                 continue;
             };
