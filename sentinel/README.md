@@ -273,12 +273,13 @@ All commands support the global `--json` flag.
 | Command | Result |
 | --- | --- |
 | `oxidepm sentinel status` | Show the status source, open-item count and retained ledger count. |
-| `oxidepm sentinel items` | Show current observations, evidence IDs and any operator feedback. |
+| `oxidepm sentinel items [ID]` | Show current observations, evidence IDs, operator feedback and attached explanations. |
 | `oxidepm sentinel sent` | Show retained would-publish entries and their evidence IDs. |
 | `oxidepm sentinel stats` | Show alert and feedback counts and the wrong rate per rule. |
 | `oxidepm sentinel bar` | Print the current bar feed as JSON. |
 | `oxidepm sentinel resolve ID [NOTE...]` | Close an item and, if previously recorded, queue a resolution under the rate limit. |
 | `oxidepm sentinel wrong ID [NOTE...]` | Mark an item as a false alarm and suppress its alerts for the configured window. |
+| `oxidepm sentinel attach ITEM_ID EXPLANATION_JSON` | Attach a checked explanation to a current item. |
 | `oxidepm sentinel canary new NAME` | Register a synthetic canary and print its token. |
 | `oxidepm sentinel canary list` | Show registered names, creation times and matching line counts. |
 | `oxidepm sentinel canary remove NAME` | Remove a canary registration. |
@@ -319,6 +320,34 @@ The wrong rate divides wrong marks by alerts sent. It is shown as a percentage w
 or as `n/a` when the rule has sent no alerts. With `--json`, `wrong_rate` is a numeric percentage
 or `null`.
 
+## Explanations
+
+A person or timer can attach a follow-up from the JSON result of `explain show`.
+Use the item ID from `sentinel items` and pass the result as one argument.
+
+```sh
+explanation=$(oxidepm explain show EXPLANATION_ID --json | jq -ce '.result')
+oxidepm sentinel attach ITEM_ID "$explanation"
+```
+
+The input is the `explain show` result with `explanation_id`, `bundle_id`, `created`,
+`answer`, `label`, and `tokens`. Sentinel checks the fixed Explainer label and
+refuses extra fields or records over 8 KiB. Every cited evidence ID must belong
+to the current item. The follow-up appears under **Model suggestion, unverified.**
+in `sentinel items` and in the item's optional `explanation` field in `feed.json`.
+The summary and next check escape markup characters. When the full JSON item
+list exceeds the reply limit with its explanations, use `sentinel items ID
+--json` for the follow-up on a specific item.
+
+Alerts are published as soon as they are due. A follow-up never changes an alert,
+and the spool, inbox and bar status text carry only the alert data. Use
+`oxidepm sentinel wrong ID` to mark an item as a false alarm.
+
+`--dry-run` validates the record and its evidence without saving or publishing
+anything. Sentinel keeps one follow-up per item in private `explanations.json`
+and drops the oldest attachment after 256 items. A resolution keeps the record
+until it is replaced or evicted.
+
 ## Outputs
 
 Sentinel publishes files under
@@ -331,9 +360,9 @@ output error once per run.
 
 | File | Contents |
 | --- | --- |
-| `feed.json` | An atomic snapshot written at startup and on every checkpoint update. It includes counts by severity, the total number of open items and the top open items ordered by severity then age. Open means present with no operator feedback. |
+| `feed.json` | An atomic snapshot written at startup, on every checkpoint update and after a follow-up is attached. It includes counts by severity, the total number of open items and the top open items ordered by severity then age. Open means present with no operator feedback. |
 | `alerts/<sequence>.json` | One atomic alert record per spooled transition. The filename uses a 20-digit, zero-padded ledger sequence. The decimal string `delivery_id` identifies that transition across restarts. Records are at most 2 KiB. |
-| `alerts/snapshot.json` | A reserved resync snapshot with the same data as `feed.json` except for `text`, `tooltip` and `class`. |
+| `alerts/snapshot.json` | A reserved resync snapshot with the same data as `feed.json` except for bar display fields and attached explanations. |
 | `inbox/<app>.jsonl` | One alert record per line for each new ledger transition, including records omitted from the spool by the rate limit. Sentinel rotates each inbox at 64 KiB and retains one previous segment with the suffix `.1`. |
 
 The `alerts/` directory keeps the same inode across writes and restarts. Sentinel
