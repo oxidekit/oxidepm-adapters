@@ -4,26 +4,50 @@
     "ubt": ["-Project={project}", "-abslog={log}"],
     "uat": ["BuildCookRun", "-project={project}", "-platform={platform}", "-clientconfig={config}", "-unattended", "-nop4", "-utf8output", "-abslog={log}"],
     "editor-cmd": ["{project}", "-unattended", "-nopause", "-stdout", "-abslog={log}"],
-    "game": ["-unattended", "-abslog={log}"]
+    "game": ["-unattended", "-abslog={log}"],
+    "package_phases": {
+      "note": "The BuildCookRun skip flags have only been checked with fixtures and still need verification against a real engine.",
+      "build": ["-build", "-skipcook", "-skipstage"],
+      "cook": ["-skipbuild", "-cook", "-skipstage"],
+      "package": ["-skipbuild", "-skipcook", "-stage", "-pak", "-archive", "-archivedirectory={archive}"]
+    }
   },
   "versions": {
     "5.4": {
       "ubt": ["-Project={project}", "-NoEngineChanges", "-MaxParallelActions=8", "-abslog={log}"],
       "uat": ["BuildCookRun", "-project={project}", "-platform={platform}", "-clientconfig={config}", "-unattended", "-nop4", "-utf8output", "-ubtargs=-NoEngineChanges -MaxParallelActions=8", "-LocalDataCachePath={work}/ddc", "-abslog={log}"],
       "editor-cmd": ["{project}", "-unattended", "-nopause", "-stdout", "-LocalDataCachePath={work}/ddc", "-abslog={log}"],
-      "game": ["-unattended", "-abslog={log}"]
+      "game": ["-unattended", "-abslog={log}"],
+      "package_phases": {
+        "note": "The BuildCookRun skip flags have only been checked with fixtures and still need verification against a real engine.",
+        "build": ["-build", "-skipcook", "-skipstage"],
+        "cook": ["-skipbuild", "-cook", "-skipstage"],
+        "package": ["-skipbuild", "-skipcook", "-stage", "-pak", "-archive", "-archivedirectory={archive}"]
+      }
     },
     "5.5": {
       "ubt": ["-Project={project}", "-NoEngineChanges", "-MaxParallelActions=8", "-abslog={log}"],
       "uat": ["BuildCookRun", "-project={project}", "-platform={platform}", "-clientconfig={config}", "-unattended", "-nop4", "-utf8output", "-ubtargs=-NoEngineChanges -MaxParallelActions=8", "-LocalDataCachePath={work}/ddc", "-SkipZenStore", "-abslog={log}"],
       "editor-cmd": ["{project}", "-unattended", "-nopause", "-stdout", "-LocalDataCachePath={work}/ddc", "-SkipZenStore", "-abslog={log}"],
-      "game": ["-unattended", "-abslog={log}"]
+      "game": ["-unattended", "-abslog={log}"],
+      "package_phases": {
+        "note": "The BuildCookRun skip flags have only been checked with fixtures and still need verification against a real engine.",
+        "build": ["-build", "-skipcook", "-skipstage"],
+        "cook": ["-skipbuild", "-cook", "-skipstage"],
+        "package": ["-skipbuild", "-skipcook", "-stage", "-pak", "-archive", "-archivedirectory={archive}"]
+      }
     },
     "5.6": {
       "ubt": ["-Project={project}", "-NoEngineChanges", "-MaxParallelActions=8", "-abslog={log}"],
       "uat": ["BuildCookRun", "-project={project}", "-platform={platform}", "-clientconfig={config}", "-unattended", "-nop4", "-utf8output", "-ubtargs=-NoEngineChanges -MaxParallelActions=8", "-LocalDataCachePath={work}/ddc", "-SkipZenStore", "-abslog={log}"],
       "editor-cmd": ["{project}", "-unattended", "-nopause", "-stdout", "-LocalDataCachePath={work}/ddc", "-SkipZenStore", "-abslog={log}"],
-      "game": ["-unattended", "-abslog={log}"]
+      "game": ["-unattended", "-abslog={log}"],
+      "package_phases": {
+        "note": "The BuildCookRun skip flags have only been checked with fixtures and still need verification against a real engine.",
+        "build": ["-build", "-skipcook", "-skipstage"],
+        "cook": ["-skipbuild", "-cook", "-skipstage"],
+        "package": ["-skipbuild", "-skipcook", "-stage", "-pak", "-archive", "-archivedirectory={archive}"]
+      }
     }
   }
 }

@@ -6,6 +6,7 @@
 mod flags;
 mod gate;
 mod mutex;
+mod package;
 mod result;
 mod run;
 mod runtime;

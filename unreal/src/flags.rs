@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const TABLE: &str = include_str!("flags.json");
 
@@ -44,7 +44,26 @@ impl Kind {
 }
 
 #[derive(Debug, Deserialize)]
-struct Set(BTreeMap<String, Vec<String>>);
+struct Set {
+    package_phases: PackagePhases,
+    #[serde(flatten)]
+    kinds: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PackagePhases {
+    pub note: String,
+    pub build: Vec<String>,
+    pub cook: Vec<String>,
+    pub package: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PackageFlags {
+    pub row: String,
+    pub warnings: Vec<String>,
+    pub package_phases: PackagePhases,
+}
 
 #[derive(Debug, Deserialize)]
 struct Table {
@@ -106,27 +125,42 @@ fn fill(template: &str, values: &Values) -> String {
         .replace("{config}", &values.config)
 }
 
+fn select(table: Table, engine_version: Option<&str>) -> (Set, Option<String>, Option<String>) {
+    let key = engine_version.and_then(major_minor);
+    let Table {
+        default,
+        mut versions,
+    } = table;
+    if let Some(key) = key {
+        if let Some(set) = versions.remove(&key) {
+            return (set, Some(key), None);
+        }
+    }
+    let warning = match engine_version {
+        Some(v) => {
+            format!("engine version {v:?} is not in the flag table; using the conservative flags")
+        }
+        None => "the engine version is not known; using the conservative flags".to_string(),
+    };
+    (default, None, Some(warning))
+}
+
+pub fn package_flags_for(engine_version: Option<&str>) -> PackageFlags {
+    let (set, row, warning) = select(table(), engine_version);
+    let mut warnings = vec![set.package_phases.note.clone()];
+    warnings.extend(warning);
+    PackageFlags {
+        row: row.unwrap_or_else(|| "default".to_string()),
+        warnings,
+        package_phases: set.package_phases,
+    }
+}
+
 /// The standard flags of `kind` for `engine_version` (which may be unknown).
 pub fn flags_for(kind: Kind, engine_version: Option<&str>, values: &Values) -> Flags {
-    let table = table();
-    let key = engine_version.and_then(major_minor);
-    let (set, row, warning) = match key
-        .as_deref()
-        .and_then(|k| table.versions.get(k).map(|s| (k, s)))
-    {
-        Some((k, set)) => (set, Some(k.to_string()), None),
-        None => {
-            let said = match engine_version {
-                Some(v) => format!(
-                    "engine version {v:?} is not in the flag table; using the conservative flags"
-                ),
-                None => "the engine version is not known; using the conservative flags".to_string(),
-            };
-            (&table.default, None, Some(said))
-        }
-    };
+    let (set, row, warning) = select(table(), engine_version);
     let args = set
-        .0
+        .kinds
         .get(kind.name())
         .map(|list| list.iter().map(|t| fill(t, values)).collect())
         .unwrap_or_default();
@@ -157,7 +191,7 @@ mod tests {
         {
             for kind in ["ubt", "uat", "editor-cmd", "game"] {
                 assert!(
-                    set.0.get(kind).is_some_and(|l| !l.is_empty()),
+                    set.kinds.get(kind).is_some_and(|l| !l.is_empty()),
                     "{version} has no flags for {kind}"
                 );
             }

@@ -24,6 +24,16 @@
         "dry_run": true,
         "max_runtime_secs": 3600,
         "args_summary": "<ubt|uat|editor-cmd|game> [--engine DIR] [--exe FILE] [--project FILE] [--timeout SECS] [-- ARGS]"
+      },
+      {
+        "name": "unreal-package",
+        "summary": "Build, cook and archive a revision of an Unreal project.",
+        "tier": "dangerous",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 3600,
+        "args_summary": "build --engine DIR --project FILE [--phase PHASE] [OPTIONS] | build --resume ID [OPTIONS] | status ID"
       }
     ]
   },

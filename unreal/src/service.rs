@@ -15,6 +15,7 @@ use serde_json::json;
 
 use crate::flags::Kind;
 use crate::gate::{self, FailKind, GateOpts, GatedResult};
+use crate::package;
 use crate::run::{self, Request};
 use crate::runtime::Unreal;
 
@@ -237,9 +238,30 @@ impl Service for Adapter {
     }
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
-        let blocking =
-            tokio::task::spawn_blocking(move || invoke_blocking(call, &self.state, &out));
-        blocking.await.unwrap_or_else(|_| InvokeResult {
+        let package = call.verb == "unreal-package";
+        let progress = out.clone();
+        let mut blocking = tokio::task::spawn_blocking(move || {
+            if package {
+                package::invoke(&call, &self.state, &out, &STOPPING)
+            } else {
+                invoke_blocking(call, &self.state, &out)
+            }
+        });
+        let result = if package {
+            // A quiet UAT phase still has to keep the daemon's relay open.
+            let interval = Duration::from_secs(30);
+            let mut heartbeat =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            loop {
+                tokio::select! {
+                    result = &mut blocking => break result,
+                    _ = heartbeat.tick() => progress.stderr("unreal-package: still working\n"),
+                }
+            }
+        } else {
+            blocking.await
+        };
+        result.unwrap_or_else(|_| InvokeResult {
             exit_code: 1,
             result: Some(json!({ "ok": false, "error": "the run did not finish" })),
         })

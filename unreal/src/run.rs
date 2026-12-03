@@ -55,7 +55,7 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, Refused> {
 }
 
 /// The path of `path` (relative to `cwd`, or absolute) when it stays inside `cwd`.
-fn inside(cwd: &Path, path: &Path, what: &str) -> Result<PathBuf, Refused> {
+pub(crate) fn inside(cwd: &Path, path: &Path, what: &str) -> Result<PathBuf, Refused> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -74,7 +74,7 @@ fn inside(cwd: &Path, path: &Path, what: &str) -> Result<PathBuf, Refused> {
     Ok(joined)
 }
 
-fn check_executable(path: &Path, what: &str) -> Result<(), Refused> {
+pub(crate) fn check_executable(path: &Path, what: &str) -> Result<(), Refused> {
     match fs::metadata(path) {
         Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => Ok(()),
         Ok(_) => refuse(format!(

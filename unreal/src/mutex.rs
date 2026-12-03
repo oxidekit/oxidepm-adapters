@@ -42,6 +42,10 @@ impl EngineLock {
         Ok(None)
     }
 
+    pub fn try_package(state: &Path, id: &str) -> io::Result<Option<Self>> {
+        Self::try_named(&locks_dir(state)?, &format!("{id}.lock"))
+    }
+
     fn try_named(dir: &File, name: &str) -> io::Result<Option<Self>> {
         let file: File = fs::openat(
             dir,

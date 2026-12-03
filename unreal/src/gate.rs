@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_sdk::Output;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::flags::Kind;
 use crate::mutex::{engine_id, EngineLock, LOCK_DIR};
@@ -26,6 +26,8 @@ pub struct GateOpts {
     pub min_swap_gib: f64,
     pub wait: Duration,
     pub retries: u8,
+    /// A shared end time for admission, execution and conflict retries.
+    deadline: Option<Instant>,
     backoff_ms: [u64; 5],
 }
 
@@ -38,12 +40,22 @@ impl Default for GateOpts {
             min_swap_gib: 0.0,
             wait: Duration::from_secs(1800),
             retries: 5,
+            deadline: None,
             backoff_ms: [5000, 10000, 20000, 40000, 60000],
         }
     }
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+impl GateOpts {
+    pub fn until(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FailKind {
     Conflict,
@@ -143,6 +155,7 @@ enum Check<T> {
 
 enum WaitError {
     Limit(&'static str),
+    Deadline,
     Stopped,
     Refused(Refused),
 }
@@ -155,6 +168,7 @@ impl From<Refused> for WaitError {
 
 struct Waiter<'a> {
     remaining: Duration,
+    deadline: Option<Instant>,
     waits: Vec<Wait>,
     stop: &'a AtomicBool,
     progress: &'a dyn Fn(&str),
@@ -167,6 +181,12 @@ struct ActiveWait {
 }
 
 impl Waiter<'_> {
+    fn time_left(&self) -> Duration {
+        self.deadline.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        })
+    }
+
     fn until<T>(
         &mut self,
         poll: Duration,
@@ -185,6 +205,9 @@ impl Waiter<'_> {
             }
             if self.stop.load(Ordering::Relaxed) {
                 return Err(WaitError::Stopped);
+            }
+            if self.time_left().is_zero() {
+                return Err(WaitError::Deadline);
             }
             if let Some(active) = &active {
                 if self.remaining.is_zero() {
@@ -230,7 +253,7 @@ impl Waiter<'_> {
                 next_notice = now + NOTICE_INTERVAL;
             }
             active = Some(current);
-            thread::sleep(poll.min(self.remaining));
+            thread::sleep(poll.min(self.remaining).min(self.time_left()));
         }
     }
 }
@@ -356,6 +379,7 @@ fn run_with_proc(
 
     let mut waiter = Waiter {
         remaining: opts.wait,
+        deadline: opts.deadline,
         waits: Vec::new(),
         stop,
         progress,
@@ -364,6 +388,11 @@ fn run_with_proc(
         Ok(locks) => locks,
         Err(error) => {
             let error = match error {
+                WaitError::Deadline => {
+                    let mut result = deadline_result(preview);
+                    result.waits = waiter.waits;
+                    return Ok(result);
+                }
                 WaitError::Limit(reason) => format!("waited {} s: {reason}", opts.wait.as_secs()),
                 WaitError::Stopped => SHUTTING_DOWN.into(),
                 WaitError::Refused(error) => return Err(error),
@@ -378,7 +407,14 @@ fn run_with_proc(
             return Ok(result);
         }
     };
-    run_attempts(req, opts, &id, waiter)
+    run_attempts(req, opts, &id, waiter, preview)
+}
+
+fn deadline_result(mut run: RunResult) -> GatedResult {
+    run.dry_run = false;
+    run.ok = false;
+    run.timed_out = true;
+    GatedResult::from(run)
 }
 
 fn run_attempts(
@@ -386,10 +422,27 @@ fn run_attempts(
     opts: &GateOpts,
     id: &str,
     mut waiter: Waiter<'_>,
+    mut previous: RunResult,
 ) -> Result<GatedResult, Refused> {
     let mut attempts = Vec::new();
     loop {
-        let mut run = run::run(req, waiter.stop)?;
+        let timeout = req.timeout.min(waiter.time_left());
+        if timeout.is_zero() {
+            if attempts.is_empty() {
+                previous.log.clear();
+            }
+            let mut result = deadline_result(previous);
+            result.waits = waiter.waits;
+            result.attempts = attempts;
+            return Ok(result);
+        }
+        let mut run = run::run(
+            &Request {
+                timeout,
+                ..req.clone()
+            },
+            waiter.stop,
+        )?;
         let ended_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -430,8 +483,12 @@ fn run_attempts(
                         format!("conflicting instance (retry in {delay:?})"),
                     )))
                 }) {
-                    Ok(()) => continue,
+                    Ok(()) => {
+                        previous = result.run;
+                        continue;
+                    }
                     Err(WaitError::Limit(_)) => {}
+                    Err(WaitError::Deadline) => result = deadline_result(result.run),
                     Err(WaitError::Stopped) => {
                         result.fail_kind = Some(FailKind::Wait);
                         result.error = Some(SHUTTING_DOWN.into());
