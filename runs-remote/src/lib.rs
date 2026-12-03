@@ -11,6 +11,11 @@ pub use remote::{invoke, Tools, NAME};
 mod manifest_tests {
     #[test]
     fn manifest_passes_protocol_validation() {
-        oxidepm_adapter_proto::Manifest::parse(include_bytes!("../manifest.json")).unwrap();
+        let manifest =
+            oxidepm_adapter_proto::Manifest::parse(include_bytes!("../manifest.json")).unwrap();
+        let version = env!("CARGO_PKG_VERSION").parse().unwrap();
+        manifest
+            .validate(&oxidepm_adapter_proto::manifest::ValidateCtx::new(version))
+            .unwrap();
     }
 }

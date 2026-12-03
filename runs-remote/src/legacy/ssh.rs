@@ -93,6 +93,12 @@ impl Step {
         let mut options = SSH_OPTIONS.to_vec();
         // Keep the local agent available for authentication and disable agent forwarding.
         options.extend(["-o", "StrictHostKeyChecking=yes", "-a"]);
+        // Keep a command that starts with a dash in the remote shell's input.
+        let command = if command.starts_with('-') {
+            format!(" {command}")
+        } else {
+            command
+        };
         Self::with_options(step, host, command, &options)
     }
 

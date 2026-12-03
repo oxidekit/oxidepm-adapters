@@ -88,7 +88,10 @@ pub fn run(
     }
     set_approval_commands(&mut prepared.fields, &command, SAMPLE_APPROVAL_ID);
     check_plan(&prepared.fields, &prepared.steps).map_err(invalid)?;
-    let approval = gate.request(&prepared.plan, "Pull changes and restart remote processes")?;
+    let approval = gate.request(
+        &prepared.plan,
+        "Pull changes, run any specified post-deploy command, and restart remote processes",
+    )?;
     let id = approval["id"]
         .as_str()
         .expect("approval ID checked by the gate");

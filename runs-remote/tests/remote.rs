@@ -492,3 +492,21 @@ fn diff_uses_the_explicit_fake_ssh_program() {
     assert!(rig.inbox.requests.lock().unwrap().is_empty());
     rig.no_records();
 }
+
+#[test]
+fn a_post_command_starting_with_dash_is_kept_as_remote_shell_input() {
+    let rig = Rig::new(MockSsh::default());
+    let (reply, _) = rig.run(&[
+        "deploy",
+        "myhost",
+        "--branch",
+        "main",
+        "--post",
+        "-check-build",
+    ]);
+    assert_eq!(reply.exit_code, 0, "{reply:?}");
+    let result = reply.result.unwrap();
+    let argv = result["steps"][1]["argv"].as_array().unwrap();
+    assert_eq!(argv.last().unwrap(), " -check-build");
+    assert!(rig.ssh.commands().is_empty());
+}
