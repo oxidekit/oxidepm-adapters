@@ -1,12 +1,13 @@
 //! Run a campaign one call budget at a time.
 
 mod protected;
+mod report;
 pub mod state;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -22,14 +23,15 @@ use crate::line_judge::{judge_row, FailureCode, RowInput, RowVerdict};
 use crate::record::{new_run_id, now_ms, scope_hash, Identity, Record, State, Store};
 use crate::skeleton::{self, CampaignLock, Outcome, Phases, Request, RunError, Verdict};
 use crate::spec::{Row, Spec, MAX_ROW_SECS};
-use crate::summary::{write_summary, Summary, SummaryRow};
+use crate::summary::SummaryRow;
 use crate::verbs::{log_name, log_sha256, usage, Reply};
 use crate::STOPPING;
 
+use self::report::{finalize, reply, report};
 use self::state::{Campaign, CampaignFiles, RowState, RowStatus, Status};
 
 const USAGE: &str =
-    "usage: runs-campaign start SPEC [--budget SECS] [--only AREA[,AREA]] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--only AREA[,AREA]] [--rerun-interrupted] | stop NAME | status NAME";
+    "usage: runs-campaign start SPEC [--budget SECS] [--only AREA[,AREA]] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--only AREA[,AREA]] [--rerun-interrupted] | stop NAME | status NAME | report NAME";
 const ROW_VERB: &str = "campaign-row";
 const CAMPAIGN_VERB: &str = "runs-campaign";
 const DEFAULT_BUDGET: u64 = 3000;
@@ -85,9 +87,9 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
     let clock = Instant::now();
     let (arg, options) = Options::parse(&call.argv)?;
     let Options { action, budget, .. } = options;
-    if action == "status" {
+    if matches!(action, "status" | "report") {
         let files = CampaignFiles::new(&state_dir.join("runs"), arg)?;
-        return reply(&files.read()?, None, true);
+        return report(state_dir, &files.read()?);
     }
     if action == "stop" {
         return stop(state_dir, arg, call.dry_run);
@@ -166,22 +168,28 @@ fn stop(state_dir: &Path, name: &str, dry_run: bool) -> io::Result<Reply> {
         if let Some(_lock) = skeleton::lock_campaign(&store, &format!("{name}.step"))? {
             campaign = files.read()?;
             if !campaign.status.is_final() {
+                let spec = Spec::decode(&files.read_spec(&campaign)?)?;
                 campaign.status = Status::Stopped;
-                files.save(&mut campaign)?;
+                finalize(&store, &files, &spec, &mut campaign)?;
             }
         }
     }
-    reply(&campaign, None, true)
+    report(state_dir, &campaign)
 }
 
 fn stopping(files: &CampaignFiles) -> io::Result<bool> {
     Ok(STOPPING.load(Ordering::Relaxed) || files.stop_requested()?)
 }
 
-fn record_stop(files: &CampaignFiles, campaign: &mut Campaign) -> io::Result<Reply> {
+fn record_stop(
+    store: &Store,
+    files: &CampaignFiles,
+    spec: &Spec,
+    campaign: &mut Campaign,
+) -> io::Result<Reply> {
     campaign.status = Status::Stopped;
-    files.save(campaign)?;
-    reply(campaign, None, false)
+    finalize(store, files, spec, campaign)?;
+    reply(campaign, campaign.artifact.as_ref(), false)
 }
 
 fn refused(reason: String) -> Reply {
@@ -340,80 +348,6 @@ fn plan(spec: &Spec, cwd: &Path, budget: u64, areas: Option<&BTreeSet<&str>>) ->
     })
 }
 
-struct Evidence {
-    path: PathBuf,
-    sha: String,
-    verdict: crate::summary::SummaryVerdict,
-}
-
-fn reply(campaign: &Campaign, evidence: Option<Evidence>, status_only: bool) -> io::Result<Reply> {
-    let mut data = serde_json::to_value(campaign)?;
-    let mut text = format!(
-        "campaign {} {}\n",
-        campaign.name,
-        data["status"].as_str().unwrap()
-    );
-    let mut warnings = Vec::new();
-    for (row, saved) in data["rows"].as_array().unwrap().iter().zip(&campaign.rows) {
-        text.push_str(&format!("{} {}", saved.id, row["status"].as_str().unwrap()));
-        if let Some(pgid) = saved.pgid {
-            text.push_str(&format!(" (pgid {pgid})"));
-        }
-        text.push('\n');
-        if saved.status == RowStatus::Interrupted {
-            warnings.push(format!(
-                "row {} may have left processes; check `oxidepm reap --all --list`",
-                saved.id
-            ));
-        }
-    }
-    if campaign.rows.iter().any(|row| row.pgid.is_some()) {
-        warnings.push(
-            "Processes in a new session are not ended by the campaign. Check `oxidepm reap --all --list`."
-                .into(),
-        );
-    }
-    for warning in &warnings {
-        text.push_str(warning);
-        text.push('\n');
-    }
-    if !warnings.is_empty() {
-        data["warnings"] = json!(warnings);
-    }
-    if let Some(reason) = &campaign.reason {
-        text.push_str(reason);
-        if let Some(row) = campaign
-            .rows
-            .iter()
-            .find(|row| row.status == RowStatus::Capped && row.started_ms.is_none())
-        {
-            text.push_str(&format!(" before row {} could start", row.id));
-        }
-        text.push('\n');
-    }
-    if let Some(evidence) = evidence {
-        data["summary"] = json!(evidence.path);
-        data["summary_sha256"] = json!(evidence.sha);
-        data["verdict"] = json!(evidence.verdict);
-        text.push_str(&format!(
-            "{}\n{{\"kind\":\"gate\",\"ref\":{},\"checksum\":{}}}\n",
-            data["verdict"].as_str().unwrap(),
-            data["summary"],
-            data["summary_sha256"]
-        ));
-    }
-    let exit_code = if status_only || matches!(campaign.status, Status::Paused | Status::Passed) {
-        0
-    } else {
-        1
-    };
-    Ok(Reply {
-        text,
-        exit_code,
-        data,
-    })
-}
-
 fn interrupted_row(campaign: &Campaign) -> Option<&RowState> {
     campaign
         .rows
@@ -531,13 +465,11 @@ fn advance(
     let areas = selected_areas(spec, options.only)?;
     recover_running_row(store, files, spec, cwd, campaign)?;
     if campaign.status.is_final() {
-        let evidence = (campaign.status == Status::Passed)
-            .then(|| publish_summary(store, campaign, spec))
-            .transpose()?;
-        return reply(campaign, evidence, false);
+        finalize(store, files, spec, campaign)?;
+        return reply(campaign, campaign.artifact.as_ref(), false);
     }
     if stopping(files)? {
-        return record_stop(files, campaign);
+        return record_stop(store, files, spec, campaign);
     }
     if let Some(row) = interrupted_row(campaign) {
         if options.action != "resume" {
@@ -576,7 +508,7 @@ fn advance(
             continue;
         }
         if stopping(files)? {
-            return record_stop(files, campaign);
+            return record_stop(store, files, spec, campaign);
         }
         if row.timeout_secs > options.budget.saturating_sub(clock.elapsed().as_secs()) {
             campaign.status = Status::Paused;
@@ -632,19 +564,19 @@ fn advance(
             runner.execute(store, caps)?
         };
         finish_row(campaign, index, status);
-        files.save(campaign)?;
         if campaign.status.is_final() {
-            return reply(campaign, None, false);
+            finalize(store, files, spec, campaign)?;
+            return reply(campaign, campaign.artifact.as_ref(), false);
         }
+        files.save(campaign)?;
     }
 
     if stopping(files)? {
-        return record_stop(files, campaign);
+        return record_stop(store, files, spec, campaign);
     }
-    let evidence = publish_summary(store, campaign, spec)?;
     campaign.status = Status::Passed;
-    files.save(campaign)?;
-    reply(campaign, Some(evidence), false)
+    finalize(store, files, spec, campaign)?;
+    reply(campaign, campaign.artifact.as_ref(), false)
 }
 
 fn finish_row(campaign: &mut Campaign, index: usize, status: RowStatus) {
@@ -883,79 +815,4 @@ impl RowRun<'_> {
             log_path: self.state_dir.join(log_name(run)),
         }
     }
-}
-
-fn publish_summary(store: &Store, campaign: &Campaign, spec: &Spec) -> io::Result<Evidence> {
-    let rows: Vec<_> = campaign
-        .rows
-        .iter()
-        .filter(|row| row.status != RowStatus::Skipped)
-        .map(|row| {
-            row.summary
-                .clone()
-                .ok_or_else(|| invalid("passing row is missing its summary"))
-        })
-        .collect::<io::Result<_>>()?;
-    let last = campaign
-        .rows
-        .iter()
-        .rfind(|row| row.summary.is_some())
-        .ok_or_else(|| invalid("campaign has no completed rows"))?;
-    let run_id = last
-        .run_id
-        .clone()
-        .filter(|id| skeleton::valid_campaign(id))
-        .ok_or_else(|| invalid("campaign is missing a valid final run id"))?;
-    let covered: Vec<_> = rows
-        .iter()
-        .filter_map(|row| row.area.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let declared = spec.areas.clone().unwrap_or_else(|| covered.clone());
-    let summary = Summary::new(
-        &Identity {
-            run_id,
-            verb: CAMPAIGN_VERB.into(),
-            campaign: campaign.name.clone(),
-            scope_hash: campaign.scope_hash.clone(),
-            source_id: None,
-            tree_hash: None,
-            caps: Caps {
-                wall_secs: spec.rows.last().unwrap().timeout_secs,
-                money: None,
-            },
-        },
-        rows,
-        declared,
-        covered,
-        last.ended_ms
-            .ok_or_else(|| invalid("campaign is missing its end time"))?,
-    );
-    let existing = store
-        .dir()
-        .join("summaries")
-        .join(format!("{}.json", summary.run_id));
-    let (path, sha) = match write_summary(store.dir(), &summary) {
-        Ok(evidence) => evidence,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let mut file = open_private(&existing, OpenOptions::new().read(true))?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            let saved: Summary = serde_json::from_slice(&bytes)?;
-            if saved != summary {
-                return Err(invalid(
-                    "saved campaign summary does not match the campaign",
-                ));
-            }
-            (existing, format!("{:x}", Sha256::digest(&bytes)))
-        }
-        Err(error) => return Err(error),
-    };
-    let path = Path::new("runs").join(path.strip_prefix(store.dir()).map_err(io::Error::other)?);
-    Ok(Evidence {
-        path,
-        sha,
-        verdict: summary.verdict,
-    })
 }

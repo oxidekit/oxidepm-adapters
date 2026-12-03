@@ -88,15 +88,19 @@ impl Spec {
         Ok(file)
     }
 
-    pub fn parse(bytes: &[u8], cwd: &Path) -> io::Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() as u64 > MAX_BYTES {
             return Err(invalid("the spec can have at most 64 KiB"));
         }
         let text = std::str::from_utf8(bytes).map_err(|_| invalid("the spec must be UTF-8"))?;
-        let spec: Self = toml::from_str(text).map_err(|error| {
+        toml::from_str(text).map_err(|error| {
             // Use the parser message without printing a source excerpt.
             invalid(format!("invalid spec: {}", error.message()))
-        })?;
+        })
+    }
+
+    pub fn parse(bytes: &[u8], cwd: &Path) -> io::Result<Self> {
+        let spec = Self::decode(bytes)?;
         if !valid_campaign(&spec.name) {
             return Err(invalid("invalid campaign name"));
         }

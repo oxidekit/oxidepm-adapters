@@ -19,6 +19,10 @@ pub enum SummaryVerdict {
     Fail,
     #[serde(rename = "PARTIAL PASS")]
     PartialPass,
+    #[serde(rename = "CAPPED")]
+    Capped,
+    #[serde(rename = "STOPPED")]
+    Stopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +145,19 @@ pub(crate) fn clean_text(text: &str) -> String {
 
 /// Write a new summary under the store, and return the path and the hash of the file.
 pub fn write_summary(store_dir: &Path, summary: &Summary) -> io::Result<(PathBuf, String)> {
+    let mut summary = summary.clone();
+    summary.verdict = Summary::verdict_from_rows(
+        &summary.rows,
+        &summary.areas_declared,
+        &summary.areas_covered,
+    );
+    write_summary_file(store_dir, &summary)
+}
+
+pub(crate) fn write_summary_file(
+    store_dir: &Path,
+    summary: &Summary,
+) -> io::Result<(PathBuf, String)> {
     let id = &summary.run_id;
     if !crate::skeleton::valid_campaign(id) {
         return Err(io::Error::new(
@@ -154,11 +171,6 @@ pub fn write_summary(store_dir: &Path, summary: &Summary) -> io::Result<(PathBuf
     let mut summary = summary.clone();
     summary.schema = "runs-summary".into();
     summary.version = 1;
-    summary.verdict = Summary::verdict_from_rows(
-        &summary.rows,
-        &summary.areas_declared,
-        &summary.areas_covered,
-    );
     for row in &mut summary.rows {
         row.text = clean_text(&row.text);
     }

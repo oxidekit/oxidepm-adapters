@@ -11,7 +11,7 @@ use crate::files::{check_private_dir, invalid, open_private, private_dir};
 use crate::record::now_ms;
 use crate::skeleton::valid_campaign;
 use crate::spec::MAX_BYTES;
-use crate::summary::SummaryRow;
+use crate::summary::{SummaryRow, SummaryVerdict};
 
 const SCHEMA: u32 = 1;
 
@@ -81,6 +81,13 @@ impl RowState {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SummaryArtifact {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub verdict: SummaryVerdict,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Campaign {
     schema: u32,
     pub name: String,
@@ -90,6 +97,7 @@ pub struct Campaign {
     pub scope_hash: String,
     pub status: Status,
     pub reason: Option<String>,
+    pub(crate) artifact: Option<SummaryArtifact>,
     pub spent_secs: u64,
     pub spent_units: u64,
     pub created_ms: u64,
@@ -114,6 +122,7 @@ impl Campaign {
             scope_hash,
             status: Status::Active,
             reason: None,
+            artifact: None,
             spent_secs: 0,
             spent_units: 0,
             created_ms: now,

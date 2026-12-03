@@ -15,7 +15,7 @@
     "campaign": { "type": "string" },
     "source_id": { "type": ["string", "null"] },
     "tree_hash": { "type": ["string", "null"] },
-    "verdict": { "enum": ["PASS", "FAIL", "PARTIAL PASS"] },
+    "verdict": { "enum": ["PASS", "FAIL", "PARTIAL PASS", "CAPPED", "STOPPED"] },
     "rows": { "type": "array", "items": { "$ref": "#/$defs/row" } },
     "areas_declared": { "type": "array", "items": { "type": "string" } },
     "areas_covered": { "type": "array", "items": { "type": "string" } },

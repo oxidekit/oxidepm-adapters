@@ -284,11 +284,26 @@ fn sample_summaries_match_the_schema_keys_and_enums() {
         text: "the program exited with code 1".into(),
     });
 
+    let mut capped = summary_sample(RowVerdict::Fail {
+        code: FailureCode::Capped,
+        text: "money cap reached".into(),
+    });
+    capped.verdict = SummaryVerdict::Capped;
+    let mut stopped = summary_sample(RowVerdict::Fail {
+        code: FailureCode::Aborted,
+        text: "campaign stopped".into(),
+    });
+    stopped.verdict = SummaryVerdict::Stopped;
+    let protected = summary_sample(RowVerdict::Fail {
+        code: FailureCode::ProtectedPathChanged,
+        text: "protected files changed".into(),
+    });
+
     assert_eq!(
         schema["properties"]["verdict"]["enum"],
-        json!(["PASS", "FAIL", "PARTIAL PASS"])
+        json!(["PASS", "FAIL", "PARTIAL PASS", "CAPPED", "STOPPED"])
     );
-    for summary in [sample, partial, failing] {
+    for summary in [sample, partial, failing, capped, stopped, protected] {
         let value = serde_json::to_value(&summary).unwrap();
         check_keys(&value, &schema);
         assert_eq!(value["schema"], schema["properties"]["schema"]["const"]);

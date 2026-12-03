@@ -14,9 +14,12 @@ commands build on.
 | `oxidepm runs show RUN_ID` | Show every record of one run. |
 | `oxidepm runs verify` | Check the record chain and report the first broken line. |
 | `oxidepm runs-exec CAMPAIGN [--wall SECS] [--money-cap N --unit-cost N --unit-secs N] [--source ID] [--tree HASH] -- PROGRAM [ARGS...]` | Run a program in the current directory under the caps. |
-| `oxidepm runs-campaign start SPEC [--budget SECS]` | Save the spec and begin a campaign. |
+| `oxidepm runs-campaign start SPEC [--budget SECS] [--only AREA[,AREA]]` | Save the spec and begin a campaign. |
 | `oxidepm runs-campaign step NAME [--budget SECS]` | Run pending campaign rows. |
-| `oxidepm runs-campaign status NAME` | Show the saved campaign and row states. |
+| `oxidepm runs-campaign resume NAME [--budget SECS] [--only AREA[,AREA]]` | Verify the original spec and continue an unfinished campaign. |
+| `oxidepm runs-campaign stop NAME` | Request a stop for an unfinished campaign. |
+| `oxidepm runs-campaign status NAME` | Show the current verdict, rows and totals. |
+| `oxidepm runs-campaign report NAME` | Show the verdict, rows and summary checksum. |
 
 The global `--dry-run` flag shows what `noop`, `runs-exec`, or `runs-campaign`
 would do. It starts nothing, takes no lock and writes no record. Use `--json`
@@ -127,6 +130,7 @@ oxidepm --dry-run runs-campaign start soak.toml
 oxidepm runs-campaign start soak.toml --budget 1200
 oxidepm runs-campaign status nightly
 oxidepm runs-campaign step nightly --budget 1200
+oxidepm runs-campaign report nightly --json
 ```
 
 Save the spec as TOML under the project directory. This example assumes
@@ -174,9 +178,18 @@ against the project directory. If `areas` is present, a row's area must
 appear in it.
 
 The optional `total_wall_secs` caps cumulative row time at up to seven days.
-Measured row time is rounded up to whole seconds. The optional `money`
-table has all three fields and applies across every call. Runs counts the
-declared cost once at row start and for each additional `unit_secs`.
+Each completed row's time is rounded up to whole seconds. Runs starts a row
+only when its full timeout fits in the remaining wall time. The optional
+`money` table applies across every call. Runs counts the declared unit cost at
+row start and each additional `unit_secs`. A row starts only when the remaining
+budget covers its first unit. The money cap is an accounting number supplied by
+the caller. Runs only counts those units. The report and run record give the cap
+reason and identify a row that could not start.
+
+Protected paths are checked before and after each row. Runs walks them read-only,
+skips symlinks and records entries it could not read. It compares size and
+modification time for existing files. Removing or changing a file fails the
+row with `protected_path_changed`. A row may add new files.
 
 Runs looks up bare program names in `/usr/local/bin`, `/usr/bin`, then
 `/bin`. The target must be an executable regular file under `/usr`, `/bin`
@@ -200,17 +213,49 @@ uppercase letters, digits or underscores. Values can have up to 512 bytes.
 Runs reserves `PATH`, `HOME`, `TMPDIR` and names starting with `LD_`,
 `DYLD_` or `OXIDEPM_`.
 
-A dry run validates the spec and resolves every program without writing
-state or starting any rows. A regular start saves a private copy of the spec
-and records row state under `runs/campaigns/NAME/` in adapter state. Later
-calls use that copy. The campaign stops on the first failed row and marks
-the later rows skipped. If a previous call leaves a row marked `running`,
-`step` marks it `interrupted`, keeps the campaign paused and tells you to
-check `oxidepm reap --all --list`. The saved process IDs are for reference.
+A dry run validates the spec and resolves the selected programs. A regular
+start saves a private copy of the spec alongside the row state under
+`runs/campaigns/NAME/` in adapter state. Campaign names identify saved runs.
 
-When all rows pass, Runs writes a summary and prints its SHA-256. The
-summary reports `PARTIAL PASS` when the passing rows cover a strict subset
-of the areas in the spec.
+`step` uses the saved copy. `resume` also checks the original spec file. Resume
+exits 3 if its SHA-256 changed or the working directory or command scope
+differs. Supply a new campaign name for a different scope. A passed, failed,
+capped or stopped campaign is finished.
+
+If the adapter dies during a row, the next `step` or `resume` records the run
+as aborted and marks the row interrupted. Check `oxidepm reap --all --list`
+for surviving processes. Resume exits 3 until you pass
+`--rerun-interrupted`. Each row must be safe to run again. Run totals reflect
+the time and cost measured by completed supervision.
+
+`stop` is safe to repeat. A live step sees the stop request and ends its
+current process group. It records the row as aborted and the campaign as
+stopped. An idle campaign is marked stopped immediately. A row's run record
+shows that its group was swept and which signals were sent.
+
+Start or resume with `--only core,docs` to select declared areas. The campaign
+marks excluded rows skipped. A successful campaign with missing area coverage
+is labelled `PARTIAL PASS` in text and JSON. A failure stops the campaign and
+skips later rows.
+
+`report` and `status` show the current verdict, each row's status, seconds and
+code, and overall seconds and units. Finished campaigns include a summary path
+and its SHA-256. Unfinished campaigns show `paused`. Use the global `--json`
+flag to get the structured result.
+
+This OxidePM app steps a campaign from its project directory at the top of
+every hour. Stepping has fixture coverage. The cron example has not been run
+against a long soak.
+
+```toml
+[[apps]]
+name = "nightly-step"
+binary = "/usr/local/bin/oxidepm"
+args = ["runs-campaign", "step", "nightly"]
+cwd = "/work/checks"
+restart = "never"
+restart_cron = "0 * * * *"
+```
 
 ## Grant
 
