@@ -1,5 +1,9 @@
 //! Repeated test runs and per-test results.
 
+mod parse;
+
+pub use parse::{Parsed, Parser, TestResult};
+
 use std::io;
 use std::path::Path;
 
@@ -34,13 +38,7 @@ impl ScanRequest {
         let runs = whole(&mut options, "--runs", 20, 200)? as u16;
         let format = exec_option(&mut options, "--format")?.unwrap_or_else(|| "cargo".into());
         let pattern = exec_option(&mut options, "--line-regex")?;
-        if !matches!(format.as_str(), "cargo" | "tap" | "regex")
-            || (format == "regex") != pattern.is_some()
-        {
-            return Err(usage(
-                "--format must be cargo, tap or regex and regex requires --line-regex",
-            ));
-        }
+        Parser::new(&format, pattern.as_deref())?;
         let timeout = whole(&mut options, "--timeout", 600, 3300)?;
         let budget = whole(&mut options, "--budget", 3000, 3300)?;
         if !options.is_empty() {

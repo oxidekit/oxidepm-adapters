@@ -11,31 +11,34 @@ use serde::{Deserialize, Serialize};
 use crate::caps::Ended;
 
 const MAX_PATTERN_CHARS: usize = 256;
-const MAX_LINE_BYTES: u64 = 64 * 1024;
-const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_LINE_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct PassRule(Regex);
 
 impl PassRule {
     pub fn new(source: &str) -> io::Result<Self> {
-        if source.chars().nth(MAX_PATTERN_CHARS).is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("a line pattern can have at most {MAX_PATTERN_CHARS} characters"),
-            ));
-        }
-        RegexBuilder::new(source)
-            .size_limit(1024 * 1024)
-            .dfa_size_limit(4 * 1024 * 1024)
-            .build()
-            .map(Self)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+        bounded_pattern(source).map(Self)
     }
 
     pub fn source(&self) -> &str {
         self.0.as_str()
     }
+}
+
+pub(crate) fn bounded_pattern(source: &str) -> io::Result<Regex> {
+    if source.chars().nth(MAX_PATTERN_CHARS).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a line pattern can have at most {MAX_PATTERN_CHARS} characters"),
+        ));
+    }
+    RegexBuilder::new(source)
+        .size_limit(1024 * 1024)
+        .dfa_size_limit(4 * 1024 * 1024)
+        .build()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
 #[derive(Debug, Clone)]
