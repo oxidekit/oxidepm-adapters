@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use oxidepm_adapter_sdk::{Host, HostError};
+use oxidepm_adapter_sdk::{Host, HostError, RequestOptions};
 use serde_json::Value;
 
 /// The most a request waits for the daemon.
@@ -29,6 +29,11 @@ pub trait Daemon: Send + Sync {
     /// Send `request` (the object the CLI would send) and return the response object.
     async fn call(&self, request: Value) -> Result<Value, Fail>;
 
+    /// Send a request with dry-run and end-user options.
+    async fn call_with(&self, request: Value, _options: RequestOptions) -> Result<Value, Fail> {
+        self.call(request).await
+    }
+
     async fn audit_note(&self, _text: String) {}
 }
 
@@ -44,7 +49,12 @@ impl Daemon for HostDaemon {
     }
 
     async fn call(&self, request: Value) -> Result<Value, Fail> {
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.host.request(request)).await {
+        self.call_with(request, RequestOptions::default()).await
+    }
+
+    async fn call_with(&self, request: Value, options: RequestOptions) -> Result<Value, Fail> {
+        match tokio::time::timeout(REQUEST_TIMEOUT, self.host.request_with(request, options)).await
+        {
             Err(_) => Err(Fail::Timeout),
             Ok(Ok(response)) => Ok(response),
             Ok(Err(HostError::Gone)) => Err(Fail::Gone),

@@ -5,6 +5,7 @@
 //! key = "..."                        # generated the first time the adapter starts
 //! origin = "http://localhost:3000"   # optional: the one web page allowed to call the API
 //! allowed_hosts = ["pm.example.org"] # optional: names the Host header may carry besides the bound address
+//! controls = false                   # enable confirmed lifecycle routes
 //! ```
 //!
 //! A file that does not parse is an error: the adapter then listens nowhere and says why. It is
@@ -28,6 +29,7 @@ pub struct Config {
     pub key: Option<String>,
     pub origin: Option<String>,
     pub allowed_hosts: Vec<String>,
+    pub controls: bool,
     pub lanes: LanesConfig,
     pub sources: SourcesConfig,
 }
@@ -39,6 +41,7 @@ impl Default for Config {
             key: None,
             origin: None,
             allowed_hosts: Vec::new(),
+            controls: false,
             lanes: LanesConfig::default(),
             sources: SourcesConfig::default(),
         }
@@ -88,6 +91,8 @@ struct File {
     origin: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     allowed_hosts: Vec<String>,
+    #[serde(default)]
+    controls: bool,
     #[serde(default)]
     lanes: LanesConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -189,6 +194,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         key: file.key,
         origin: file.origin,
         allowed_hosts,
+        controls: file.controls,
         lanes: file.lanes,
         sources: file.sources,
     })
@@ -201,6 +207,7 @@ pub fn render(config: &Config) -> String {
         key: config.key.clone(),
         origin: config.origin.clone(),
         allowed_hosts: config.allowed_hosts.clone(),
+        controls: config.controls,
         lanes: config.lanes,
         sources: config.sources.clone(),
     };
@@ -231,6 +238,16 @@ mod tests {
         assert_eq!(c, Config::default());
         assert_eq!(c.listen.to_string(), "127.0.0.1:9615");
         assert!(c.key.is_none() && c.origin.is_none() && c.allowed_hosts.is_empty());
+    }
+
+    #[test]
+    fn controls_are_off_by_default_and_round_trip_as_a_boolean() {
+        assert!(render(&Config::default()).contains("controls = false"));
+        let enabled = parse("controls = true").unwrap();
+        assert!(render(&enabled).contains("controls = true"));
+        assert_eq!(parse(&render(&enabled)).unwrap(), enabled);
+        assert!(parse("controls = \"true\"").is_err());
+        assert!(parse("control = true").is_err());
     }
 
     #[test]
@@ -302,6 +319,7 @@ mod tests {
             key: Some(KEY.to_string()),
             origin: Some("https://pm.example.org".to_string()),
             allowed_hosts: vec!["pm.example.org".to_string()],
+            controls: true,
             lanes: LanesConfig {
                 stuck_after_secs: 30,
                 stale_after_secs: 86_400,
