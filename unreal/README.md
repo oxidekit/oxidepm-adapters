@@ -175,6 +175,46 @@ manual attachment to the ledger.
 The BuildCookRun skip flags in `src/flags.json` still need verification against a real engine.
 Daemon integration tests use a fake engine. A real package is an owner step.
 
+### Low-end (SM5) package
+
+Supply the low settings in your own file inside the project. The adapter uses that file's
+complete contents for the build, cook and package phases.
+
+```sh
+oxidepm unreal-package build --engine /opt/engine-view --project Sample.uproject \
+  --variant sm5-low --low-config Config/LowSettings.ini
+oxidepm --dry-run unreal-package recover
+oxidepm unreal-package recover
+```
+
+The default target is `Config/DefaultEngine.ini`. Use `--swap-target Config/Other.ini`
+to replace a different `.ini` file in the project's `Config` directory. Relative target
+paths start at the directory containing the `.uproject`. Relative low-config paths start
+at the working directory. Both files must be distinct regular files inside the project and
+at most 4 MiB each. The target itself must be a regular file with ordinary
+permissions and no world write access. Its resolved parent directory must be writable and stay under `Config`. A resumed run uses the original
+config paths and checksums.
+
+Before replacing the target, the adapter saves a checked copy in
+`PROJECT/.oxidepm/unreal/backup/SWAP_ID/original.ini` and records it in the private adapter
+state directory at `unreal/swaps/SWAP_ID.json`. A normal finish, phase failure, timeout,
+panic or adapter shutdown restores the original bytes and permissions. The adapter removes
+the journal and backup after verification. The package result reports the swap ID and
+restore status. The archive name ends in `-sm5low` and its manifest records the variant,
+restore status and both SHA-256 checksums.
+
+If the adapter is killed, the next `unreal-package` invocation checks for interrupted swaps
+before running its command. Run `oxidepm unreal-package recover` from the affected project
+to recover without starting a build. A dry run lists the checks without writing files.
+Recovery uses the adapter's process identity and private lock to leave active swaps alone.
+
+If the target's checksum differs from both expected values, or the backup fails verification,
+the adapter reports a blocked restore and keeps the files for inspection. A package with a
+blocked restore reports `ok: false` and `fail_kind: restore_blocked`, even if UAT succeeded.
+Compare the reported paths and checksums. If the backup matches the original checksum,
+save any edits you want to keep, copy the backup over the target by hand, and run recovery
+again to verify the target and remove the backup and journal.
+
 ## Standard flags
 
 The flags are a table (`src/flags.json`), keyed by engine `major.minor`, with one list per kind. Each
