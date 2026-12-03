@@ -1,7 +1,7 @@
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult, OutputStream};
 use serde_json::json;
 
-use super::service::{check_plan, finish, parse_args, Emit};
+use super::service::{check_plan, finish, parse_args_with_request, CommonArgs, Emit};
 use super::shell::{cwd_command, shell_quote, valid_branch};
 use super::ssh::{SshRunner, Step};
 
@@ -11,57 +11,114 @@ pub fn pull_command(cwd: &str, branch: &str) -> String {
     format!("{cwd}git pull origin -- {}", shell_quote(branch))
 }
 
+pub struct DeployArgs<'a> {
+    pub common: CommonArgs<'a>,
+    pub branch: Option<&'a str>,
+    pub restart: &'a str,
+    pub post: Option<&'a str>,
+    pub remote_bin: &'a str,
+    pub approval: Option<&'a str>,
+}
+
+impl<'a> DeployArgs<'a> {
+    pub fn parse(call: &'a InvokeParams, allow_approval: bool) -> Result<Self, String> {
+        let mut branch = None;
+        let mut restart = "all";
+        let mut post = None;
+        let mut remote_bin = "oxidepm";
+        let mut approval = None;
+        let common = parse_args_with_request(call, allow_approval, |flag, value| {
+            match flag {
+                "--branch" if valid_branch(value) => branch = Some(value),
+                "--branch" => return Err("Invalid Git branch name".into()),
+                "--restart" => restart = value,
+                "--post" => post = Some(value),
+                "--remote-bin" => remote_bin = value,
+                "--approval" if allow_approval && approval.is_none() => approval = Some(value),
+                _ => return Err(format!("Unknown argument {flag}")),
+            }
+            Ok(())
+        })?;
+        if common.request && approval.is_some() {
+            return Err("Use either --request or --approval".into());
+        }
+        Ok(Self {
+            common,
+            branch,
+            restart,
+            post,
+            remote_bin,
+            approval,
+        })
+    }
+
+    pub fn resolve_branch(&self, step: MakeStep) -> Step {
+        step(
+            "resolve_branch",
+            self.common.host,
+            format!(
+                "{}git rev-parse --abbrev-ref HEAD",
+                cwd_command(self.common.cwd)
+            ),
+        )
+    }
+
+    pub fn steps(&self, branch: &str, step: MakeStep) -> Vec<Step> {
+        let host = self.common.host;
+        let cwd = cwd_command(self.common.cwd);
+        let mut steps = vec![step("git_pull", host, pull_command(&cwd, branch))];
+        if let Some(command) = self.post {
+            steps.push(step("post", host, format!("{cwd}{command}")));
+        }
+        steps.push(step(
+            "restart",
+            host,
+            format!(
+                "{} restart {}",
+                shell_quote(self.remote_bin),
+                shell_quote(self.restart)
+            ),
+        ));
+        steps
+    }
+}
+
+type MakeStep = fn(&'static str, &str, String) -> Step;
+pub const CURRENT_BRANCH: &str = "<current branch>";
+
+pub fn step_action(step: &str) -> (&'static str, &'static str, i32) {
+    match step {
+        "git_pull" => ("Pulling from origin", "Git pull failed", 1),
+        "post" => (
+            "Running the post-deploy command",
+            "Post-deploy command failed",
+            1,
+        ),
+        _ => (
+            "Restarting remote processes",
+            "Deploy incomplete: remote restart failed",
+            3,
+        ),
+    }
+}
+
 pub async fn run(
     runner: &impl SshRunner,
     call: &InvokeParams,
     emit: &mut Emit<'_>,
 ) -> Result<InvokeResult, String> {
-    let mut branch = None;
-    let mut restart = "all";
-    let mut post = None;
-    let mut remote_bin = "oxidepm";
-    let args = parse_args(call, |flag, value| {
-        match flag {
-            "--branch" if valid_branch(value) => branch = Some(value),
-            "--branch" => return Err("Invalid Git branch name".into()),
-            "--restart" => restart = value,
-            "--post" => post = Some(value),
-            "--remote-bin" => remote_bin = value,
-            _ => return Err(format!("Unknown argument {flag}")),
-        }
-        Ok(())
-    })?;
-    let host = args.host;
-    let cwd = cwd_command(args.cwd);
-    let dry_run = args.dry_run;
-    let resolution = branch.is_none().then(|| {
-        Step::new(
-            "resolve_branch",
-            host,
-            format!("{cwd}git rev-parse --abbrev-ref HEAD"),
-        )
-    });
-    let mut steps = vec![Step::new(
-        "git_pull",
-        host,
-        pull_command(&cwd, branch.unwrap_or("<current branch>")),
-    )];
-    if let Some(command) = post {
-        steps.push(Step::new("post", host, format!("{cwd}{command}")));
-    }
-    steps.push(Step::new(
-        "restart",
-        host,
-        format!(
-            "{} restart {}",
-            shell_quote(remote_bin),
-            shell_quote(restart)
-        ),
-    ));
+    let args = DeployArgs::parse(call, false)?;
+    let host = args.common.host;
+    let cwd = cwd_command(args.common.cwd);
+    let branch = args.branch;
+    let dry_run = args.common.dry_run;
+    let post = args.post;
+    let resolution = branch.is_none().then(|| args.resolve_branch(Step::new));
+    let mut steps = args.steps(branch.unwrap_or(CURRENT_BRANCH), Step::new);
 
     let mut fields = json!({
         "host": host,
-        "branch": branch.or(dry_run.then_some("<current branch>")),
+        "branch": branch.or(dry_run.then_some(CURRENT_BRANCH)),
         "dry_run": dry_run,
         "post": post,
     });
@@ -98,19 +155,7 @@ pub async fn run(
     }
 
     for mut step in steps {
-        let (label, failure, code) = match step.step {
-            "git_pull" => ("Pulling from origin", "Git pull failed", 1),
-            "post" => (
-                "Running the post-deploy command",
-                "Post-deploy command failed",
-                1,
-            ),
-            _ => (
-                "Restarting remote processes",
-                "Deploy incomplete: remote restart failed",
-                3,
-            ),
-        };
+        let (label, failure, code) = step_action(step.step);
         step.run(label, dry_run, runner, emit).await;
         let failed = step.failed();
         completed.push(step);

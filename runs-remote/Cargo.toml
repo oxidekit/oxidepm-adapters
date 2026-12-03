@@ -8,6 +8,8 @@ description = "Deploy and inspect remote hosts over SSH"
 
 [dependencies]
 oxidepm-adapter-proto.workspace = true
+oxidepm-adapter-runs = { path = "../runs" }
+oxidepm-adapter-runs-kit = { path = "../runs-kit" }
 oxidepm-adapter-sdk = { path = "../sdk" }
 tokio = { workspace = true, features = ["process"] }
 async-trait.workspace = true
@@ -17,3 +19,7 @@ serde_json.workspace = true
 [[bin]]
 name = "oxidepm-runs-remote"
 path = "src/main.rs"
+
+[dev-dependencies]
+oxidepm-runtime-testkit = { path = "../runtime-testkit" }
+tempfile = "3"

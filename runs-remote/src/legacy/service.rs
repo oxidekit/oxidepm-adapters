@@ -107,21 +107,32 @@ pub struct CommonArgs<'a> {
     pub host: &'a str,
     pub cwd: Option<&'a str>,
     pub dry_run: bool,
+    pub request: bool,
 }
 
 pub fn parse_args<'a>(
     call: &'a InvokeParams,
+    set_option: impl FnMut(&str, &'a str) -> Result<(), String>,
+) -> Result<CommonArgs<'a>, String> {
+    parse_args_with_request(call, false, set_option)
+}
+
+pub fn parse_args_with_request<'a>(
+    call: &'a InvokeParams,
+    allow_request: bool,
     mut set_option: impl FnMut(&str, &'a str) -> Result<(), String>,
 ) -> Result<CommonArgs<'a>, String> {
     let mut host = None;
     let mut cwd = None;
     let mut dry_run = call.dry_run;
     let mut literal = false;
+    let mut request = false;
     let mut args = call.argv.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
             "--" if !literal => literal = true,
             "--dry-run" if !literal => dry_run = true,
+            "--request" if !literal && allow_request => request = true,
             _ if literal || !arg.starts_with('-') => {
                 if !valid_host(arg) {
                     return Err("Invalid SSH host".into());
@@ -154,6 +165,7 @@ pub fn parse_args<'a>(
         host: host.ok_or("An SSH host is required")?,
         cwd,
         dry_run,
+        request,
     })
 }
 

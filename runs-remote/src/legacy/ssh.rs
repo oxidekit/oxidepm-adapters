@@ -1,4 +1,5 @@
 use std::io;
+use std::path::Path;
 use std::process::Stdio;
 
 use async_trait::async_trait;
@@ -25,23 +26,27 @@ pub struct SystemSsh;
 #[async_trait]
 impl SshRunner for SystemSsh {
     async fn run(&self, argv: &[String]) -> io::Result<SshOutput> {
-        let mut child = Command::new("ssh")
-            .args(argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
-        let (status, stdout, stderr) =
-            tokio::try_join!(child.wait(), read_output(stdout), read_output(stderr))?;
-        Ok(SshOutput {
-            exit_code: status.code(),
-            stdout,
-            stderr,
-        })
+        run_program(Path::new("ssh"), argv).await
     }
+}
+
+pub async fn run_program(program: &Path, argv: &[String]) -> io::Result<SshOutput> {
+    let mut child = Command::new(program)
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (status, stdout, stderr) =
+        tokio::try_join!(child.wait(), read_output(stdout), read_output(stderr))?;
+    Ok(SshOutput {
+        exit_code: status.code(),
+        stdout,
+        stderr,
+    })
 }
 
 // Keep reading after the capture fills so the remote command can finish normally.
@@ -77,19 +82,27 @@ pub struct Step {
     pub stderr: String,
 }
 
+const SSH_OPTIONS: &[&str] = &["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+
 impl Step {
     pub fn new(step: &'static str, host: &str, command: String) -> Self {
-        let argv = [
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "--",
-            host,
-            &command,
-        ]
-        .map(String::from)
-        .into();
+        Self::with_options(step, host, command, SSH_OPTIONS)
+    }
+
+    pub(crate) fn strict(step: &'static str, host: &str, command: String) -> Self {
+        let mut options = SSH_OPTIONS.to_vec();
+        // Keep the local agent available for authentication and disable agent forwarding.
+        options.extend(["-o", "StrictHostKeyChecking=yes", "-a"]);
+        Self::with_options(step, host, command, &options)
+    }
+
+    fn with_options(step: &'static str, host: &str, command: String, options: &[&str]) -> Self {
+        let argv = options
+            .iter()
+            .copied()
+            .chain(["--", host, &command])
+            .map(str::to_owned)
+            .collect();
         Self {
             step,
             argv,

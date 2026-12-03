@@ -1,0 +1,76 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult, OutputStream};
+use oxidepm_adapter_runs_kit::{actor::require_human, approval::HostCall};
+
+use crate::legacy::service::{answer, Emit};
+use crate::legacy::ssh::run_program;
+use crate::{remote_deploy, SshOutput, SshRunner};
+
+pub const NAME: &str = "runs-remote";
+const USAGE: &str = "Usage: oxidepm [--dry-run] runs-remote deploy HOST [--cwd DIR] [--branch B] [--restart T] [--post CMD] [--remote-bin P] [--request | --approval ID]\n       oxidepm [--dry-run] runs-remote diff HOST [--cwd DIR] [--count N]";
+
+pub struct Tools {
+    pub ssh: PathBuf,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self { ssh: "ssh".into() }
+    }
+}
+
+#[async_trait]
+impl SshRunner for Tools {
+    async fn run(&self, argv: &[String]) -> io::Result<SshOutput> {
+        run_program(&self.ssh, argv).await
+    }
+}
+
+/// Invoke from a blocking task on a running Tokio runtime.
+pub fn invoke(
+    runner: &impl SshRunner,
+    host: &dyn HostCall,
+    state: &Path,
+    mut call: InvokeParams,
+    emit: &mut Emit<'_>,
+) -> InvokeResult {
+    use serde_json::json;
+
+    if let Err(error) = require_human(&call.actor) {
+        emit(OutputStream::Stderr, &error);
+        return answer(1, json!({"error": error}));
+    }
+    let command = call.argv.first().map(String::as_str);
+    if matches!(command, Some("-h" | "--help"))
+        || matches!(call.argv.as_slice(), [_, flag] if flag == "--help" || flag == "-h")
+    {
+        emit(OutputStream::Stdout, USAGE);
+        return answer(0, json!({"usage": USAGE}));
+    }
+
+    let result = match command {
+        Some("deploy") => {
+            call.argv.remove(0);
+            remote_deploy::run(runner, host, state, &call, emit)
+        }
+        _ => Err(invalid("Expected a deploy or diff subcommand")),
+    };
+    result.unwrap_or_else(|error| {
+        let message = error.to_string();
+        let message = &message[..message.floor_char_boundary(2048)];
+        emit(OutputStream::Stderr, message);
+        let code = if error.kind() == io::ErrorKind::InvalidInput {
+            2
+        } else {
+            1
+        };
+        answer(code, json!({"error": message}))
+    })
+}
+
+pub fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
