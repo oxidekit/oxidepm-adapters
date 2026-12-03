@@ -1926,6 +1926,7 @@ dependencies = [
  "chrono",
  "libc",
  "oxidepm-adapter-proto",
+ "oxidepm-adapter-runs-kit",
  "oxidepm-adapter-sdk",
  "oxidepm-core",
  "oxidepm-runtime-testkit",
