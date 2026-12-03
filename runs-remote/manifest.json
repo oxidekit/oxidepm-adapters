@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "name": "runs-remote",
+  "version": "0.5.0-rc.4",
+  "kind": "tool",
+  "summary": "Plan approved deployments and inspect remote Git checkouts over SSH.",
+  "description": "Uses the person's SSH configuration and agent to inspect a remote Git checkout or apply an approved pull, optional post-deploy command, and restart.",
+  "tags": ["runs-remote"],
+  "protocol": [1],
+  "min_daemon": "0.1.0",
+  "exec": "oxidepm-runs-remote",
+  "provides": {
+    "verbs": [
+      {
+        "name": "runs-remote",
+        "summary": "Plan or carry out an approved deploy, or inspect a remote checkout.",
+        "tier": "dangerous",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 900,
+        "args_summary": "deploy HOST [--cwd DIR] [--branch B] [--restart T] [--post CMD] [--remote-bin P] [--request | --approval ID] | diff HOST [--cwd DIR] [--count N]"
+      }
+    ]
+  },
+  "permissions": {
+    "host": {"level": "read", "scope": "opted-in"},
+    "events": [],
+    "env_pass": ["SSH_AUTH_SOCK", "HOME"],
+    "connect_env_socket": ["SSH_AUTH_SOCK"],
+    "network": {"mode": "outbound", "hosts": []},
+    "fs": {"read": ["any"], "write": ["$STATE"]},
+    "spawn": {"mode": "named", "names": ["ssh"]},
+    "memory_mb": 64,
+    "requires_enforcement": []
+  }
+}
