@@ -153,6 +153,18 @@ fn samples_an_opted_in_app_and_times_a_local_probe() {
     assert_eq!(last["fds"], Value::Null);
     assert_eq!(last["disk_bytes"], Value::Null);
     assert!(last["probe_ms"].is_u64());
+    let stored = reply(
+        &env,
+        &[
+            "--json",
+            "runs-soak",
+            "series",
+            "fixture-soak",
+            "--last",
+            "10",
+        ],
+    );
+    assert_eq!(stored["samples"][0]["disk_bytes"], 10);
     let pid = fs::read_to_string(cwd.join("probe.pid"))
         .unwrap()
         .trim()

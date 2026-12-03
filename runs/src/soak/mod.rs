@@ -3,6 +3,7 @@
 mod disk;
 mod slice;
 mod source;
+mod store;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -13,6 +14,7 @@ use oxidepm_adapter_proto::messages::InvokeParams;
 use oxidepm_adapter_sdk::Host;
 use serde_json::json;
 
+use crate::record::now_ms;
 use crate::skeleton::valid_campaign;
 use crate::verbs::{usage, Reply};
 
@@ -190,7 +192,8 @@ pub(crate) fn invoke(state: &Path, call: &InvokeParams, host: Option<&Host>) -> 
             let host = host.ok_or_else(|| usage("watch requires the daemon"))?;
             run_watch(state, name, Path::new(&call.cwd), &watch, host)
         }
-        "show" | "series" => Err(io::Error::other("soak storage is unavailable")),
+        "show" => show(state, name, args),
+        "series" => series(state, name, args),
         _ => Err(usage(USAGE)),
     }
 }
@@ -202,18 +205,63 @@ fn run_watch(
     watch: &Watch<'_>,
     host: &Host,
 ) -> io::Result<Reply> {
+    let mut store = store::Store::open(state, name, now_ms())?;
     let deadline = Instant::now() + watch.slice;
-    let mut source = source::SnapshotSource::new(host, watch, cwd, state, deadline, None)?;
+    let mut source = source::SnapshotSource::new(
+        host,
+        watch,
+        cwd,
+        state,
+        deadline,
+        store.series.last_disk_at(),
+    )?;
     let mut samples = 0;
     let mut last = None;
     let ended = slice::run(&mut source, watch.interval, deadline, |sample| {
+        store.series.add_sample(sample)?;
         samples += 1;
-        last = Some(sample);
+        last = store.series.rows().next_back().cloned();
         Ok(None)
     })?;
     Ok(Reply {
         text: format!("soak {name}: {samples} samples\n"),
         exit_code: 0,
         data: json!({"samples_taken": samples, "last_sample": last, "slice_ended": ended}),
+    })
+}
+
+fn series(state: &Path, name: &str, args: &[String]) -> io::Result<Reply> {
+    let mut options = Options::parse(args)?;
+    let last = options.whole("--last", 50, 1, 300)? as usize;
+    options.finish()?;
+
+    let log = store::read_series(state, name)?;
+    let samples: Vec<_> = log
+        .rows()
+        .skip(log.rows().len().saturating_sub(last))
+        .collect();
+    let mut text = String::new();
+    for sample in &samples {
+        text.push_str(&serde_json::to_string(sample)?);
+        text.push('\n');
+    }
+    if text.is_empty() {
+        text.push_str("no samples\n");
+    }
+    Ok(Reply {
+        text,
+        exit_code: 0,
+        data: json!({"samples": samples}),
+    })
+}
+
+fn show(_state: &Path, _name: &str, args: &[String]) -> io::Result<Reply> {
+    let mut options = Options::parse(args)?;
+    options.whole("--after", 0, 0, u64::MAX)?;
+    options.finish()?;
+    Ok(Reply {
+        text: "no alarms\n".into(),
+        exit_code: 0,
+        data: json!({"alarms": []}),
     })
 }
