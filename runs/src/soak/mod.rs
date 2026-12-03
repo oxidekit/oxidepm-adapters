@@ -4,6 +4,7 @@ mod disk;
 mod slice;
 mod source;
 mod store;
+mod trend;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -217,16 +218,25 @@ fn run_watch(
     )?;
     let mut samples = 0;
     let mut last = None;
+    let mut fits = BTreeMap::new();
     let ended = slice::run(&mut source, watch.interval, deadline, |sample| {
         store.series.add_sample(sample)?;
         samples += 1;
         last = store.series.rows().next_back().cloned();
+        if let Some(last) = &last {
+            let evaluation = trend::Evaluation::new(
+                watch,
+                store.series.rows().map(|point| &point.sample),
+                &last.sample,
+            );
+            fits = evaluation.fits;
+        }
         Ok(None)
     })?;
     Ok(Reply {
         text: format!("soak {name}: {samples} samples\n"),
         exit_code: 0,
-        data: json!({"samples_taken": samples, "last_sample": last, "slice_ended": ended}),
+        data: json!({"samples_taken": samples, "last_sample": last, "slice_ended": ended, "fits": fits}),
     })
 }
 
