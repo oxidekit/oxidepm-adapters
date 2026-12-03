@@ -28,6 +28,7 @@ const USAGE: &str =
        [--resume ID] [--platform P] [--config C]
        [--low-config FILE] [--swap-target Config/DefaultEngine.ini]
        unreal-package status ID
+       unreal-package recover
 ";
 const WORK: &str = ".oxidepm/unreal";
 const DEFAULT_ARCHIVE_ROOT: &str = ".oxidepm/unreal/archives";
@@ -35,19 +36,6 @@ const VERB_LIMIT_SECS: u64 = 3600;
 // Leave time for the adapter to stop UAT, sync state and reply before the relay closes.
 const BUDGET_LIMIT_SECS: u64 = 3500;
 const PHASE_LIMIT: Duration = Duration::from_secs(3300);
-
-trait Variant {
-    fn before(&self, _recipe: &Recipe) -> Result<(), Refused> {
-        Ok(())
-    }
-
-    fn after(&self, _recipe: &Recipe) -> Result<(), Refused> {
-        Ok(())
-    }
-}
-
-struct Normal;
-impl Variant for Normal {}
 
 fn check_variant(name: &str) -> Result<(), Refused> {
     match name {
@@ -154,7 +142,12 @@ impl Build {
         Ok(build)
     }
 
-    fn new_state(&self, cwd: &Path, dry_run: bool) -> Result<State, Refused> {
+    fn new_state(
+        &self,
+        cwd: &Path,
+        state_dir: &Path,
+        dry_run: bool,
+    ) -> Result<(State, Option<fs::File>), Refused> {
         let engine = self
             .engine
             .as_deref()
@@ -167,14 +160,10 @@ impl Build {
         let project = check_project(cwd, project)?;
         let project_dir = project.parent().expect("project file has a parent");
         let variant = self.variant.as_deref().unwrap_or("normal");
+        let project_lock = lock_project(state_dir, cwd, project_dir, variant, dry_run)?;
         let swap_config = self.swap_config(cwd, project_dir, variant)?;
-        if let Some(config) = &swap_config {
-            if !dry_run {
-                config.check_writable(cwd, project_dir)?;
-                return Err(Refused(
-                    "sm5-low is available in the next release of this adapter".into(),
-                ));
-            }
+        if let Some(config) = swap_config.as_ref().filter(|_| !dry_run) {
+            config.check_writable(cwd, project_dir)?;
         }
         let archive_root = self
             .archive_root
@@ -199,23 +188,26 @@ impl Build {
         );
         let archive_dir = record::choose_archive(cwd, &archive_root, time, &commit, dry_run)
             .map_err(io_error("archive directory"))?;
-        Ok(State::new(
-            id,
-            Recipe {
-                cwd: cwd.to_owned(),
-                project,
-                engine,
-                engine_version,
-                variant: variant.into(),
-                swap_config,
-                platform: self.platform.clone().unwrap_or_else(|| "Linux".into()),
-                config: self.config.clone().unwrap_or_else(|| "Development".into()),
-                commit,
-                dirty,
-                archive_dir,
-                flags,
-            },
-            created_ms,
+        Ok((
+            State::new(
+                id,
+                Recipe {
+                    cwd: cwd.to_owned(),
+                    project,
+                    engine,
+                    engine_version,
+                    variant: variant.into(),
+                    swap_config,
+                    platform: self.platform.clone().unwrap_or_else(|| "Linux".into()),
+                    config: self.config.clone().unwrap_or_else(|| "Development".into()),
+                    commit,
+                    dirty,
+                    archive_dir,
+                    flags,
+                },
+                created_ms,
+            ),
+            project_lock,
         ))
     }
 
@@ -379,6 +371,23 @@ fn lock(state_dir: &Path, id: &str) -> Result<EngineLock, Refused> {
         .ok_or_else(|| Refused(format!("package {id} is already running")))
 }
 
+fn lock_project(
+    state_dir: &Path,
+    cwd: &Path,
+    project: &Path,
+    variant: &str,
+    dry_run: bool,
+) -> Result<Option<fs::File>, Refused> {
+    if dry_run {
+        return Ok(None);
+    }
+    let project_lock = swap::try_project_lock(cwd, project, variant == "sm5-low")
+        .map_err(io_error("project lock"))?
+        .ok_or_else(|| Refused(format!("project is busy: {}", project.display())))?;
+    swap::ensure_clear(state_dir, project).map_err(io_error("check project config"))?;
+    Ok(Some(project_lock))
+}
+
 struct Runner<'a> {
     state_dir: &'a Path,
     out: &'a Output,
@@ -439,6 +448,35 @@ impl Runner<'_> {
                 return Err(Refused(format!("package {id} has failed; start a new run")));
             }
             build.check_resume(cwd, &state.recipe)?;
+            let project = state
+                .recipe
+                .project
+                .parent()
+                .expect("checked project has a parent");
+            let _project_lock =
+                lock_project(self.state_dir, cwd, project, &state.recipe.variant, dry_run)?;
+            check_variant(&state.recipe.variant)?;
+            if (state.recipe.variant == "sm5-low") != state.recipe.swap_config.is_some() {
+                return Err(Refused("invalid package variant configuration".into()));
+            }
+            if let Some(config) = &state.recipe.swap_config {
+                if state.phase(Name::Package).status != Status::Done
+                    || build.low_config.is_some()
+                    || build.swap_target.is_some()
+                {
+                    config.recheck(
+                        cwd,
+                        project,
+                        build.low_config.as_deref(),
+                        build.swap_target.as_deref(),
+                    )?;
+                    if !dry_run {
+                        config.check_writable(cwd, project)?;
+                    }
+                }
+            } else if build.low_config.is_some() || build.swap_target.is_some() {
+                return Err(Refused("the recorded package has no config swap".into()));
+            }
             let archive = record::open_below(cwd, &state.recipe.archive_dir, false, false)
                 .map_err(io_error("archive directory"))?;
             if state
@@ -453,7 +491,7 @@ impl Runner<'_> {
             }
             self.execute(state, &store, &archive, &build.phase)
         } else {
-            let mut state = build.new_state(cwd, dry_run)?;
+            let (mut state, _project_lock) = build.new_state(cwd, self.state_dir, dry_run)?;
             if dry_run {
                 return self.preview(state, &build.phase);
             }
@@ -496,20 +534,24 @@ impl Runner<'_> {
         archive: &fs::File,
         selection: &Selection,
     ) -> Result<InvokeResult, Refused> {
-        let variant = Normal;
         self.out.stdout(format!(
             "package {}\narchive: {}\n",
             state.id,
             state.recipe.archive_dir.display()
         ));
         self.warnings(&state);
+        let mut error = None;
         if state.phase(Name::Package).status != Status::Done {
             let phases = selection.phases(&state);
-            variant.before(&state.recipe)?;
-            let ran = self.phases(&mut state, store, phases);
-            let restored = variant.after(&state.recipe);
-            let error = ran?;
-            restored?;
+            let ran = self.run_phases(&mut state, store, phases);
+            match ran {
+                Ok(phase_error) => error = phase_error,
+                Err(Refused(why)) => {
+                    self.out.stderr(format!("unreal-package: {why}\n"));
+                    let code = if state.restore_blocked() { 1 } else { 2 };
+                    return Ok(reply(&state, false, None, Some(&why), code));
+                }
+            }
             if state.phase(Name::Package).status != Status::Done {
                 if state.paused {
                     self.out.stdout(format!(
@@ -519,6 +561,23 @@ impl Runner<'_> {
                 }
                 let code = i32::from(state.failed());
                 return Ok(reply(&state, false, None, error.as_deref(), code));
+            }
+        } else if let Some(config) = &state.recipe.swap_config {
+            let report = state
+                .swap
+                .as_mut()
+                .ok_or_else(|| Refused("missing package swap state".into()))?;
+            if !report.restored && !report.blocked {
+                // Recovery may have completed a swap after the last phase was saved.
+                config.verify_original(
+                    &state.recipe.cwd,
+                    state
+                        .recipe
+                        .project
+                        .parent()
+                        .expect("checked project has a parent"),
+                )?;
+                report.restored = true;
             }
         }
         let evidence = state
@@ -533,7 +592,76 @@ impl Runner<'_> {
         self.out
             .stdout(format!("manifest: {}\n", state.manifest_path().display()));
         self.out.stdout(format!("{}\n", json!(evidence)));
-        Ok(reply(&state, false, Some(&evidence), None, 0))
+        Ok(reply(
+            &state,
+            false,
+            Some(&evidence),
+            error.as_deref(),
+            i32::from(state.restore_blocked()),
+        ))
+    }
+
+    fn run_phases(
+        &self,
+        state: &mut State,
+        store: &Store,
+        phases: Vec<Name>,
+    ) -> Result<Option<String>, Refused> {
+        let Some(config) = &state.recipe.swap_config else {
+            return self.phases(state, store, phases);
+        };
+        if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Refused("packaging stopped".into()));
+        }
+        if Instant::now() >= self.deadline
+            || phases
+                .iter()
+                .all(|&name| state.phase(name).status == Status::Done)
+        {
+            return self.phases(state, store, phases);
+        }
+        let cwd = state.recipe.cwd.clone();
+        let project = state
+            .recipe
+            .project
+            .parent()
+            .expect("checked project has a parent");
+        let swap =
+            match swap::Swap::begin(&cwd, project, self.state_dir, config, swap::Failpoint::None) {
+                Ok(swap) => swap,
+                Err(failure) => {
+                    if let Some(report) = failure.report {
+                        state.swap = Some(report);
+                        store
+                            .save(state, true)
+                            .map_err(io_error("save swap result"))?;
+                    }
+                    return Err(failure.error);
+                }
+            };
+        state.swap = Some(swap.report());
+        let (ran, outcome) = swap::with_guard(swap, || {
+            store
+                .save(state, true)
+                .map_err(io_error("save active swap"))?;
+            self.phases(state, store, phases)
+        });
+        let ran = ran.unwrap_or_else(|_| Err(Refused("packaging panicked".into())));
+        let report = state.swap.as_mut().expect("the swap has a report");
+        report.record(&outcome);
+        if let Some(detail) = outcome.detail() {
+            self.out.stderr(format!("unreal-package: {detail}\n"));
+        }
+        store
+            .save(state, true)
+            .map_err(io_error("save swap result"))?;
+        match (ran, outcome) {
+            (Ok(_), swap::RestoreOutcome::Blocked(detail)) => Ok(Some(detail)),
+            (Err(Refused(error)), swap::RestoreOutcome::Blocked(detail)) => {
+                Err(Refused(format!("{error}\n{detail}")))
+            }
+            (result, _) => result,
+        }
     }
 
     fn warnings(&self, state: &State) {
@@ -709,20 +837,28 @@ fn reply(
     }
 }
 
-pub fn invoke(
+fn dispatch(
     call: &InvokeParams,
     state_dir: &Path,
     out: &Output,
     stop: &AtomicBool,
-) -> InvokeResult {
+) -> Result<InvokeResult, Refused> {
     let start = Instant::now();
+    let cwd = Path::new(&call.cwd)
+        .canonicalize()
+        .map_err(io_error("working directory"))?;
+    let recovery =
+        swap::recover(state_dir, &cwd, call.dry_run).map_err(io_error("scan swap journals"))?;
+    for entry in &recovery {
+        out.stderr(format!("unreal-package: {}\n", entry.message));
+    }
     let make_runner = |budget| Runner {
         state_dir,
         out,
         stop,
         deadline: start + Duration::from_secs(budget),
     };
-    let result = match call.argv.as_slice() {
+    match call.argv.as_slice() {
         [flag] if flag == "--help" || flag == "-h" => {
             out.stdout(USAGE);
             Ok(InvokeResult {
@@ -731,15 +867,28 @@ pub fn invoke(
             })
         }
         [verb, id] if verb == "status" => make_runner(0).status(id),
-        [verb, args @ ..] if verb == "build" => Build::parse(args).and_then(|build| {
-            let cwd = Path::new(&call.cwd)
-                .canonicalize()
-                .map_err(io_error("working directory"))?;
+        [verb] if verb == "recover" => {
+            let ok = call.dry_run || !recovery.iter().any(swap::Recovery::blocked);
+            Ok(InvokeResult {
+                exit_code: i32::from(!ok),
+                result: Some(json!({ "ok": ok, "dry_run": call.dry_run, "swaps": recovery })),
+            })
+        }
+        [verb, args @ ..] if verb == "build" => {
+            let build = Build::parse(args)?;
             make_runner(build.budget.unwrap_or(BUDGET_LIMIT_SECS)).build(build, &cwd, call.dry_run)
-        }),
+        }
         _ => Err(Refused(USAGE.into())),
-    };
-    match result {
+    }
+}
+
+pub fn invoke(
+    call: &InvokeParams,
+    state_dir: &Path,
+    out: &Output,
+    stop: &AtomicBool,
+) -> InvokeResult {
+    match dispatch(call, state_dir, out, stop) {
         Ok(result) => result,
         Err(Refused(error)) => {
             out.stderr(format!("unreal-package: {error}\n"));

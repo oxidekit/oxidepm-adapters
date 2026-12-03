@@ -33,7 +33,7 @@
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 3600,
-        "args_summary": "build --engine DIR --project FILE [--phase PHASE] [OPTIONS] | build --resume ID [OPTIONS] | status ID"
+        "args_summary": "build --engine DIR --project FILE [--phase PHASE] [OPTIONS] | build --resume ID [OPTIONS] | status ID | recover"
       }
     ]
   },

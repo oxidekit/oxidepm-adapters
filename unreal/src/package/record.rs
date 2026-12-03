@@ -122,6 +122,8 @@ pub struct State {
     pub next_phase: Option<Name>,
     pub paused: bool,
     pub finished: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<swap::Report>,
 }
 
 impl State {
@@ -136,6 +138,7 @@ impl State {
             next_phase: None,
             paused: false,
             finished: false,
+            swap: None,
         }
     }
 
@@ -148,9 +151,15 @@ impl State {
     }
 
     pub fn failed(&self) -> bool {
-        self.phases
-            .iter()
-            .any(|phase| phase.status == Status::Failed)
+        self.restore_blocked()
+            || self
+                .phases
+                .iter()
+                .any(|phase| phase.status == Status::Failed)
+    }
+
+    pub fn restore_blocked(&self) -> bool {
+        self.swap.as_ref().is_some_and(|swap| swap.blocked)
     }
 
     pub fn manifest_path(&self) -> PathBuf {

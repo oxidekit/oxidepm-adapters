@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
 
@@ -324,6 +324,10 @@ impl Entry {
         let extension = if self.pending { "pending" } else { "json" };
         format!("{}.{extension}", self.id)
     }
+
+    fn owner_name(&self) -> String {
+        format!("{}.owner", self.id)
+    }
 }
 
 struct Store(File);
@@ -349,6 +353,50 @@ impl Store {
         let journal: Journal = serde_json::from_slice(&bytes)?;
         journal.validate(entry)?;
         Ok(journal)
+    }
+
+    fn hold_owner(&self, entry: &Entry) -> io::Result<File> {
+        let owner = create_file(&self.0, &entry.owner_name())?;
+        owner.set_permissions(fs::Permissions::from_mode(0o600))?;
+        at::flock(&owner, at::FlockOperation::NonBlockingLockExclusive)?;
+        owner.sync_all()?;
+        Ok(owner)
+    }
+
+    fn owner_live(&self, entry: &Entry, journal: &Journal) -> io::Result<bool> {
+        match start_ticks(journal.pid) {
+            Ok(ticks) => return Ok(ticks == Some(journal.pid_start_ticks)),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(err) => return Err(err),
+        }
+        // The sandbox restricts other processes' stat files. A lock maintained by
+        // the original owner also distinguishes it from any later user of its PID.
+        let owner: File = match at::openat(
+            &self.0,
+            entry.owner_name().as_str(),
+            READ_FLAGS,
+            Mode::empty(),
+        ) {
+            Ok(file) => file.into(),
+            Err(Errno::NOENT) => return Ok(true),
+            Err(err) => return Err(err.into()),
+        };
+        let meta = owner.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 {
+            return Err(io::Error::other("invalid swap owner file"));
+        }
+        match at::flock(&owner, at::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(false),
+            Err(Errno::WOULDBLOCK) => Ok(true),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn remove_owner(&self, entry: &Entry) -> io::Result<()> {
+        match at::unlinkat(&self.0, entry.owner_name().as_str(), at::AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 }
 
@@ -461,7 +509,6 @@ fn create_file(dir: &File, name: &str) -> io::Result<File> {
 
 fn write_file(mut file: &File, bytes: &[u8], mode: u32) -> io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
 
     file.write_all(bytes)?;
     file.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -498,6 +545,7 @@ pub(crate) struct Swap<'a> {
     store: Store,
     entry: Entry,
     journal: Journal,
+    _owner: Option<File>,
 }
 
 #[derive(Debug)]
@@ -610,12 +658,22 @@ impl<'a> Swap<'a> {
 
         // Sync the location and checksum before creating the backup so recovery can find
         // it if the process exits between the backup and the journal publication.
-        record::publish(&store.0, &entry.name(), &journal, 0o600, false)?;
+        let owner = store.hold_owner(&entry)?;
+        if let Err(error) = record::publish(&store.0, &entry.name(), &journal, 0o600, false) {
+            if store
+                .read(&entry)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                let _ = store.remove_owner(&entry);
+            }
+            return Err(error.into());
+        }
         let mut swap = Self {
             cwd,
             store,
             entry,
             journal,
+            _owner: Some(owner),
         };
         match swap.install(&original.bytes, &low.bytes, failpoint) {
             Ok(()) => Ok(swap),
@@ -793,6 +851,7 @@ impl<'a> Swap<'a> {
             self.entry.name().as_str(),
             at::AtFlags::empty(),
         )?;
+        self.store.remove_owner(&self.entry)?;
         self.store.0.sync_all()?;
         if let Some(dir) = dir {
             if has_backup {
@@ -900,16 +959,14 @@ fn existing_store(state_dir: &Path) -> io::Result<Option<Store>> {
 }
 
 pub(crate) fn recover(state_dir: &Path, cwd: &Path, dry_run: bool) -> io::Result<Vec<Recovery>> {
-    recover_with(state_dir, cwd, dry_run, |journal| {
-        Ok(start_ticks(journal.pid)? == Some(journal.pid_start_ticks))
-    })
+    recover_with(state_dir, cwd, dry_run, Store::owner_live)
 }
 
 fn recover_with(
     state_dir: &Path,
     cwd: &Path,
     dry_run: bool,
-    is_live: impl Fn(&Journal) -> io::Result<bool>,
+    is_live: impl Fn(&Store, &Entry, &Journal) -> io::Result<bool>,
 ) -> io::Result<Vec<Recovery>> {
     let Some(store) = existing_store(state_dir)? else {
         return Ok(vec![]);
@@ -940,7 +997,7 @@ fn recover_one(
     entry: Entry,
     cwd: &Path,
     dry_run: bool,
-    is_live: impl Fn(&Journal) -> io::Result<bool>,
+    is_live: impl Fn(&Store, &Entry, &Journal) -> io::Result<bool>,
 ) -> io::Result<Option<(RecoveryStatus, String)>> {
     let journal = match store.read(&entry) {
         Ok(journal) => journal,
@@ -948,7 +1005,7 @@ fn recover_one(
         Err(err) => return Err(err),
     };
     let id = &journal.swap_id;
-    let status = if is_live(&journal)? {
+    let status = if is_live(store, &entry, &journal)? {
         (RecoveryStatus::Live, format!("{id} is still in use"))
     } else if !journal.project_dir.starts_with(cwd) {
         (
@@ -975,7 +1032,7 @@ fn recover_one(
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
-        if current.project_dir != journal.project_dir || is_live(&current)? {
+        if current.project_dir != journal.project_dir || is_live(store, &entry, &current)? {
             return Ok(None);
         }
         let swap = Swap {
@@ -983,6 +1040,7 @@ fn recover_one(
             store: Store(store.0.try_clone()?),
             entry,
             journal: current,
+            _owner: None,
         };
         match swap.restore() {
             RestoreOutcome::Restored { cleanup_warning } => {
@@ -1087,7 +1145,7 @@ mod tests {
             assert_eq!(journal.state, Stage::BackedUp);
             assert_eq!(fs::read(journal.backup).unwrap(), ORIGINAL);
             let reports =
-                recover_with(&self.state, self.root.path(), false, |_| Ok(false)).unwrap();
+                recover_with(&self.state, self.root.path(), false, |_, _, _| Ok(false)).unwrap();
             assert_eq!(reports.len(), 1);
             assert_eq!(reports[0].status, RecoveryStatus::Restored, "{reports:?}");
             self.assert_clean();
