@@ -59,6 +59,23 @@ pub struct RowState {
     pub summary: Option<SummaryRow>,
 }
 
+impl RowState {
+    pub(crate) fn new(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            status: RowStatus::Pending,
+            run_id: None,
+            started_ms: None,
+            ended_ms: None,
+            pgid: None,
+            leader_pid: None,
+            spawned_ms: None,
+            adapter_call_id: None,
+            summary: None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Campaign {
     schema: u32,
@@ -95,21 +112,7 @@ impl Campaign {
             spent_units: 0,
             created_ms: now,
             updated_ms: now,
-            rows: ids
-                .into_iter()
-                .map(|id| RowState {
-                    id: id.into(),
-                    status: RowStatus::Pending,
-                    run_id: None,
-                    started_ms: None,
-                    ended_ms: None,
-                    pgid: None,
-                    leader_pid: None,
-                    spawned_ms: None,
-                    adapter_call_id: None,
-                    summary: None,
-                })
-                .collect(),
+            rows: ids.into_iter().map(RowState::new).collect(),
         }
     }
 }

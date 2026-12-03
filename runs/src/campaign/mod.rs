@@ -18,40 +18,65 @@ use crate::caps::{Caps, Ended, MoneyCap};
 use crate::exec::{resolve, run_row, Env};
 use crate::files::{invalid, open_private, private_dir};
 use crate::line_judge::{judge_row, RowInput, RowVerdict};
-use crate::record::{new_run_id, now_ms, scope_hash, Identity, State, Store};
+use crate::record::{new_run_id, now_ms, scope_hash, Identity, Record, State, Store};
 use crate::skeleton::{self, CampaignLock, Outcome, Phases, Request, RunError, Verdict};
 use crate::spec::{Row, Spec, MAX_ROW_SECS};
 use crate::summary::{write_summary, Summary, SummaryRow};
 use crate::verbs::{log_name, log_sha256, usage, Reply};
 use crate::STOPPING;
 
-use self::state::{Campaign, CampaignFiles, RowStatus, Status};
+use self::state::{Campaign, CampaignFiles, RowState, RowStatus, Status};
 
 const USAGE: &str =
-    "usage: runs-campaign start SPEC [--budget SECS] | step NAME [--budget SECS] | resume NAME [--budget SECS] | status NAME";
+    "usage: runs-campaign start SPEC [--budget SECS] | step NAME [--budget SECS] | resume NAME [--budget SECS] [--rerun-interrupted] | status NAME";
 const ROW_VERB: &str = "campaign-row";
 const CAMPAIGN_VERB: &str = "runs-campaign";
 const DEFAULT_BUDGET: u64 = 3000;
 
+struct Options<'a> {
+    action: &'a str,
+    budget: u64,
+    rerun_interrupted: bool,
+}
+
+impl<'a> Options<'a> {
+    fn parse(argv: &'a [String]) -> io::Result<(&'a str, Self)> {
+        let [action, name, flags @ ..] = argv else {
+            return Err(usage(USAGE));
+        };
+        let mut options = Self {
+            action,
+            budget: DEFAULT_BUDGET,
+            rerun_interrupted: false,
+        };
+        let mut flags = flags.iter();
+        let mut budget_set = false;
+        while let Some(flag) = flags.next() {
+            match flag.as_str() {
+                "--budget"
+                    if !budget_set && matches!(action.as_str(), "start" | "step" | "resume") =>
+                {
+                    options.budget = flags
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .filter(|n| (1..=MAX_ROW_SECS).contains(n))
+                        .ok_or_else(|| usage("--budget must be 1 to 3300 seconds"))?;
+                    budget_set = true;
+                }
+                "--rerun-interrupted" if action == "resume" && !options.rerun_interrupted => {
+                    options.rerun_interrupted = true;
+                }
+                _ => return Err(usage(USAGE)),
+            }
+        }
+        Ok((name, options))
+    }
+}
+
 pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply> {
     let clock = Instant::now();
-    let (action, arg, budget) = match call.argv.as_slice() {
-        [action, arg] => (action.as_str(), arg, DEFAULT_BUDGET),
-        [action, arg, flag, value]
-            if matches!(action.as_str(), "start" | "step" | "resume") && flag == "--budget" =>
-        {
-            let budget = value
-                .parse::<u64>()
-                .ok()
-                .filter(|n| (1..=MAX_ROW_SECS).contains(n));
-            (
-                action.as_str(),
-                arg,
-                budget.ok_or_else(|| usage("--budget must be 1 to 3300 seconds"))?,
-            )
-        }
-        _ => return Err(usage(USAGE)),
-    };
+    let (arg, options) = Options::parse(&call.argv)?;
+    let Options { action, budget, .. } = options;
     if action == "status" {
         let files = CampaignFiles::new(&state_dir.join("runs"), arg)?;
         return reply(&files.read()?, None, true);
@@ -80,10 +105,10 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
             campaign_scope(&spec, &cwd),
             spec.rows.iter().map(|row| row.id.as_str()),
         );
-        campaign.spec_path = Some(arg.clone());
+        campaign.spec_path = Some(arg.into());
         campaign.cwd = Some(cwd.clone());
         files.create(&campaign, &bytes)?;
-        advance(&store, &files, &spec, &cwd, &mut campaign, clock, budget)
+        advance(&store, &files, &spec, &cwd, &mut campaign, clock, &options)
     } else {
         let files = CampaignFiles::new(&state_dir.join("runs"), arg)?;
         let resume = action == "resume";
@@ -93,6 +118,11 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
                 Ok(spec) => spec,
                 Err(reason) => return Ok(refused(reason)),
             };
+            if resume && !options.rerun_interrupted {
+                if let Some(row) = interrupted_row(&campaign) {
+                    return Ok(refused(interrupted_reason(row)));
+                }
+            }
             return plan(&spec, &cwd, budget);
         }
         let store = Store::open(state_dir)?;
@@ -102,7 +132,7 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
             Ok(spec) => spec,
             Err(reason) => return Ok(refused(reason)),
         };
-        advance(&store, &files, &spec, &cwd, &mut campaign, clock, budget)
+        advance(&store, &files, &spec, &cwd, &mut campaign, clock, &options)
     }
 }
 
@@ -302,6 +332,109 @@ fn reply(campaign: &Campaign, evidence: Option<Evidence>, status_only: bool) -> 
     })
 }
 
+fn interrupted_row(campaign: &Campaign) -> Option<&RowState> {
+    campaign
+        .rows
+        .iter()
+        .find(|row| matches!(row.status, RowStatus::Interrupted | RowStatus::Running))
+}
+
+fn interrupted_reason(row: &RowState) -> String {
+    let pgid = row
+        .pgid
+        .map_or_else(|| "unknown".into(), |pid| pid.to_string());
+    format!(
+        "row {} was interrupted and may have left processes (pgid {pgid}); check `oxidepm reap --all --list`, then resume with --rerun-interrupted",
+        row.id
+    )
+}
+
+fn recover_running_row(
+    store: &Store,
+    files: &CampaignFiles,
+    spec: &Spec,
+    cwd: &Path,
+    campaign: &mut Campaign,
+) -> io::Result<()> {
+    let Some(index) = campaign
+        .rows
+        .iter()
+        .position(|row| row.status == RowStatus::Running)
+    else {
+        return Ok(());
+    };
+    let spec_row = &spec.rows[index];
+    if campaign.rows[index].run_id.is_none() {
+        campaign.rows[index].run_id = Some(new_run_id());
+        files.save(campaign)?;
+    }
+    let row = &mut campaign.rows[index];
+    let run_id = row.run_id.as_deref().expect("a running row has a run id");
+    let last = store.history(run_id)?.pop();
+    if last
+        .as_ref()
+        .is_some_and(|record| record.run.verb != ROW_VERB || record.run.campaign != campaign.name)
+    {
+        return Err(invalid("saved run does not match the campaign"));
+    }
+    if let Some(record) = &last {
+        if record.state.is_final() && record.detail["interrupted"] != true {
+            if let Some(summary) = record.detail.get("summary_row") {
+                row.summary = serde_json::from_value(summary.clone())?;
+            } else if record.state == State::Passed {
+                let log = log_name(&record.run);
+                let log_path = store
+                    .dir()
+                    .parent()
+                    .expect("runs directory has a parent")
+                    .join(&log);
+                let mut summary = SummaryRow::new(
+                    row.id.clone(),
+                    &RowVerdict::Pass,
+                    log,
+                    log_sha256(&log_path)?,
+                    record.at_ms,
+                );
+                summary.area.clone_from(&spec_row.area);
+                row.summary = Some(summary);
+            }
+            let status = apply_record(campaign, index, record);
+            finish_row(campaign, index, status);
+            return files.save(campaign);
+        }
+    }
+    if !last
+        .as_ref()
+        .is_some_and(|record| record.detail["interrupted"] == true)
+    {
+        let run = last.map(|record| record.run).unwrap_or_else(|| Identity {
+            run_id: run_id.into(),
+            verb: ROW_VERB.into(),
+            campaign: campaign.name.clone(),
+            scope_hash: scope_hash(ROW_VERB, &campaign.name, cwd, &spec_row.argv),
+            source_id: None,
+            tree_hash: None,
+            caps: Caps {
+                wall_secs: spec_row.timeout_secs,
+                money: spec.money.as_ref().map(MoneyCap::from),
+            },
+        });
+        store.append(
+            &run,
+            State::Aborted,
+            json!({
+                "row": row.id,
+                "reason": "campaign row was interrupted",
+                "interrupted": true,
+                "pgid": row.pgid,
+            }),
+        )?;
+    }
+    row.status = RowStatus::Interrupted;
+    campaign.status = Status::Paused;
+    files.save(campaign)
+}
+
 fn advance(
     store: &Store,
     files: &CampaignFiles,
@@ -309,31 +442,28 @@ fn advance(
     cwd: &Path,
     campaign: &mut Campaign,
     clock: Instant,
-    budget: u64,
+    options: &Options,
 ) -> io::Result<Reply> {
+    recover_running_row(store, files, spec, cwd, campaign)?;
     if campaign.status.is_final() {
         let evidence = (campaign.status == Status::Passed)
             .then(|| publish_summary(store, campaign, spec))
             .transpose()?;
         return reply(campaign, evidence, false);
     }
-    let mut recovered = false;
-    for row in &mut campaign.rows {
-        if row.status == RowStatus::Running {
-            row.status = RowStatus::Interrupted;
-            recovered = true;
+    if let Some(row) = interrupted_row(campaign) {
+        if options.action != "resume" {
+            return reply(campaign, None, false);
         }
-    }
-    if recovered {
-        campaign.status = Status::Paused;
+        if !options.rerun_interrupted {
+            return Ok(refused(interrupted_reason(row)));
+        }
+        for row in &mut campaign.rows {
+            if row.status == RowStatus::Interrupted {
+                *row = RowState::new(&row.id);
+            }
+        }
         files.save(campaign)?;
-    }
-    if campaign
-        .rows
-        .iter()
-        .any(|row| row.status == RowStatus::Interrupted)
-    {
-        return reply(campaign, None, false);
     }
     let home = files.dir().join("home");
     let tmp = files.dir().join("tmp");
@@ -346,7 +476,7 @@ fn advance(
             continue;
         }
         if STOPPING.load(Ordering::Relaxed)
-            || row.timeout_secs > budget.saturating_sub(clock.elapsed().as_secs())
+            || row.timeout_secs > options.budget.saturating_sub(clock.elapsed().as_secs())
         {
             campaign.status = Status::Paused;
             files.save(campaign)?;
@@ -371,18 +501,7 @@ fn advance(
         } else {
             RowStatus::Capped
         };
-        campaign.rows[index].status = status;
-        campaign.status = match status {
-            RowStatus::Passed => Status::Active,
-            RowStatus::Capped => Status::Capped,
-            RowStatus::Aborted => Status::Stopped,
-            _ => Status::Failed,
-        };
-        if matches!(campaign.status, Status::Failed | Status::Capped) {
-            for later in &mut campaign.rows[index + 1..] {
-                later.status = RowStatus::Skipped;
-            }
-        }
+        finish_row(campaign, index, status);
         files.save(campaign)?;
         if campaign.status.is_final() {
             return reply(campaign, None, false);
@@ -393,6 +512,21 @@ fn advance(
     campaign.status = Status::Passed;
     files.save(campaign)?;
     reply(campaign, Some(evidence), false)
+}
+
+fn finish_row(campaign: &mut Campaign, index: usize, status: RowStatus) {
+    campaign.rows[index].status = status;
+    campaign.status = match status {
+        RowStatus::Passed => Status::Active,
+        RowStatus::Capped => Status::Capped,
+        RowStatus::Aborted => Status::Stopped,
+        _ => Status::Failed,
+    };
+    if matches!(campaign.status, Status::Failed | Status::Capped) {
+        for later in &mut campaign.rows[index + 1..] {
+            later.status = RowStatus::Skipped;
+        }
+    }
 }
 
 fn remaining_caps(campaign: &Campaign, spec: &Spec, row: &Row) -> Option<Caps> {
@@ -450,24 +584,26 @@ impl RowRun<'_> {
                 ))
             }
         };
-        let elapsed_ms = record.detail["elapsed_ms"].as_u64().unwrap_or(0);
-        self.campaign.spent_secs = self
-            .campaign
-            .spent_secs
-            .saturating_add(elapsed_ms.div_ceil(1000));
-        self.campaign.spent_units = self
-            .campaign
-            .spent_units
-            .saturating_add(record.detail["spent"].as_u64().unwrap_or(0));
-        let row = &mut self.campaign.rows[self.index];
-        row.run_id = Some(record.run.run_id);
-        row.ended_ms = Some(row.ended_ms.unwrap_or(record.at_ms));
-        Ok(match record.state {
-            State::Passed => RowStatus::Passed,
-            State::Capped => RowStatus::Capped,
-            State::Aborted => RowStatus::Aborted,
-            _ => RowStatus::Failed,
-        })
+        Ok(apply_record(self.campaign, self.index, &record))
+    }
+}
+
+fn apply_record(campaign: &mut Campaign, index: usize, record: &Record) -> RowStatus {
+    let elapsed_ms = record.detail["elapsed_ms"].as_u64().unwrap_or(0);
+    campaign.spent_secs = campaign
+        .spent_secs
+        .saturating_add(elapsed_ms.div_ceil(1000));
+    campaign.spent_units = campaign
+        .spent_units
+        .saturating_add(record.detail["spent"].as_u64().unwrap_or(0));
+    let row = &mut campaign.rows[index];
+    row.run_id = Some(record.run.run_id.clone());
+    row.ended_ms = Some(row.ended_ms.unwrap_or(record.at_ms));
+    match record.state {
+        State::Passed => RowStatus::Passed,
+        State::Capped => RowStatus::Capped,
+        State::Aborted => RowStatus::Aborted,
+        _ => RowStatus::Failed,
     }
 }
 
@@ -551,6 +687,7 @@ impl Phases for RowRun<'_> {
         );
         summary.area.clone_from(&self.row.area);
         outcome.detail["judgement"] = json!(summary.code);
+        outcome.detail["summary_row"] = json!(summary);
         row.summary = Some(summary);
         Ok(())
     }
