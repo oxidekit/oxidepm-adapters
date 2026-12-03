@@ -126,6 +126,33 @@ fn check_fix_creates_env_from_template_and_set_env_updates_it() {
 }
 
 #[test]
+fn check_probes_the_port_updated_by_set_env() {
+    use std::net::TcpListener;
+
+    let original = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let replacement = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let original_port = original.local_addr().unwrap().port();
+    let replacement_port = replacement.local_addr().unwrap().port();
+    let env = setup();
+    let file = env.project().join(".env");
+    fs::write(&file, format!("PORT={original_port}\nPORT = invalid\n")).unwrap();
+
+    let value = format!("PORT={replacement_port}");
+    let run = env.cli(&["check", ".", "--set-env", &value]);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("PORT={original_port}\n{value}\n")
+    );
+    assert_eq!(run.code, 1, "{}", run.all());
+    assert!(
+        run.stderr
+            .contains(&format!("Port {replacement_port} is already in use")),
+        "{}",
+        run.all()
+    );
+}
+
+#[test]
 fn check_rejects_fixes_outside_the_working_directory() {
     let env = setup();
     let outside = env.dir.path().join("outside");

@@ -178,6 +178,34 @@ mod tests {
     }
 
     #[test]
+    fn detects_the_last_literal_port_assignment() {
+        let content = "PORT=1234\n  PORT \t= '2345' \n# PORT=3456\nSPORT=4567\n";
+        assert_eq!(parse_port_from_env(content), Some(2345));
+    }
+
+    #[test]
+    fn falls_back_when_the_last_port_assignment_is_unusable() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"start":"serve --port 3456"}}"#,
+        )
+        .unwrap();
+        let local = dir.path().join(".env.local");
+        fs::write(&local, "PORT=2345\n").unwrap();
+        let env = dir.path().join(".env");
+        for value in ["", "invalid", "0", "65536"] {
+            fs::write(&env, format!("PORT=1234\nPORT = {value}\n")).unwrap();
+            assert_eq!(detect_project_port(dir.path()), Some(2345), "{value:?}");
+        }
+
+        fs::write(local, "PORT=2345\nPORT=invalid\n").unwrap();
+        assert_eq!(detect_project_port(dir.path()), Some(3456));
+        fs::remove_file(dir.path().join("package.json")).unwrap();
+        assert_eq!(detect_project_port(dir.path()), None);
+    }
+
+    #[test]
     fn check_port_conflict_on_65535_does_not_panic_or_return_zero() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(".env"), "PORT=65535\n").unwrap();
