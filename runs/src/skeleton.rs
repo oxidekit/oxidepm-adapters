@@ -181,7 +181,7 @@ pub fn execute(
         }
     }
     let mut detail = outcome.detail;
-    if !why.is_empty() {
+    if !why.is_empty() && detail["reason"].is_null() {
         detail["reason"] = json!(why);
     }
     if matches!(state, State::Passed) {

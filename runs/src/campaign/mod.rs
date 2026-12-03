@@ -14,7 +14,7 @@ use oxidepm_adapter_proto::messages::InvokeParams;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::caps::{Caps, Ended, MoneyCap};
+use crate::caps::{CapKind, Caps, Ended, MoneyCap};
 use crate::exec::{resolve, run_row_with_stop, Env};
 use crate::files::{invalid, open_private, private_dir};
 use crate::line_judge::{judge_row, RowInput, RowVerdict};
@@ -346,6 +346,17 @@ fn reply(campaign: &Campaign, evidence: Option<Evidence>, status_only: bool) -> 
     if !warnings.is_empty() {
         data["warnings"] = json!(warnings);
     }
+    if let Some(reason) = &campaign.reason {
+        text.push_str(reason);
+        if let Some(row) = campaign
+            .rows
+            .iter()
+            .find(|row| row.status == RowStatus::Capped && row.started_ms.is_none())
+        {
+            text.push_str(&format!(" before row {} could start", row.id));
+        }
+        text.push('\n');
+    }
     if let Some(evidence) = evidence {
         data["summary"] = json!(evidence.path);
         data["summary_sha256"] = json!(evidence.sha);
@@ -523,8 +534,37 @@ fn advance(
             files.save(campaign)?;
             return reply(campaign, None, false);
         }
-        let caps = remaining_caps(campaign, spec, row);
-        let status = if let Some(caps) = caps {
+        let (caps, blocked) = remaining_caps(campaign, spec, row);
+        let status = if let Some(kind) = blocked {
+            let key = scope_hash(
+                "campaign-cap",
+                &campaign.name,
+                cwd,
+                &[row.id.clone(), campaign.created_ms.to_string()],
+            );
+            let run = Identity {
+                run_id: format!("cap-{}", &key[..32]),
+                verb: ROW_VERB.into(),
+                campaign: campaign.name.clone(),
+                scope_hash: scope_hash(ROW_VERB, &campaign.name, &row.work_dir(cwd)?, &row.argv),
+                source_id: None,
+                tree_hash: None,
+                caps,
+            };
+            let record = match store.history(&run.run_id)?.pop() {
+                Some(record) => record,
+                None => store.append(
+                    &run,
+                    State::Capped,
+                    json!({
+                        "row": row.id,
+                        "reason": cap_reason(kind),
+                        "started": false,
+                    }),
+                )?,
+            };
+            apply_record(campaign, index, &record)
+        } else {
             let mut runner = RowRun {
                 row,
                 work_dir: row.work_dir(cwd)?,
@@ -539,8 +579,6 @@ fn advance(
                 judgement: None,
             };
             runner.execute(store, caps)?
-        } else {
-            RowStatus::Capped
         };
         finish_row(campaign, index, status);
         files.save(campaign)?;
@@ -566,6 +604,9 @@ fn finish_row(campaign: &mut Campaign, index: usize, status: RowStatus) {
         RowStatus::Aborted => Status::Stopped,
         _ => Status::Failed,
     };
+    if status == RowStatus::Capped {
+        campaign.reason.clone_from(&campaign.rows[index].reason);
+    }
     if matches!(campaign.status, Status::Failed | Status::Capped) {
         for later in &mut campaign.rows[index + 1..] {
             later.status = RowStatus::Skipped;
@@ -573,20 +614,33 @@ fn finish_row(campaign: &mut Campaign, index: usize, status: RowStatus) {
     }
 }
 
-fn remaining_caps(campaign: &Campaign, spec: &Spec, row: &Row) -> Option<Caps> {
-    let wall_secs = spec.total_wall_secs.map_or(row.timeout_secs, |limit| {
-        row.timeout_secs
-            .min(limit.saturating_sub(campaign.spent_secs))
-    });
+fn cap_reason(kind: CapKind) -> String {
+    format!("{} cap", kind.name())
+}
+
+fn remaining_caps(campaign: &Campaign, spec: &Spec, row: &Row) -> (Caps, Option<CapKind>) {
     let money = spec.money.as_ref().map(|money| MoneyCap {
         cap: money.cap.saturating_sub(campaign.spent_units),
         unit_cost: money.unit_cost,
         unit_secs: money.unit_secs,
     });
-    if wall_secs == 0 || money.is_some_and(|money| money.cap < money.unit_cost) {
-        return None;
-    }
-    Some(Caps { wall_secs, money })
+    let blocked = if spec
+        .total_wall_secs
+        .is_some_and(|limit| row.timeout_secs > limit.saturating_sub(campaign.spent_secs))
+    {
+        Some(CapKind::Wall)
+    } else if money.is_some_and(|money| money.cap < money.unit_cost) {
+        Some(CapKind::Money)
+    } else {
+        None
+    };
+    (
+        Caps {
+            wall_secs: row.timeout_secs,
+            money,
+        },
+        blocked,
+    )
 }
 
 struct RowRun<'a> {
@@ -641,6 +695,8 @@ fn apply_record(campaign: &mut Campaign, index: usize, record: &Record) -> RowSt
         .spent_units
         .saturating_add(record.detail["spent"].as_u64().unwrap_or(0));
     let row = &mut campaign.rows[index];
+    row.spent_secs = Some(elapsed_ms.div_ceil(1000));
+    row.reason = record.detail["reason"].as_str().map(str::to_owned);
     row.run_id = Some(record.run.run_id.clone());
     row.ended_ms = Some(row.ended_ms.unwrap_or(record.at_ms));
     match record.state {
@@ -690,10 +746,6 @@ impl Phases for RowRun<'_> {
         )?;
         self.campaign.rows[self.index].ended_ms = Some(now_ms().max(started_ms));
 
-        let spent = run
-            .caps
-            .money
-            .map(|money| result.spent.unwrap_or(0).max(money.unit_cost));
         let (exit_code, signal) = match result.ended {
             Ended::Exited(code) => (Some(code), None),
             Ended::Signaled(signal) => (None, Some(signal)),
@@ -706,7 +758,11 @@ impl Phases for RowRun<'_> {
                 "exit_code": exit_code,
                 "signal": signal,
                 "elapsed_ms": result.elapsed.as_millis().max(1) as u64,
-                "spent": spent,
+                "spent": result.spent,
+                "reason": match result.ended {
+                    Ended::Capped(kind) => Some(cap_reason(kind)),
+                    _ => None,
+                },
                 "log": log_name(run),
                 "log_bytes": log.metadata().map(|m| m.len()).unwrap_or(0),
             }),

@@ -172,31 +172,43 @@ fn end_group(child: &mut Child) {
 /// Wait for the program, ending its group when a cap is reached or `stop` is set, and sweep
 /// the group when the program is over.
 pub fn supervise(child: &mut Child, caps: &Caps, stop: &AtomicBool) -> io::Result<Supervised> {
-    supervise_group(child, caps, || Ok(stop.load(Ordering::Relaxed)), false)
+    supervise_group(
+        child,
+        caps,
+        Instant::now(),
+        || Ok(stop.load(Ordering::Relaxed)),
+        false,
+    )
 }
 
 pub(crate) fn supervise_row(
     child: &mut Child,
     caps: &Caps,
+    start: Instant,
     stop: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<Supervised> {
-    supervise_group(child, caps, stop, true)
+    supervise_group(child, caps, start, stop, true)
 }
 
 fn supervise_group(
     child: &mut Child,
     caps: &Caps,
+    start: Instant,
     mut stop: impl FnMut() -> io::Result<bool>,
     terminate_on_exit: bool,
 ) -> io::Result<Supervised> {
     let pgid = child.id() as i32;
-    let start = Instant::now();
     let wall = Duration::from_secs(caps.wall_secs);
     let mut meter = caps.money.map(MoneyMeter::new);
-    let mut capped = None;
+    let mut capped =
+        if terminate_on_exit && meter.as_mut().is_some_and(|meter| meter.charge(1).is_err()) {
+            Some(CapKind::Money)
+        } else {
+            None
+        };
     let mut aborted = false;
     let mut stop_error = None;
-    loop {
+    while capped.is_none() {
         if leader_done(child.id()) {
             break;
         }

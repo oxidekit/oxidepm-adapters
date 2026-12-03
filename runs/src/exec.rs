@@ -160,13 +160,14 @@ pub(crate) fn run_row_with_stop(
         })?;
     let mut command = Command::new(program);
     command.args(args).current_dir(dir).env_clear().envs(&env.0);
+    let start = Instant::now();
     let mut child = spawn_group(&mut command, log)?;
     if let Err(error) = on_spawn(child.id()) {
-        let _ = supervise_row(&mut child, caps, || Ok(true));
+        let _ = supervise_row(&mut child, caps, start, || Ok(true));
         return Err(error);
     }
     let mut next_check = Instant::now();
-    supervise_row(&mut child, caps, || {
+    supervise_row(&mut child, caps, start, || {
         if crate::STOPPING.load(Ordering::Relaxed) {
             return Ok(true);
         }
