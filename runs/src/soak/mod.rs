@@ -1,5 +1,6 @@
 //! Time-sliced sampling and stored measurements.
 
+mod alarms;
 mod disk;
 mod slice;
 mod source;
@@ -7,6 +8,7 @@ mod store;
 mod trend;
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 use oxidepm_adapter_proto::messages::InvokeParams;
 use oxidepm_adapter_sdk::Host;
 use serde_json::json;
+use tokio::runtime::Handle;
 
 use crate::record::now_ms;
 use crate::skeleton::valid_campaign;
@@ -219,24 +222,60 @@ fn run_watch(
     let mut samples = 0;
     let mut last = None;
     let mut fits = BTreeMap::new();
+    let mut alarms = Vec::new();
+    let mut alarms_file = alarms::read(state, name)?;
+    let mut audit_note_errors = 0;
     let ended = slice::run(&mut source, watch.interval, deadline, |sample| {
         store.series.add_sample(sample)?;
         samples += 1;
         last = store.series.rows().next_back().cloned();
-        if let Some(last) = &last {
+        let sample = &last.as_ref().expect("just stored a sample").sample;
+        let new_alarms = if sample.gone {
+            vec![alarms_file.gone(sample.t_ms)?]
+        } else {
             let evaluation = trend::Evaluation::new(
                 watch,
                 store.series.rows().map(|point| &point.sample),
-                &last.sample,
+                sample,
             );
             fits = evaluation.fits;
+            let mut new_alarms = Vec::new();
+            for hit in evaluation.alarms {
+                if let Some(alarm) = alarms_file.alarm(sample.t_ms, hit)? {
+                    new_alarms.push(alarm);
+                    if new_alarms.len() + alarms.len() == MAX_SLICE_ALARMS {
+                        break;
+                    }
+                }
+            }
+            new_alarms
+        };
+        for alarm in new_alarms {
+            if !audit(host, alarm.note(name)) {
+                audit_note_errors += 1;
+            }
+            alarms.push(alarm);
+        }
+        if alarms.len() == MAX_SLICE_ALARMS && !sample.gone {
+            return Ok(Some(slice::End::AlarmLimit));
         }
         Ok(None)
     })?;
+    let mut text = format!("soak {name}: {samples} samples\n");
+    for alarm in &alarms {
+        let _ = writeln!(text, "{}", alarm.note(name));
+    }
     Ok(Reply {
-        text: format!("soak {name}: {samples} samples\n"),
+        text,
         exit_code: 0,
-        data: json!({"samples_taken": samples, "last_sample": last, "slice_ended": ended, "fits": fits}),
+        data: json!({
+            "samples_taken": samples,
+            "last_sample": last,
+            "slice_ended": ended,
+            "fits": fits,
+            "alarms": alarms,
+            "audit_note_errors": audit_note_errors,
+        }),
     })
 }
 
@@ -265,13 +304,33 @@ fn series(state: &Path, name: &str, args: &[String]) -> io::Result<Reply> {
     })
 }
 
-fn show(_state: &Path, _name: &str, args: &[String]) -> io::Result<Reply> {
+fn show(state: &Path, name: &str, args: &[String]) -> io::Result<Reply> {
     let mut options = Options::parse(args)?;
-    options.whole("--after", 0, 0, u64::MAX)?;
+    let after = options.whole("--after", 0, 0, u64::MAX)?;
     options.finish()?;
+
+    let log = alarms::read(state, name)?;
+    let alarms: Vec<_> = log.rows().filter(|alarm| alarm.seq > after).collect();
+    let mut text = String::new();
+    for alarm in &alarms {
+        let _ = writeln!(text, "{} {} {}", alarm.seq, alarm.t_ms, alarm.code);
+    }
+    if text.is_empty() {
+        text.push_str("no alarms\n");
+    }
     Ok(Reply {
-        text: "no alarms\n".into(),
+        text,
         exit_code: 0,
-        data: json!({"alarms": []}),
+        data: json!({"alarms": alarms}),
+    })
+}
+
+const MAX_SLICE_ALARMS: usize = 5;
+
+fn audit(host: &Host, note: String) -> bool {
+    Handle::current().block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), host.audit_note(note))
+            .await
+            .is_ok_and(|reply| reply.is_ok())
     })
 }

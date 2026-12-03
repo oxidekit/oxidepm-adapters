@@ -20,9 +20,12 @@ commands build on.
 | `oxidepm runs-campaign stop NAME` | Request a stop for an unfinished campaign. |
 | `oxidepm runs-campaign status NAME` | Show the current verdict, rows and totals. |
 | `oxidepm runs-campaign report NAME` | Show the verdict, rows and summary checksum. |
+| `oxidepm runs-soak watch NAME --app APP [OPTIONS] [-- PROBE ARGV...]` | Sample an app over one slice and check for alarms. |
+| `oxidepm runs-soak series NAME [--last N]` | Read recent samples. |
+| `oxidepm runs-soak show NAME [--after SEQ]` | Read recorded alarms. |
 
-The global `--dry-run` flag shows what `noop`, `runs-exec`, or `runs-campaign`
-would do. It starts nothing, takes no lock and writes no record. Use `--json`
+The global `--dry-run` flag shows what `noop`, `runs-exec`, `runs-campaign`
+or `runs-soak watch` would do. It starts nothing, takes no lock and writes no record. Use `--json`
 for the full result.
 
 A campaign name is lower-case letters, digits, `-` and `_`, up to 64
@@ -257,17 +260,77 @@ restart = "never"
 restart_cron = "0 * * * *"
 ```
 
+## Soak monitor
+
+Use a soak name for one app and one sampling configuration. Each
+`runs-soak watch` call adds a slice to that name's series. A slice defaults
+to 3000 seconds and can run for up to 3300 seconds. The interval defaults to
+30 seconds. Run the same command from a campaign row or a cron app to
+continue the series. Give the campaign row enough time for the slice and
+probe cleanup. Use global `--dry-run` to see the plan.
+
+```sh
+oxidepm runs-soak watch nightly --app worker --disk-dir results \
+  --max-rss-mib 512 -- ./local-check
+oxidepm runs-soak series nightly --last 20
+oxidepm runs-soak show nightly --after 5
+```
+
+RSS is the daemon's resident-memory estimate for the app's whole process
+tree. A missing app process ends the slice with `process.gone`. Descriptor
+counts are unavailable to sandboxed adapters, so `fds` is null in samples.
+
+Disk size is the sum of regular file sizes under a directory in the working
+directory or adapter state. The walk skips symlinks and visits up to 200,000
+entries. There is at most one disk reading per minute. An incomplete reading
+is absent. Probe latency is the runtime in milliseconds of a successful
+local command. A failed or timed-out probe produces no latency reading.
+The probe defaults to a five-second timeout and uses the same clean
+environment, program lookup and process-group cleanup as a campaign row.
+Runs has no network access. Use Sentinel for network checks.
+
+A trend can detect sustained growth while the current reading is still
+below a fixed ceiling. The monitor fits a line to at least 20 measurements
+in the last 60 minutes by default. A trend alarm requires a positive slope,
+a slope t statistic of at least 4, and growth at or above the configured
+rate. Use `--window` to change the window in minutes.
+
+| Measurement | Trend alarm | Default rate per hour | Optional ceiling |
+| --- | --- | --- | --- |
+| App tree RSS | `trend.rss` | 10 MiB | `--max-rss-mib` |
+| Disk size | `trend.disk` | 50 MiB | `--max-disk-mib` |
+| Local probe latency | `trend.probe` | 50 ms | |
+
+For example, `soak nightly trend.rss slope 60 per hour` means the estimated
+RSS increased by 60 MiB per hour over the fitted window. This exceeds the
+default 10 MiB per hour threshold. Compare the last RSS sample with the app's
+ceiling to decide how quickly it needs attention. A ceiling can also fire
+independently as `max.rss` or `max.disk`.
+
+A trend or ceiling alarm of the same code repeats at most once per hour.
+Each watch returns the fits, last sample, alarms and end reason in
+`--json`. A slice ends when its time elapses, the app is gone, or it has
+recorded five alarms. Runs submits one short audit note per alarm. Daemons
+that redact note text log an adapter-tagged entry. The full alarm is
+available in `runs-soak show`.
+
+The private sample log keeps up to 2 MiB and 20,000 points. Older data is
+compacted into five-minute means after six hours. When the data still fills
+the log, the oldest entries are dropped. The alarm log keeps the last
+1,000 alarms. Both logs preserve increasing sequence numbers across slices.
+`series` returns up to 300 points per call.
+
 ## Grant
 
 `oxidepm adapter enable runs` asks for the following, and nothing else:
 
 | Grant | Value | Used for |
 | --- | --- | --- |
-| host | read, opted-in apps only (the narrowest the format allows) | not used |
+| host | read, opted-in scope | app tree RSS from the daemon status snapshot |
 | network | none | the sandbox must enforce this |
 | fs read | any | the program and its tools need the system files |
 | fs write | the adapter state directory and the directory the command was started in | the record, the logs and the program's own work |
-| spawn | any program | programs run by `runs-exec` and campaigns |
+| spawn | any program | commands run by `runs-exec`, campaigns and local soak probes |
 | environment | none passed | the adapter starts with the daemon's plain environment |
 
 `runs-exec` and `runs-campaign` are dangerous verbs because their programs can

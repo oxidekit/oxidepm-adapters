@@ -343,6 +343,12 @@ impl<T> Log<T> {
     }
 }
 
+impl<T: Serialize> Log<T> {
+    pub(super) fn add(&mut self, row: T, max_rows: usize) -> io::Result<()> {
+        self.push(Line::encode(row)?, max_rows)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

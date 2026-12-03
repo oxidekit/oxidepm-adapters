@@ -14,6 +14,7 @@ use crate::STOPPING;
 pub(super) enum End {
     Time,
     Gone,
+    AlarmLimit,
 }
 
 pub(super) fn run(
