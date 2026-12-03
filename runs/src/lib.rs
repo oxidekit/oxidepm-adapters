@@ -4,6 +4,7 @@ pub mod campaign;
 pub mod caps;
 pub mod exec;
 mod files;
+pub mod flaky;
 pub mod line_judge;
 pub mod record;
 mod result_json;

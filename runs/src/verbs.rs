@@ -49,6 +49,7 @@ fn dispatch(state: &Path, call: &InvokeParams, host: Option<&Host>) -> io::Resul
         "runs" => runs(state, call),
         "runs-exec" => exec(state, call),
         "runs-campaign" => crate::campaign::invoke(state, call),
+        "runs-flaky" => crate::flaky::invoke(state, call),
         "runs-soak" => crate::soak::invoke(state, call, host),
         _ => Err(usage("unknown verb")),
     }
@@ -63,7 +64,7 @@ fn option(args: &mut Vec<String>, name: &str) -> io::Result<Option<String>> {
 }
 
 /// Find an exec option without treating the value of another pair as a flag.
-fn exec_option(args: &mut Vec<String>, name: &str) -> io::Result<Option<String>> {
+pub(crate) fn exec_option(args: &mut Vec<String>, name: &str) -> io::Result<Option<String>> {
     let mut at = 0;
     while let Some(arg) = args.get(at) {
         if arg == name {

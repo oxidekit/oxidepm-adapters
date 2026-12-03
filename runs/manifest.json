@@ -50,6 +50,16 @@
         "dry_run": true,
         "max_runtime_secs": 3600,
         "args_summary": "watch NAME --app APP [OPTIONS] [-- PROBE ARGV...] | show NAME [--after SEQ] | series NAME [--last N]"
+      },
+      {
+        "name": "runs-flaky",
+        "summary": "Repeat a test command and report intermittent and consistent failures.",
+        "tier": "caution",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 3600,
+        "args_summary": "scan NAME [OPTIONS] -- PROGRAM [ARGS...] | known add NAME TEST [OPTIONS] | known list NAME | known remove NAME TEST | history NAME [--last N]"
       }
     ]
   },
