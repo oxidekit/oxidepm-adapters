@@ -25,6 +25,15 @@ networking disabled. A compatible host kernel must support Guard's sandbox
 grant and btrfs. The suite reports aarch64 and the separate sudoers check as
 skipped.
 
+Set `OXIDEPM_DOCKER_LANE` to give the proof and recipe containers a lane label
+and names beginning with `oxd-<lane>-`. The lane defaults to `guard` when the
+variable is unset or empty. Use lowercase letters, digits, and hyphens, with a
+letter or digit first. The proof launcher passes the lane to `--recipe`, and
+`scripts/doc-commands-test.sh` accepts the same override when called directly.
+Each proof run tags its own image and removes it only when its run owner label
+matches. The launcher stops and removes its own containers by their returned
+IDs. The recipe container is removed on exit.
+
 Only the ledger, space, and cleanup btrfs scenarios use a privileged
 container. They attach disposable images to the host kernel's loop devices.
 Keep the results directory private. Docker mounts its btrfs fixture

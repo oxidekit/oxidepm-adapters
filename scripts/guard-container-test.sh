@@ -11,6 +11,12 @@ if [[ $# != 1 ]]; then
     exit 2
 fi
 
+lane=${OXIDEPM_DOCKER_LANE:-guard}
+if ! (LC_ALL=C; [[ $lane =~ ^[a-z0-9][a-z0-9-]*$ ]]); then
+    echo 'OXIDEPM_DOCKER_LANE must start with a lowercase letter or digit and contain only lowercase letters, digits, and hyphens.' >&2
+    exit 2
+fi
+
 read -r _ load_5m _ < /proc/loadavg
 if awk -v average="$load_5m" 'BEGIN { exit !(average > 30) }'; then
     echo "Guard proof deferred: five-minute load is $load_5m (limit 30)." >&2
@@ -41,11 +47,10 @@ context=
 scenarios=(install floors holds gate-fairness gate-retry yield restart usage override status-file
     ledger-btrfs space-btrfs clean-btrfs sudoers negative-ai negative-protected negative-crash negative-grant)
 
-branch=$(git -C "$root" branch --show-current)
-tag=$(printf '%s' "${branch:-local}" | LC_ALL=C tr -c 'a-zA-Z0-9_.-' '-' | cut -c 1-120)
-case "$tag" in [.-]*) tag=branch-$tag ;; esac
-image=oxidepm-guard-proof:$tag
-container_name=oxidepm-guard-proof-${work##*.}
+suffix=${work##*.}
+image=oxidepm-guard-proof:run-$suffix
+container_name=oxd-$lane-$suffix
+image_build_started=false
 container_id=
 export CARGO_BUILD_JOBS=8
 
@@ -57,6 +62,9 @@ cleanup() {
     fi
     if [[ -n $context ]]; then
         rm -rf -- "$context"
+    fi
+    if ! "$image_build_started"; then
+        return 0
     fi
     local owner
     owner=$(docker image inspect --format '{{index .Config.Labels "org.oxidepm.guard-proof.run"}}' \
@@ -109,13 +117,14 @@ prepare_context() {
 build_image() {
     local base=${GUARD_PROOF_BASE_IMAGE:-ubuntu:26.04}
     if docker image inspect "$image" >/dev/null 2>&1; then
-        echo "Image $image already exists. Choose another branch or remove your old image." >&2
+        echo "Image $image already exists. Start a new proof run." >&2
         return 1
     fi
     if ! docker image inspect "$base" >/dev/null 2>&1; then
         docker pull --platform linux/amd64 "$base" || return
     fi
     # The label gives this run its own image ID, even on a build cache hit.
+    image_build_started=true
     docker build --platform linux/amd64 --tag "$image" \
         --label "org.oxidepm.guard-proof.run=$container_name" \
         --build-arg "BASE_IMAGE=$base" -f "$root/scripts/guard-container-test.Dockerfile" "$context"
@@ -125,7 +134,7 @@ run_container() {
     local phase=$1 rc=0
     shift
     container_id=$(docker create --platform linux/amd64 --name "$container_name-$phase" \
-        --init --network none "$@" "$image" "$phase") || return
+        --label "oxidepm.lane=$lane" --init --network none "$@" "$image" "$phase") || return
     timeout --kill-after=10s 420s docker start --attach "$container_id" || rc=$?
     if [[ $(docker inspect --format '{{.State.Running}}' "$container_id") == true ]]; then
         docker stop --time 30 "$container_id" || return
@@ -203,7 +212,7 @@ main() {
         echo "Could not build the Docker image. See $log." >&2
         rc=1
     elif "$recipe"; then
-        "$root/scripts/doc-commands-test.sh" "$image"
+        OXIDEPM_DOCKER_LANE="$lane" "$root/scripts/doc-commands-test.sh" "$image"
         return
     else
         echo 'Running Guard proof on linux/amd64'

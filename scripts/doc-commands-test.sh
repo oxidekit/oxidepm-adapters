@@ -7,6 +7,12 @@ if [[ $# != 1 ]]; then
     exit 2
 fi
 
+lane=${OXIDEPM_DOCKER_LANE:-guard}
+if ! (LC_ALL=C; [[ $lane =~ ^[a-z0-9][a-z0-9-]*$ ]]); then
+    echo 'OXIDEPM_DOCKER_LANE must start with a lowercase letter or digit and contain only lowercase letters, digits, and hyphens.' >&2
+    exit 2
+fi
+
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 recipe=$root/docs/recipes/guard.md
 
@@ -30,6 +36,7 @@ echo 'PASS wording scan'
 
 umask 077
 work=$(mktemp -d)
+container_name=oxd-$lane-${work##*.}
 trap 'rm -rf -- "$work"' EXIT
 mkdir -m 0755 "$work/blocks"
 
@@ -111,7 +118,8 @@ chmod a+r "$work/blocks/"*.sh
 
 # Supply the confirmation to a real terminal, only inside the disposable container.
 if ! printf 'approve\n' |
-    docker run --rm --init --interactive --pull never --network none \
+    docker run --rm --name "$container_name" --label "oxidepm.lane=$lane" \
+        --init --interactive --pull never --network none \
         --mount "type=bind,src=$work/blocks,dst=/doc-commands,readonly" \
         --entrypoint timeout "$1" --kill-after=5s 180s \
         script -qefc 'bash /doc-commands/run.sh' /dev/null > "$work/transcript" 2>&1; then
