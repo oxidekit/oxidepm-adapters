@@ -20,6 +20,7 @@
       "items": {"type": "string", "minLength": 1, "maxLength": 128}
     },
     "wait_reason": {"type": ["string", "null"], "maxLength": 2048},
+    "brief_link": {"type": ["string", "null"], "maxLength": 2048},
     "last_commit": {
       "type": ["object", "null"],
       "required": ["hash", "subject", "at"],

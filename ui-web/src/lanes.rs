@@ -42,6 +42,8 @@ struct Lane {
     last_output_secs: Option<u64>,
     tree: Option<ProcessTreeStats>,
     stuck: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brief_link: Option<String>,
     last_commit: Option<Commit>,
     verdict: Option<Verdict>,
     stale_since: Option<DateTime<Utc>>,
@@ -116,6 +118,7 @@ struct LaneFile {
     #[serde(default)]
     waits_on: Vec<String>,
     wait_reason: Option<String>,
+    brief_link: Option<String>,
     last_commit: Option<Commit>,
     verdict: Option<Verdict>,
 }
@@ -317,6 +320,7 @@ impl Lane {
             last_output_secs: None,
             tree: None,
             stuck: false,
+            brief_link: None,
             last_commit: None,
             verdict: None,
             stale_since: None,
@@ -337,6 +341,7 @@ impl Lane {
             .wait_reason
             .take()
             .or_else(|| file.wait_reason.and_then(nonempty_text));
+        self.brief_link = file.brief_link.and_then(nonempty_text);
         self.last_commit = file.last_commit;
         self.verdict = file.verdict;
         self.stale_since = modified

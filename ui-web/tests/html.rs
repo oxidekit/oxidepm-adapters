@@ -232,3 +232,23 @@ fn node_accepts_the_dashboard_script() {
         Err(error) => panic!("could not run node: {error}"),
     }
 }
+
+#[test]
+fn the_assets_still_pass_the_sink_and_size_scans() {
+    no_dangerous_sinks_in_the_assets();
+    the_page_makes_no_external_requests_by_source_scan();
+    total_size_is_under_150_kib();
+}
+
+#[test]
+fn a_lane_name_with_markup_is_text_only() {
+    let (env, port) = start();
+    let name = "<img src=x onerror=alert(1)>";
+    support::inbox::write_source(
+        &env,
+        "lanes/display-name.json",
+        serde_json::json!({"schema": 1, "name": name}).to_string(),
+    );
+    let data = support::inbox::get(port, "/api/lanes");
+    assert_eq!(data["lanes"][0]["name"], name);
+}

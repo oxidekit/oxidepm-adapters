@@ -14,7 +14,7 @@
       <h1 class="brand">Oxide<span>PM</span></h1>
       <div id="session-tools" class="session-tools" hidden>
         <span id="connection" class="connection" role="status"></span>
-        <button id="forget-key" class="button quiet" type="button">Forget key</button>
+        <button id="forget-key" class="button quiet" type="button" aria-label="Forget key">Forget key</button>
       </div>
     </div>
   </header>
@@ -27,7 +27,7 @@
         <div class="key-controls">
           <input id="access-key" type="password" autocomplete="off" spellcheck="false"
                  required aria-describedby="key-status">
-          <button class="button primary" type="submit">Connect</button>
+          <button class="button primary" type="submit" aria-label="Connect">Connect</button>
         </div>
         <p id="key-status" class="key-status" role="status"></p>
       </form>
@@ -36,17 +36,30 @@
 
     <div id="dashboard" hidden>
       <div class="tab-list" role="tablist" aria-label="Dashboard panels">
-        <button id="tab-lanes" type="button" role="tab" aria-controls="lanes" aria-selected="true">Lanes</button>
-        <button id="tab-machine" type="button" role="tab" aria-controls="machine" aria-selected="false" tabindex="-1">Machine</button>
-        <button id="tab-agents" type="button" role="tab" aria-controls="agents" aria-selected="false" tabindex="-1">Agents</button>
-        <button id="tab-items" type="button" role="tab" aria-controls="items" aria-selected="false" tabindex="-1">Items</button>
-        <button id="tab-questions" type="button" role="tab" aria-controls="questions" aria-selected="false" tabindex="-1">Questions</button>
-        <button id="tab-presence" type="button" role="tab" aria-controls="presence" aria-selected="false" tabindex="-1">Presence</button>
-        <button id="tab-roadmap" type="button" role="tab" aria-controls="roadmap" aria-selected="false" tabindex="-1">Roadmap</button>
+        <button id="tab-lanes" type="button" role="tab" aria-controls="lanes" aria-selected="true" aria-label="Lanes">Lanes</button>
+        <button id="tab-machine" type="button" role="tab" aria-controls="machine" aria-selected="false" tabindex="-1" aria-label="Machine">Machine</button>
+        <button id="tab-agents" type="button" role="tab" aria-controls="agents" aria-selected="false" tabindex="-1" aria-label="Agents">Agents</button>
+        <button id="tab-items" type="button" role="tab" aria-controls="items" aria-selected="false" tabindex="-1" aria-label="Items">Items</button>
+        <button id="tab-questions" type="button" role="tab" aria-controls="questions" aria-selected="false" tabindex="-1" aria-label="Questions">Questions</button>
+        <button id="tab-presence" type="button" role="tab" aria-controls="presence" aria-selected="false" tabindex="-1" aria-label="Presence">Presence</button>
+        <button id="tab-roadmap" type="button" role="tab" aria-controls="roadmap" aria-selected="false" tabindex="-1" aria-label="Roadmap">Roadmap</button>
       </div>
       <section id="lanes" class="panel" role="tabpanel" aria-labelledby="tab-lanes" tabindex="0">
         <p class="panel-status" role="status"></p>
         <div class="panel-body"></div>
+        <section id="lane-detail" class="lane-detail" aria-labelledby="lane-detail-title" hidden>
+          <button id="back-to-lanes" class="button quiet" type="button" aria-label="Back to lanes">Back to lanes</button>
+          <h2 id="lane-detail-title" tabindex="-1"></h2>
+          <div id="lane-summary" class="lane-summary"></div>
+          <section id="lane-logs" class="card" aria-labelledby="lane-log-heading" hidden>
+            <div class="card-header">
+              <h3 id="lane-log-heading">Last 100 log lines</h3>
+              <button id="refresh-lane-logs" class="button quiet" type="button" aria-label="Refresh lane logs">Refresh</button>
+            </div>
+            <p id="lane-log-status" class="panel-status" role="status"></p>
+            <pre id="lane-log-text" class="command log-tail" tabindex="0" aria-label="Lane log output" hidden></pre>
+          </section>
+        </section>
       </section>
       <section id="machine" class="panel" role="tabpanel" aria-labelledby="tab-machine" tabindex="0" hidden>
         <p class="panel-status" role="status"></p>
@@ -62,6 +75,7 @@
       </section>
       <section id="questions" class="panel" role="tabpanel" aria-labelledby="tab-questions" tabindex="0" hidden>
         <p class="panel-status" role="status"></p>
+        <p id="answer-status" class="panel-status" role="status"></p>
         <div class="panel-body"></div>
       </section>
       <section id="presence" class="panel" role="tabpanel" aria-labelledby="tab-presence" tabindex="0" hidden>

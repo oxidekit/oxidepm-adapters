@@ -48,6 +48,7 @@
             }
           },
           "stuck": {"type": "boolean"},
+          "brief_link": {"type": ["string", "null"], "maxLength": 2048},
           "last_commit": {
             "type": ["object", "null"],
             "required": ["hash", "subject", "at"],

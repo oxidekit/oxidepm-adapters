@@ -40,8 +40,38 @@ default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; c
 The page opens on Lanes and refreshes on lifecycle events, with a
 10-second poll while the tab is visible. Below 640 px, rows and panels
 stack in one column with 16 px side gutters. The page follows the
-browser's light or dark preference. Questions, including the terminal
-command for approvals, are read-only in the dashboard.
+browser's light or dark preference.
+
+Select a lane to see its wait reason, verdict, last commit, brief,
+dependencies in both directions, and process-tree totals. The detail
+shows when a runner file became stale. Brief and verdict links appear as
+text. For lanes backed by an app, the detail loads the last 100 log lines
+and strips ANSI sequences for display. Select **Refresh** for a fresh tail.
+
+In **Questions**, select a choice or submit a free-text answer when the
+question allows it. **Accept default** becomes available after the deadline
+when the question has a valid default. Each submission gets a fresh,
+single-use confirmation from the adapter. The dashboard shows the result
+and refreshes the inbox after each attempt. Approval questions display the
+command to run in a terminal.
+
+### Browser smoke test
+
+With the neighboring core checkout available, run the browser target from
+the workspace root. It starts a fresh Chromium profile under the test
+home and connects only to the loopback dashboard in a real daemon fixture.
+Set a screenshot directory to keep PNGs for the Lanes, Machine, and
+Questions tabs at 390 × 800 and 1280 × 800.
+
+```sh
+OXIDEPM_REQUIRE_BROWSER=1 OXIDEPM_BROWSER_SHOTS_DIR="$PWD/dashboard-shots" \
+  cargo test -p oxidepm-adapter-ui-web --locked --offline --test browser -- --nocapture
+```
+
+The test looks for `chromium`, `chromium-browser`, or `google-chrome` on
+`PATH` and uses the system `base64` command to save the PNGs. When none of
+the browsers is installed, the test skips unless
+`OXIDEPM_REQUIRE_BROWSER=1` is set.
 
 ## Lanes
 
@@ -66,6 +96,7 @@ The [lane document schema](schemas/lanes-document.schema.json) describes the res
 - `waits_on` lists the app's configured dependencies followed by any additional names from the runner. `wait_reason` uses the daemon's hold reason, the daemon's wait reason, or the runner's reason in that order. Every non-running row has a fallback reason. An expiring daemon hold sets `hold_until` in RFC 3339.
 - `last_output_secs` counts seconds since the app last produced output when a measurement is available. `tree` reports `process_count`, `cpu_percent`, and `memory_bytes` for the process tree. A running lane is `stuck` once measured output silence reaches the configured threshold.
 - `last_commit` contains the runner's `hash`, `subject`, and RFC 3339 `at`. `verdict` contains a state of `pending`, `pass`, `fail`, or `hold` and an optional plain-text `link`. The adapter displays the link as supplied text and leaves fetching to the caller.
+- `brief_link` carries the runner's optional brief reference as plain text.
 - `stale_since` is the time the runner file passed its freshness threshold, calculated from its modification time. It is null for fresh or absent files.
 
 Set these thresholds in the web adapter's `config.toml`. Both settings accept 30 to 86400 seconds. The values below are the defaults.

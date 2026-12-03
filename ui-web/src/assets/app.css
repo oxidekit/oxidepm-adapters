@@ -54,6 +54,7 @@ h2 { font-size: 1.2rem; line-height: 1.25; }
 h3 { font-size: 1rem; line-height: 1.35; }
 button, input { font: inherit; }
 button { cursor: pointer; }
+button:disabled, button[aria-disabled="true"] { cursor: default; opacity: 0.65; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 .container {
@@ -227,7 +228,19 @@ main { padding-block: 1.5rem 3rem; }
 .lane-table tbody tr > * { border-top: 1px solid var(--line); font-size: 0.85rem; }
 .lane-table tbody th { font-weight: 400; }
 .cell-label { display: none; }
-.lane-name { display: block; font-size: 0.95rem; font-weight: 650; }
+.lane-name {
+  display: block;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.95rem;
+  font-weight: 650;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.lane-name:hover { text-decoration: underline; }
 .wait-reason { margin-bottom: 0.35rem; color: var(--amber); font-weight: 550; }
 .lane-name + .badge, .lane-state + .badge { margin-top: 0.35rem; }
 .result { display: grid; gap: 0.3rem; }
@@ -284,7 +297,40 @@ main { padding-block: 1.5rem 3rem; }
 }
 
 .question-text, .explanation { white-space: pre-wrap; }
-.question-options { margin-bottom: 0; padding-left: 1.25rem; }
+.lane-detail, .lane-summary { display: grid; gap: 0.75rem; }
+.lane-detail { grid-template-columns: minmax(0, 1fr); }
+.lane-detail > .button { justify-self: start; }
+.lane-summary > .card { margin: 0; }
+.dependency-list { margin: 0; padding-inline-start: 1.25rem; }
+.log-tail { margin-bottom: 0; max-height: 28rem; overflow: auto; }
+
+.question-actions, .question-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.question-form { align-items: flex-end; }
+.question-form label { flex: 1 1 14rem; min-width: 0; }
+.answer-input {
+  display: block;
+  width: 100%;
+  margin-top: 0.25rem;
+  min-height: 2.65rem;
+  padding: 0.4rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  background: var(--page);
+  color: var(--ink);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none;
+    transition: none;
+    scroll-behavior: auto;
+  }
+}
 
 @media (max-width: 959px) {
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }

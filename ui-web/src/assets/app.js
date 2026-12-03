@@ -13,6 +13,15 @@ const keyStatus = byId("key-status");
 const sessionTools = byId("session-tools");
 const connection = byId("connection");
 const tabs = Array.from(dashboard.querySelectorAll("[role=tab]"));
+const laneDetail = byId("lane-detail");
+const laneDetailTitle = byId("lane-detail-title");
+const laneSummary = byId("lane-summary");
+const laneLogs = byId("lane-logs");
+const logText = byId("lane-log-text");
+const logStatus = byId("lane-log-status");
+const refreshLogsButton = byId("refresh-lane-logs");
+const answerStatus = byId("answer-status");
+const dashboardTitle = document.title;
 
 const renderers = new Map([
   ["lanes", renderLanes],
@@ -39,6 +48,18 @@ function element(tag, classes, text) {
   return node;
 }
 
+function button(text, label, classes) {
+  const node = element("button", classes, text);
+  node.type = "button";
+  node.setAttribute("aria-label", label);
+  return node;
+}
+
+function focusTarget(body, key) {
+  return Array.from(body.querySelectorAll("[data-focus-key]"))
+    .find(node => node.dataset.focusKey === key && !node.disabled);
+}
+
 function badge(text, color = "") {
   return element("span", "badge " + color, text);
 }
@@ -53,7 +74,7 @@ function empty(text) {
 
 function field(label, value) {
   const row = element("div", "field");
-  row.append(element("span", "field-label", label), document.createTextNode(value ?? "—"));
+  row.append(element("span", "field-label", label), element("span", "", value ?? "—"));
   return row;
 }
 
@@ -138,7 +159,7 @@ function tableCell(label, ...content) {
   return node;
 }
 
-function laneRow(lane) {
+function laneRow(lane, current) {
   const row = element("tr");
   row.setAttribute("role", "row");
   const name = element("th");
@@ -147,7 +168,10 @@ function laneRow(lane) {
   if (lane.state !== "running") {
     name.append(element("p", "wait-reason", lane.wait_reason));
   }
-  name.append(element("span", "lane-name", lane.name));
+  const open = button(lane.name, "Open lane " + lane.name, "lane-name");
+  open.dataset.focusKey = laneKey(lane);
+  open.addEventListener("click", () => openLane(current, laneKey(lane)));
+  name.append(open);
   if (lane.stale_since) name.append(badge("Stale file", "warn"));
 
   const colors = ["danger", "warn", "warn", "good", ""];
@@ -169,9 +193,14 @@ function laneRow(lane) {
   return row;
 }
 
-function renderLanes(body, data) {
+function renderLanes(body, data, current) {
   const lanes = data.lanes.slice().sort((a, b) =>
     lanePriority(a) - lanePriority(b) || a.name.localeCompare(b.name));
+  const count = lanes.filter(lane => lanePriority(lane) === 0 ||
+    ["waiting", "queued", "held", "backoff"].includes(lane.state)).length;
+  document.title = "(" + count + " waiting or failed) " + dashboardTitle;
+  current.laneData = data;
+  renderLaneDetail(current);
   if (lanes.length === 0) {
     body.append(empty("No lanes registered."));
     return;
@@ -192,8 +221,157 @@ function renderLanes(body, data) {
   }
   const rows = table.createTBody();
   rows.setAttribute("role", "rowgroup");
-  for (const lane of lanes) rows.append(laneRow(lane));
+  for (const lane of lanes) rows.append(laneRow(lane, current));
   body.append(table);
+}
+
+function laneKey(lane) {
+  return lane.id == null ? "name:" + lane.name : String(lane.id);
+}
+
+function laneSelection() {
+  return new URLSearchParams(window.location.hash.slice(1)).get("lane");
+}
+
+function laneFragment(key) {
+  return key === null ? window.location.pathname + window.location.search
+    : "#" + new URLSearchParams({ lane: key });
+}
+
+function openLane(current, key) {
+  if (current !== session) return;
+  if (key !== laneSelection()) history.pushState(null, "", laneFragment(key));
+  syncLaneSelection(current, true);
+}
+
+function syncLaneSelection(current, moveFocus = false) {
+  const key = laneSelection();
+  const previous = current.laneView?.key;
+  if (previous !== (key ?? undefined)) {
+    current.laneView = key === null ? null : { key, logId: undefined, loading: false };
+    logText.textContent = "";
+    logText.hidden = true;
+    logStatus.textContent = "";
+    setLogLoading(false);
+  }
+  panels.get("lanes").body.hidden = key !== null;
+  laneDetail.hidden = key === null;
+  renderLaneDetail(current);
+  if (moveFocus && activeTab === tabs[0]) {
+    if (key !== null) {
+      laneDetailTitle.focus();
+    } else {
+      const previousButton = focusTarget(panels.get("lanes").body, previous);
+      (previousButton ?? tabs[0]).focus();
+    }
+  }
+}
+
+function dependencyList(label, names) {
+  const group = element("div");
+  group.append(element("h3", "field-label", label));
+  if (!names.length) {
+    group.append(element("p", "muted", "None."));
+    return group;
+  }
+  const list = element("ul", "dependency-list");
+  for (const name of names) list.append(element("li", "", name));
+  group.append(list);
+  return group;
+}
+
+function renderLaneDetail(current) {
+  const view = current.laneView;
+  if (!view) return;
+  const data = current.laneData;
+  const lane = data?.lanes.find(entry => laneKey(entry) === view.key);
+  laneDetailTitle.textContent = lane?.name ?? "Lane detail";
+  laneSummary.replaceChildren();
+  laneLogs.hidden = !lane;
+  if (!lane) {
+    laneSummary.append(empty(data ? "Lane not found." : "Loading lane…"));
+    return;
+  }
+
+  if (lane.wait_reason) laneSummary.append(element("p", "wait-reason", lane.wait_reason));
+
+  const result = element("section", "card");
+  result.append(element("h3", "", "Result"));
+  if (lane.verdict) {
+    result.append(badge(lane.verdict.state, verdictColor(lane.verdict.state)));
+    if (lane.verdict.link) result.append(field("Verdict link", lane.verdict.link));
+  }
+  if (lane.last_commit) {
+    result.append(details([
+      ["Commit", lane.last_commit.hash],
+      ["Subject", lane.last_commit.subject],
+      ["Committed at", dateAndTime(lane.last_commit.at)],
+    ]));
+  }
+  if (!lane.verdict && !lane.last_commit) result.append(element("p", "muted", "No result recorded."));
+  laneSummary.append(result);
+
+  const dependencies = element("section", "card");
+  const dependents = new Set(data.edges.filter(edge => edge.to === lane.name).map(edge => edge.from));
+  dependencies.append(
+    element("h3", "", "Dependencies"),
+    dependencyList("Waits on", lane.waits_on),
+    dependencyList("Waited on by", Array.from(dependents)),
+  );
+  const tree = element("section", "card");
+  tree.append(element("h3", "", "Process tree"));
+  if (lane.tree) {
+    tree.append(details([
+      ["Processes", number.format(lane.tree.process_count)],
+      ["CPU", number.format(lane.tree.cpu_percent) + "%"],
+      ["RAM", bytes(lane.tree.memory_bytes)],
+    ]));
+  } else {
+    tree.append(element("p", "muted", "Process tree unavailable."));
+  }
+  laneSummary.append(field("Brief link", lane.brief_link), dependencies, tree);
+  if (lane.stale_since) {
+    laneSummary.append(badge("Stale file since " + dateAndTime(lane.stale_since), "warn"));
+  }
+  if (view.logId !== lane.id) {
+    view.logId = lane.id;
+    refreshLogsButton.disabled = lane.id == null;
+    logText.textContent = "";
+    logText.hidden = true;
+    if (lane.id == null) logStatus.textContent = "No process logs for this lane.";
+    else void loadLaneLogs(current, view);
+  }
+}
+
+function stripAnsi(line) {
+  return line
+    .replace(/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g, "")
+    .replace(/(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)/g, "")
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]|[\x1b\x80-\x9f]/g, "");
+}
+
+function setLogLoading(loading) {
+  refreshLogsButton.setAttribute("aria-disabled", String(loading));
+}
+
+async function loadLaneLogs(current, view) {
+  if (view.logId == null || view.loading) return;
+  view.loading = true;
+  setLogLoading(true);
+  logStatus.textContent = "Loading logs…";
+  try {
+    const { data } = await apiRequest("/api/processes/" + encodeURIComponent(view.logId) + "/logs?lines=100", current);
+    if (session !== current || current.laneView !== view) return;
+    const text = data.slice(-100).map(stripAnsi).join("\n");
+    logText.textContent = text;
+    logText.hidden = !text;
+    logStatus.textContent = text ? "" : "No log output.";
+  } catch (error) {
+    if (session === current && current.laneView === view) logStatus.textContent = error.message;
+  } finally {
+    view.loading = false;
+    if (session === current && current.laneView === view) setLogLoading(false);
+  }
 }
 
 function sourceNotice(body, envelope, name) {
@@ -332,13 +510,17 @@ function renderItems(body, envelope) {
   }
 }
 
-function renderQuestions(body, envelope) {
+function renderQuestions(body, envelope, current) {
+  clearTimeout(current.questionTimer);
   if (envelope.status !== "ok") {
     body.append(empty("Question inbox is unavailable."));
     return;
   }
   sourceNotice(body, envelope, "Questions");
   const { questions, skipped } = envelope.data;
+  scheduleQuestionDeadline(current, questions);
+  const drafts = new Map(Array.from(panels.get("questions").body.querySelectorAll("input"),
+    input => [input.dataset.focusKey, input.value]));
   if (skipped) body.append(notice(number.format(skipped) + " unreadable inbox entries."));
   if (!questions.length) body.append(empty("No questions in the inbox."));
   for (const question of questions) {
@@ -353,14 +535,10 @@ function renderQuestions(body, envelope) {
       ["Asked at", dateAndTime(question.asked_at)],
     ]));
     if (question.kind === "approval") {
-      card.append(element("p", "field-label", "Decide in a terminal"), element("code", "command", question.decide_with));
-    } else if (question.options.length) {
-      const list = element("ul", "question-options");
-      for (const option of question.options) {
-        const text = option === question.recommended_default ? option + " (recommended)" : option;
-        list.append(element("li", "", text));
-      }
-      card.append(list);
+      card.append(element("p", "muted", "Use oxidepm approvals in a terminal to decide this request."),
+        element("code", "command", question.decide_with));
+    } else {
+      choiceControls(card, question, current, drafts);
     }
     if (question.answered_by) {
       card.append(details([
@@ -370,6 +548,106 @@ function renderQuestions(body, envelope) {
       ]));
     }
     body.append(card);
+  }
+}
+
+function answerButton(current, question, label, name, allowed, action) {
+  const control = button(label, name, "button quiet");
+  control.dataset.focusKey = JSON.stringify([question.id, name]);
+  control.dataset.answerAction = "";
+  control.disabled = !allowed;
+  control.setAttribute("aria-disabled", String(current.answering));
+  if (action) control.addEventListener("click", action);
+  return control;
+}
+
+function choiceControls(card, question, current, drafts) {
+  if (question.status === "answered") return;
+  const actions = element("div", "question-actions");
+  for (const option of question.options) {
+    const label = option === question.recommended_default ? option + " (recommended)" : option;
+    actions.append(answerButton(current, question, label, "Choose " + label, question.can_answer,
+      () => void submitQuestion(current, question, option)));
+  }
+  actions.append(answerButton(current, question, "Accept default", "Accept default", question.can_accept_default,
+    () => void submitQuestion(current, question)));
+  card.append(actions);
+
+  if (question.allow_text && question.can_answer) {
+    const form = element("form", "question-form");
+    const label = element("label", "field-label", "Free-text answer");
+    const input = element("input", "answer-input");
+    input.required = true;
+    input.dataset.focusKey = JSON.stringify([question.id, "Free-text answer"]);
+    input.value = drafts.get(input.dataset.focusKey) ?? "";
+    label.append(input);
+    const submit = answerButton(current, question, "Send answer", "Send answer as free text", true);
+    submit.type = "submit";
+    form.append(label, submit);
+    input.addEventListener("input", () => input.setCustomValidity(""));
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      if (current.answering) return;
+      const value = input.value.trim();
+      if (!value || Array.from(value).length > 500) {
+        input.setCustomValidity("Enter an answer of 1 to 500 characters.");
+        input.reportValidity();
+        return;
+      }
+      void submitQuestion(current, question, value);
+    });
+    card.append(form);
+  }
+}
+
+async function submitQuestion(current, question, answer) {
+  if (current !== session || current.answering) return;
+  current.answering = true;
+  setAnswerBusy(true);
+  answerStatus.textContent = "Submitting answer…";
+  try {
+    const { confirm } = await apiRequest("/api/confirm", current, { method: "POST" });
+    if (current !== session) return;
+    if (typeof confirm !== "string" || !confirm) throw new Error("Confirmation was unavailable.");
+    const base = "/api/questions/" + encodeURIComponent(question.id);
+    const headers = { "X-OXD-Confirm": confirm };
+    let body;
+    if (answer !== undefined) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify({ answer });
+    }
+    await apiRequest(base + (body ? "/answer" : "/accept-default"), current, {
+      method: "POST", headers, body,
+    });
+    if (current === session) answerStatus.textContent = "Answer recorded.";
+  } catch (error) {
+    if (current === session) answerStatus.textContent = error.message;
+  } finally {
+    if (current === session) {
+      current.answering = false;
+      setAnswerBusy(false);
+      void refresh("questions");
+    }
+  }
+}
+
+function setAnswerBusy(busy) {
+  for (const control of panels.get("questions").body.querySelectorAll("[data-answer-action]")) {
+    control.setAttribute("aria-disabled", String(busy));
+  }
+}
+
+function scheduleQuestionDeadline(current, questions) {
+  clearTimeout(current.questionTimer);
+  if (activeTab.id !== "tab-questions") return;
+  const now = Date.now();
+  const future = questions.filter(question =>
+    question.kind === "choice" && question.status === "open" && question.timeout_secs != null)
+    .map(question => Date.parse(question.asked_at) + question.timeout_secs * 1000)
+    .filter(at => at > now);
+  if (future.length) {
+    const delay = Math.min(Math.min(...future) - now, 2_147_483_647);
+    current.questionTimer = setTimeout(() => void refresh("questions"), delay);
   }
 }
 
@@ -399,6 +677,7 @@ function stopPolling(current) {
   clearInterval(current.poll);
   clearInterval(current.countdown);
   clearTimeout(current.laneTimer);
+  clearTimeout(current.questionTimer);
 }
 
 function clearSession(message = "") {
@@ -415,6 +694,13 @@ function clearSession(message = "") {
     panel.body.replaceChildren();
     panel.status.textContent = "";
   }
+  document.title = dashboardTitle;
+  laneDetail.hidden = true;
+  laneDetailTitle.textContent = "";
+  laneSummary.replaceChildren();
+  logStatus.textContent = "";
+  logText.textContent = "";
+  answerStatus.textContent = "";
   keyInput.value = "";
   keyStatus.textContent = message;
   dashboard.hidden = true;
@@ -435,6 +721,9 @@ function useKey(key) {
     inFlight: new Set(),
     queued: new Set(),
     holds: [],
+    laneData: null,
+    laneView: null,
+    answering: false,
     socket: null,
     lanesCachedUntil: 0,
     reconnectDelay: 1000,
@@ -444,25 +733,31 @@ function useKey(key) {
   dashboard.hidden = false;
   sessionTools.hidden = false;
   setConnection("Connecting");
+  syncLaneSelection(current);
   updatePolling(current);
   connect(current);
 }
 
-async function getData(name, current) {
-  const response = await fetch("/api/" + name, {
-    headers: { "X-API-Key": current.key },
+async function apiRequest(path, current, options = {}) {
+  const response = await fetch(path, {
+    method: options.method,
+    body: options.body,
+    headers: { ...options.headers, "X-API-Key": current.key },
     signal: current.controller.signal,
     credentials: "omit",
     mode: "same-origin",
     redirect: "error",
     cache: "no-store",
   });
+  const data = await response.json().catch(() => null);
+  const refusal = typeof data?.error === "string" ? data.error : "HTTP " + response.status;
   if (response.status === 401 && current === session) {
-    clearSession("The web access key was refused. Enter the current key.");
+    clearSession(options.method === "POST" ? refusal : "The web access key was refused. Enter the current key.");
     if (!document.hidden) keyInput.focus();
   }
-  if (!response.ok) throw new Error("HTTP " + response.status);
-  return response.json();
+  if (!response.ok || data?.success === false) throw new Error(refusal);
+  if (data === null) throw new Error("Invalid response from the adapter.");
+  return data;
 }
 
 async function refresh(name) {
@@ -476,15 +771,29 @@ async function refresh(name) {
   current.inFlight.add(name);
   if (!panel.body.hasChildNodes()) panel.status.textContent = "Loading…";
   try {
-    const data = await getData(name, current);
+    const data = await apiRequest("/api/" + name, current);
     if (current !== session) return;
     if (name === "lanes") current.lanesCachedUntil = performance.now() + laneCacheLifetime;
     const content = document.createDocumentFragment();
     renderers.get(name)(content, data, current);
+    const focused = document.activeElement;
+    const focusKey = panel.body.contains(focused) ? focused.dataset.focusKey : undefined;
     panel.body.replaceChildren(content);
+    if (focusKey !== undefined) {
+      const target = focusTarget(panel.body, focusKey) ?? panel.body.parentElement;
+      target.focus({ preventScroll: true });
+      if (target instanceof HTMLInputElement && focused instanceof HTMLInputElement) {
+        target.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+      }
+    }
     panel.status.textContent = "";
   } catch {
-    if (current === session) panel.status.textContent = "Could not load " + name + ". Retrying…";
+    if (current === session) {
+      panel.status.textContent = "Could not load " + name + ". Retrying…";
+      if (name === "lanes" && current.laneView && !current.laneData) {
+        laneSummary.replaceChildren(empty("Lane data is unavailable."));
+      }
+    }
   } finally {
     current.inFlight.delete(name);
     if (current.queued.delete(name) && current === session) void refresh(name);
@@ -554,6 +863,7 @@ function selectTab(tab) {
   if (tab === activeTab) return;
   const previousPanel = byId(activeTab.getAttribute("aria-controls"));
   previousPanel.hidden = true;
+  if (previousPanel.id === "questions") clearTimeout(session?.questionTimer);
   activeTab.setAttribute("aria-selected", "false");
   activeTab.tabIndex = -1;
   activeTab = tab;
@@ -594,9 +904,19 @@ document.addEventListener("visibilitychange", () => {
   if (session) updatePolling(session);
 });
 
+byId("back-to-lanes").addEventListener("click", () => {
+  if (session) openLane(session, null);
+});
+refreshLogsButton.addEventListener("click", () => {
+  if (session?.laneView) void loadLaneLogs(session, session.laneView);
+});
+window.addEventListener("hashchange", () => {
+  if (session) syncLaneSelection(session, true);
+});
+
 const fragment = new URLSearchParams(window.location.hash.slice(1));
 if (fragment.has("key")) {
-  history.replaceState(null, "", window.location.pathname + window.location.search);
+  history.replaceState(null, "", laneFragment(fragment.get("lane")));
   useKey(fragment.get("key"));
 } else {
   const key = storedKey();
