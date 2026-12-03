@@ -8,6 +8,19 @@ description = "Shared helpers for optional OxidePM adapters"
 
 [features]
 testing = []
+test-fixture = ["testing"]
+
+[[bin]]
+name = "oxidepm-kit-probe"
+path = "tests/support/probe.rs"
+required-features = ["test-fixture"]
+test = false
+bench = false
+doc = false
+
+[[test]]
+name = "guarded"
+required-features = ["test-fixture"]
 
 [dependencies]
 oxidepm-adapter-sdk = { path = "../sdk" }
@@ -18,4 +31,7 @@ sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+# Enable the fixture binary when testing this package.
+oxidepm-adapter-kit = { path = ".", features = ["test-fixture"] }
+oxidepm-runtime-testkit = { path = "../runtime-testkit" }
 tempfile = "3"

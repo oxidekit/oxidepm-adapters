@@ -1681,9 +1681,11 @@ dependencies = [
 name = "oxidepm-adapter-kit"
 version = "0.5.0-rc.4"
 dependencies = [
+ "oxidepm-adapter-kit",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
  "oxidepm-core",
+ "oxidepm-runtime-testkit",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
