@@ -59,7 +59,7 @@
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 3600,
-        "args_summary": "scan NAME [OPTIONS] -- PROGRAM [ARGS...] | known add NAME TEST [OPTIONS] | known list NAME | known remove NAME TEST | history NAME [--last N]"
+        "args_summary": "scan NAME [OPTIONS] -- PROGRAM [ARGS...] | known add|list|remove NAME [ARGS...] | history NAME [--last N]"
       }
     ]
   },

@@ -6,7 +6,7 @@ mod scan;
 mod storage;
 
 pub use parse::{Parsed, Parser, TestResult};
-use scan::{scan, Config, ScanResult, TestSummary, Verdict};
+pub use scan::{scan, Config, Run, RunSummary, Runner, ScanResult, TestSummary, Verdict};
 
 use std::fmt::Write;
 use std::io;

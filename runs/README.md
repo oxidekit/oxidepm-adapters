@@ -23,9 +23,14 @@ commands build on.
 | `oxidepm runs-soak watch NAME --app APP [OPTIONS] [-- PROBE ARGV...]` | Sample an app over one slice and check for alarms. |
 | `oxidepm runs-soak series NAME [--last N]` | Read recent samples. |
 | `oxidepm runs-soak show NAME [--after SEQ]` | Read recorded alarms. |
+| `oxidepm runs-flaky scan NAME [OPTIONS] -- PROGRAM [ARGS...]` | Detect intermittent and consistent test failures. |
+| `oxidepm runs-flaky known add NAME TEST --reason TEXT --expires YYYY-MM-DD` | Excuse an identified failure through its expiry date. |
+| `oxidepm runs-flaky known list NAME` | List known failures and expiry dates. |
+| `oxidepm runs-flaky known remove NAME TEST` | Remove a known failure. |
+| `oxidepm runs-flaky history NAME [--last N]` | List recent test scans. |
 
-The global `--dry-run` flag shows what `noop`, `runs-exec`, `runs-campaign`
-or `runs-soak watch` would do. It starts nothing, takes no lock and writes no record. Use `--json`
+The global `--dry-run` flag shows what `noop`, `runs-exec`, `runs-campaign`,
+`runs-soak watch`, or a write command in `runs-flaky` would do. It starts nothing, takes no lock and writes no record. Use `--json`
 for the full result.
 
 A campaign name is lower-case letters, digits, `-` and `_`, up to 64
@@ -319,6 +324,58 @@ compacted into five-minute means after six hours. When the data still fills
 the log, the oldest entries are dropped. The alarm log keeps the last
 1,000 alarms. Both logs preserve increasing sequence numbers across slices.
 `series` returns up to 300 points per call.
+
+## Flaky tests
+
+`runs-flaky scan` runs one test command repeatedly from the working directory.
+It defaults to 20 runs, a 600-second timeout per run and a 3000-second total
+budget. Use `--runs`, `--timeout` and `--budget` to change those limits. If
+the budget runs out, the result reports how many runs finished or were
+attempted and marks an unfinished scan `incomplete`. Use global `--dry-run`
+to see the command and limits before running it.
+
+```sh
+oxidepm runs-flaky scan timing --runs 20 -- ./run-timing-test
+oxidepm runs-flaky history timing --last 5
+```
+
+The test command uses the same program lookup and clean environment as a
+campaign row. Give it one result per line.
+
+| Format | Accepted lines |
+| --- | --- |
+| `cargo` (default) | `test name ... ok`, `test name ... FAILED` or `test name ... ignored` |
+| `tap` | `ok 1 - name` or `not ok 1 - name` |
+| `regex` | A linear `--line-regex` with named groups `name` and `status`. Statuses `ok`, `pass` and `passed` count as passing, regardless of case. |
+
+A run with zero parsed test results is `unparsed` and fails the scan. Pass
+rates use reported passes and failures. Ignored results are counted
+separately. A test passes if all of its reported executions pass, is
+`flaky` if it has both passes and failures, and is `consistent` if all
+of its reported executions fail. A test that failed every run is a
+`new-regression` if it passed every run of the previous complete scan.
+The result includes up to 20 failed run numbers per test. A scan fails on
+an unexcused test failure, a command error or an incomplete result.
+
+Use `runs-flaky known add NAME TEST --reason TEXT --expires YYYY-MM-DD` to
+excuse a named failure through a UTC date at most 90 days ahead. An active
+entry changes the verdict to `excused`. Expired entries are shown in
+the scan and cease to excuse failures. Inspect or delete entries with
+`runs-flaky known list NAME` and `runs-flaky known remove NAME TEST`.
+
+The command displays a preview of the test results. The complete latest
+result is `flaky/NAME/latest-scan.json` in the private adapter state
+directory. History retains 200 scans with pass counts for up to 2,000
+tests per scan. Each scan aggregates up to 20,000 test names. Output
+beyond the parser's bounds makes the scan incomplete.
+
+The intended first use is the intermittent timing test in the OxidePM
+repository. The project maintainer runs that test through the detector.
+
+Library callers can supply their own `flaky::Runner`. Build a `Config`
+with a run count, per-run timeout and total budget, then pass it and the
+runner to `flaky::scan`. The returned result includes the full per-test
+counts and verdicts.
 
 ## Grant
 

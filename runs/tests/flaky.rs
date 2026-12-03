@@ -207,3 +207,44 @@ fn a_total_budget_stops_the_scan_before_it_completes() {
     assert_eq!(reply.data["incomplete"], true);
     assert_eq!(reply.exit_code, 1);
 }
+
+#[test]
+fn library_scan_accepts_results_from_a_caller_runner() {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    use oxidepm_adapter_runs::caps::Ended;
+    use oxidepm_adapter_runs::flaky::{scan, Config, Parsed, Run, Runner, TestResult, Verdict};
+
+    struct Fixture(Cell<u16>);
+
+    impl Runner for Fixture {
+        fn run(&self, timeout: Duration, deadline: Instant) -> io::Result<Run> {
+            assert_eq!(timeout, Duration::from_secs(5));
+            assert!(deadline > Instant::now());
+            let run = self.0.get() + 1;
+            self.0.set(run);
+            let status = if run == 2 {
+                TestResult::Fail
+            } else {
+                TestResult::Pass
+            };
+            Ok(Run {
+                ended: Ended::Exited(i32::from(status == TestResult::Fail)),
+                output: Parsed {
+                    tests: BTreeMap::from([("library fixture".into(), status)]),
+                    limited: false,
+                },
+            })
+        }
+    }
+
+    let runner = Fixture(Cell::new(0));
+    let config = Config::new(3, Duration::from_secs(5), Duration::from_secs(10)).unwrap();
+    let result = scan(&config, &runner).unwrap();
+    assert_eq!(runner.0.get(), 3);
+    assert_eq!(result.tests[0].verdict, Verdict::Flaky);
+    assert_eq!(result.tests[0].failed_runs, [2]);
+    assert!(!result.passed());
+}
