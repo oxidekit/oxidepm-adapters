@@ -1,11 +1,15 @@
 //! Repeated test runs and per-test results.
 
+mod command;
 mod parse;
+mod scan;
 
 pub use parse::{Parsed, Parser, TestResult};
+use scan::{scan, Config, ScanResult};
 
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use oxidepm_adapter_proto::messages::InvokeParams;
 use serde_json::json;
@@ -93,7 +97,7 @@ fn check_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn invoke(_state: &Path, call: &InvokeParams) -> io::Result<Reply> {
+pub(crate) fn invoke(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     let [sub, name, args @ ..] = call.argv.as_slice() else {
         return Err(usage(USAGE));
     };
@@ -104,7 +108,7 @@ pub(crate) fn invoke(_state: &Path, call: &InvokeParams) -> io::Result<Reply> {
             if call.dry_run {
                 return Ok(request.plan(name));
             }
-            Err(io::Error::other("test scans are unavailable"))
+            run_scan(state, Path::new(&call.cwd), name, &request)
         }
         "history" => {
             check_name(name)?;
@@ -117,4 +121,54 @@ pub(crate) fn invoke(_state: &Path, call: &InvokeParams) -> io::Result<Reply> {
         }
         _ => Err(usage(USAGE)),
     }
+}
+
+fn run_scan(state: &Path, cwd: &Path, name: &str, request: &ScanRequest) -> io::Result<Reply> {
+    let parser = Parser::new(&request.format, request.pattern.as_deref())?;
+    let runner = command::CommandRunner::new(state, cwd, &request.command, parser)?;
+    let config = Config::new(
+        request.runs,
+        Duration::from_secs(request.timeout),
+        Duration::from_secs(request.budget),
+    )?;
+    let result = scan(&config, &runner)?;
+    scan_reply(name, &result)
+}
+
+fn scan_reply(name: &str, result: &ScanResult) -> io::Result<Reply> {
+    let mut text = format!(
+        "scan {name}: completed {} of {} runs, {} unparsed\n",
+        result.runs_done, result.runs_requested, result.unparsed
+    );
+    if result.incomplete {
+        text.push_str("scan incomplete\n");
+    }
+    let selected = result.tests.iter().take(50).collect::<Vec<_>>();
+    for test in &selected {
+        let status = serde_json::to_value(test.verdict)?;
+        use std::fmt::Write;
+        let rate = test
+            .pass_rate
+            .map_or_else(|| "n/a".to_string(), |rate| format!("{:.1}%", rate * 100.0));
+        let _ = writeln!(
+            text,
+            "{} {} {rate}",
+            test.name,
+            status.as_str().unwrap_or_default()
+        );
+    }
+    Ok(Reply {
+        text,
+        exit_code: i32::from(!result.passed()),
+        data: json!({
+            "runs_requested": result.runs_requested,
+            "runs_done": result.runs_done,
+            "incomplete": result.incomplete,
+            "unparsed": result.unparsed,
+            "runs": result.runs,
+            "tests": selected,
+            "tests_total": result.tests.len(),
+            "expired_known": result.expired_known.iter().take(50).collect::<Vec<_>>(),
+        }),
+    })
 }
