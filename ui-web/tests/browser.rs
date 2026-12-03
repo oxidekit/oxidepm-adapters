@@ -39,6 +39,10 @@ impl Browser {
         let child = Command::new(exe)
             .args([
                 "--headless=new",
+                // The page under test is the local dashboard in a throwaway profile. Hosts that
+                // block unprivileged user namespaces (Ubuntu 23.10 and later) cannot start
+                // Chromium's own sandbox, and that sandbox is not what this test checks.
+                "--no-sandbox",
                 "--disable-gpu",
                 "--disable-background-networking",
                 "--no-first-run",
