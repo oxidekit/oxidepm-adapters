@@ -1,0 +1,21 @@
+[package]
+name = "oxidepm-adapter-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared helpers for optional OxidePM adapters"
+
+[features]
+testing = []
+
+[dependencies]
+oxidepm-adapter-sdk = { path = "../sdk" }
+oxidepm-adapter-proto.workspace = true
+oxidepm-core.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

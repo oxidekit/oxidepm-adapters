@@ -1678,6 +1678,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidepm-adapter-kit"
+version = "0.5.0-rc.4"
+dependencies = [
+ "oxidepm-adapter-proto",
+ "oxidepm-adapter-sdk",
+ "oxidepm-core",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "oxidepm-adapter-ledger"
 version = "0.5.0-rc.4"
 dependencies = [
