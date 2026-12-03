@@ -380,6 +380,37 @@ fn a_broken_configuration_binds_nothing_and_says_why() {
 }
 
 #[test]
+fn an_unusable_key_is_rejected_before_binding() {
+    let (addr, _reservation) = reserve_port(Ipv4Addr::LOCALHOST);
+    let key = format!("{}\u{e9}", "a".repeat(16));
+    let text = config(addr, &format!("key = \"{key}\""));
+    let env = Env::new(addr.port(), Some(&text));
+    let mut stderr = String::new();
+    assert!(
+        wait_for(20, || {
+            stderr = env.adapter_stderr();
+            stderr.contains("nothing is listening") || stderr.contains("cannot listen on")
+        }),
+        "the exporter did not report a startup decision"
+    );
+    assert!(
+        !stderr.contains("cannot listen on"),
+        "the exporter attempted to bind with an invalid key"
+    );
+    assert!(
+        stderr.contains("nothing is listening")
+            && stderr.contains("key must contain only visible ASCII characters"),
+        "the exporter did not report the key format error"
+    );
+    assert!(
+        !stderr.contains(&key) && !env.daemon_stderr().contains(&key),
+        "the fixture key appeared in a log"
+    );
+    assert_eq!(env.adapter_info()["state"], "ready");
+    assert!(!listening(addr.port()));
+}
+
+#[test]
 fn a_port_the_manifest_does_not_list_is_not_bound_under_the_sandbox() {
     let (listed, _listed_socket) = reserve_port(Ipv4Addr::LOCALHOST);
     let (other, _other_socket) = reserve_port(Ipv4Addr::LOCALHOST);

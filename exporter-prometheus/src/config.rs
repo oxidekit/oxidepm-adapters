@@ -155,6 +155,15 @@ mod tests {
     }
 
     #[test]
+    fn a_non_ascii_key_is_rejected() {
+        let config = format!("key = \"{}\\u00e9\"", "a".repeat(MIN_KEY_CHARS));
+        assert!(
+            matches!(parse(&config), Err(error) if error == "key must contain only visible ASCII characters"),
+            "expected a fixed key format error"
+        );
+    }
+
+    #[test]
     fn a_file_that_cannot_be_used_is_an_error_not_the_default() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
