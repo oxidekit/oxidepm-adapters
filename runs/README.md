@@ -179,7 +179,10 @@ table has all three fields and applies across every call. Runs counts the
 declared cost once at row start and for each additional `unit_secs`.
 
 Runs looks up bare program names in `/usr/local/bin`, `/usr/bin`, then
-`/bin`. A program path containing a slash is resolved against the project
+`/bin`. The target must be an executable regular file under `/usr`, `/bin`
+or `/lib`, with group and other write bits cleared. Runs keeps the lookup
+name when invoking a symlink, so a multicall binary can select its command.
+A program path containing a slash is resolved against the project
 directory. It must resolve to an executable regular file inside that
 directory. That rule applies even when a row specifies `dir`. Program paths
 reject `..` components. Programs and their children inherit the adapter's

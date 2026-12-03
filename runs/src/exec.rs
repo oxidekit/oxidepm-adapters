@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -12,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use crate::caps::{spawn_group, supervise_row, Caps, Supervised};
 
 const PROGRAM_DIRS: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
+const SYSTEM_LOCATIONS: [&str; 3] = ["/usr", "/bin", "/lib"];
 const CLEAN_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 fn checked_path(path: &str) -> Result<&Path, String> {
@@ -37,15 +39,17 @@ pub(crate) fn inside(path: &str, cwd: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-fn executable(path: &Path) -> bool {
-    if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
-        return false;
+fn executable_file(path: &Path) -> Option<Metadata> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
     }
-    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: path is a live NUL-terminated string. This only checks access.
-    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+    let can_execute = unsafe {
+        libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
+    };
+    can_execute.then_some(metadata)
 }
 
 /// Resolve a program without using the adapter's environment.
@@ -54,19 +58,34 @@ pub fn resolve(program: &str, cwd: &Path) -> Result<PathBuf, String> {
     if program.contains('/') {
         let cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
         let path = inside(program, &cwd)?;
-        return if executable(&path) {
+        return if executable_file(&path).is_some() {
             Ok(path)
         } else {
             Err("program is not an executable regular file".into())
         };
     }
 
-    PROGRAM_DIRS
+    resolve_system(name, &PROGRAM_DIRS, &SYSTEM_LOCATIONS).ok_or_else(|| {
+        format!("program {program:?} is not executable in the system program directories")
+    })
+}
+
+fn resolve_system(
+    name: &Path,
+    program_dirs: &[&str],
+    system_locations: &[&str],
+) -> Option<PathBuf> {
+    // Keep the invocation path so multicall binaries can dispatch on its basename.
+    program_dirs
         .iter()
-        .filter_map(|dir| Path::new(dir).join(name).canonicalize().ok())
-        .find(|path| PROGRAM_DIRS.iter().any(|dir| path.starts_with(dir)) && executable(path))
-        .ok_or_else(|| {
-            format!("program {program:?} is not executable in the system program directories")
+        .map(|dir| Path::new(dir).join(name))
+        .find(|candidate| {
+            let Ok(target) = candidate.canonicalize() else {
+                return false;
+            };
+            system_locations.iter().any(|root| target.starts_with(root))
+                && executable_file(&target)
+                    .is_some_and(|metadata| metadata.permissions().mode() & 0o022 == 0)
         })
 }
 
@@ -139,7 +158,7 @@ pub fn run_row(
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
     use std::process::Command;
 
     #[test]
@@ -155,10 +174,11 @@ mod tests {
 
         assert_eq!(resolve("./fixture", cwd).unwrap(), local);
         assert_eq!(resolve(local.to_str().unwrap(), cwd).unwrap(), local);
-        assert_eq!(
-            resolve("sh", cwd).unwrap(),
-            fs::canonicalize("/bin/sh").unwrap()
-        );
+        let sh = resolve("sh", cwd).unwrap();
+        assert_eq!(sh.file_name().unwrap(), "sh");
+        assert!(PROGRAM_DIRS
+            .iter()
+            .any(|dir| sh.parent() == Some(Path::new(dir))));
         for bad in [
             "../fixture",
             "sub/../fixture",
@@ -172,6 +192,69 @@ mod tests {
         ] {
             assert!(resolve(bad, cwd).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn system_programs_keep_the_invoked_name_for_dispatch() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("usr/bin");
+        let target = root.path().join("usr/libexec/multicall");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir(target.parent().unwrap()).unwrap();
+        fs::write(&target, "#!/bin/sh\nprintf '%s\\n' \"${0##*/}\"\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let alias = bin.join("fixture");
+        symlink("../libexec/multicall", &alias).unwrap();
+
+        let program = resolve_system(
+            Path::new("fixture"),
+            &[bin.to_str().unwrap()],
+            &[root.path().join("usr").to_str().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(program, alias);
+        let output = Command::new(program).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"fixture\n");
+    }
+
+    #[test]
+    fn system_programs_refuse_writable_symlink_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("usr/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let target = bin.join("multicall");
+        fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+        symlink("multicall", bin.join("fixture")).unwrap();
+        for mode in [0o775, 0o757] {
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(resolve_system(
+                Path::new("fixture"),
+                &[bin.to_str().unwrap()],
+                &[root.path().join("usr").to_str().unwrap()],
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn system_programs_refuse_symlink_chains_with_targets_outside_system_locations() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("usr/bin");
+        let target = root.path().join("opt/multicall");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir(target.parent().unwrap()).unwrap();
+        fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("../../opt/multicall", bin.join("dispatch")).unwrap();
+        symlink("dispatch", bin.join("fixture")).unwrap();
+
+        assert!(resolve_system(
+            Path::new("fixture"),
+            &[bin.to_str().unwrap()],
+            &[root.path().join("usr").to_str().unwrap()],
+        )
+        .is_none());
     }
 
     #[test]
