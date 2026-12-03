@@ -1,25 +1,32 @@
 use std::fmt::Write as _;
 
 use oxidepm_adapter_proto::messages::InvokeResult;
+use oxidepm_adapter_proto::Limits;
 use oxidepm_adapter_sdk::Output;
 use oxidepm_adapter_sentinel::canary;
 use oxidepm_adapter_sentinel::delta::{Feedback, Item, Policy};
+use oxidepm_adapter_sentinel::explain_attach::{AttachError, Explanation};
 use oxidepm_adapter_sentinel::rules::keyring;
 use oxidepm_adapter_sentinel::store::{RuleStats, Store};
 use serde::Serialize;
 use serde_json::{json, Value};
 
 const USAGE: &str = concat!(
-    "usage: oxidepm sentinel status | items | sent | stats | bar | resolve ID [NOTE...] | ",
-    "wrong ID [NOTE...] | canary new NAME | canary list | canary remove NAME"
+    "usage: oxidepm sentinel status | items [ID] | sent | stats | bar | resolve ID [NOTE...] | ",
+    "wrong ID [NOTE...] | attach ID EXPLANATION_JSON | ",
+    "canary new NAME | canary list | canary remove NAME"
 );
 
 pub enum Command {
     Status,
-    Items,
+    Items(Option<String>),
     Sent,
     Stats,
     Bar,
+    Attach {
+        id: String,
+        input: String,
+    },
     Canary(CanaryCommand),
     Feedback {
         id: String,
@@ -63,10 +70,15 @@ impl Command {
     pub fn parse(args: Vec<String>) -> Result<Self, Reply> {
         match args.as_slice() {
             [op] if op == "status" => Ok(Self::Status),
-            [op] if op == "items" => Ok(Self::Items),
+            [op] if op == "items" => Ok(Self::Items(None)),
+            [op, id] if op == "items" => Ok(Self::Items(Some(id.clone()))),
             [op] if op == "sent" => Ok(Self::Sent),
             [op] if op == "stats" => Ok(Self::Stats),
             [op] if op == "bar" => Ok(Self::Bar),
+            [op, id, input] if op == "attach" => Ok(Self::Attach {
+                id: id.clone(),
+                input: input.clone(),
+            }),
             [op, sub] if op == "canary" && sub == "list" => Ok(Self::Canary(CanaryCommand::List)),
             [op, sub, name] if op == "canary" && sub == "new" && canary::valid_name(name) => {
                 Ok(Self::Canary(CanaryCommand::New(name.clone())))
@@ -139,12 +151,23 @@ impl Command {
                     Reply::error(1, &format!("Could not read the Sentinel feed: {error}"))
                 }
             },
-            Self::Items => {
-                let items: Vec<_> = store
+            Self::Items(id) => {
+                let mut items: Vec<_> = store
                     .engine()
                     .items()
-                    .map(|(item, feedback)| ItemEntry { item, feedback })
+                    .filter(|(item, _)| id.as_ref().is_none_or(|id| item.id == *id))
+                    .map(|(item, feedback)| ItemEntry {
+                        item,
+                        feedback,
+                        explanation: store.explanation(item),
+                    })
                     .collect();
+                if let Some(id) = id.filter(|_| items.is_empty()) {
+                    return Ok(Reply::error(
+                        1,
+                        &format!("No item with ID {}", id.escape_debug()),
+                    ));
+                }
                 let mut text = String::new();
                 if !matches!(source, Source::Ready) {
                     text.push_str(
@@ -172,11 +195,25 @@ impl Command {
                         item.sample.evidence_ids.join(", "),
                     )
                     .expect("write to string");
+                    if let Some(explanation) = entry.explanation {
+                        writeln!(text, "  {explanation}").expect("write to string");
+                    }
                 }
                 if items.is_empty() && matches!(source, Source::Ready) {
                     text = "No items.\n".into();
                 }
-                Reply::ok(text, json!(items))
+                let mut data = json!(items);
+                // Keep room for the protocol envelope. Preserve the existing item list
+                // if the optional follow-ups can't share a single JSON reply.
+                if items.iter().any(|entry| entry.explanation.is_some())
+                    && serde_json::to_vec(&data)?.len() > Limits::PROTOCOL_1.max_line - 128
+                {
+                    for entry in &mut items {
+                        entry.explanation = None;
+                    }
+                    data = json!(items);
+                }
+                Reply::ok(text, data)
             }
             Self::Sent => {
                 let records = store.records();
@@ -248,6 +285,26 @@ impl Command {
                     json!({"id": id, "feedback": state, "dry_run": dry_run}),
                 )
             }
+            Self::Attach { id, input } => match store.attach(&id, &input, now, dry_run) {
+                Ok(()) => {
+                    let id_text = id.escape_debug();
+                    let text = if dry_run {
+                        format!("Would attach an explanation to {id_text}.\n")
+                    } else {
+                        format!("Attached an explanation to {id_text}.\n")
+                    };
+                    Reply::ok(text, json!({"id": id, "dry_run": dry_run}))
+                }
+                Err(AttachError::UnknownItem) => {
+                    Reply::error(1, &format!("No item with ID {}", id.escape_debug()))
+                }
+                Err(AttachError::InvalidInput(reason)) => {
+                    Reply::error(1, &format!("Invalid explanation: {reason}"))
+                }
+                Err(AttachError::State(error)) => {
+                    Reply::error(1, &format!("Could not save the explanation: {error}"))
+                }
+            },
             Self::Canary(command) => command.run(store, now, dry_run)?,
             Self::Help => Reply::ok(format!("{USAGE}\n"), json!({"usage": USAGE})),
         })
@@ -347,6 +404,8 @@ struct ItemEntry<'a> {
     #[serde(flatten)]
     item: &'a Item,
     feedback: Option<Feedback>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explanation: Option<&'a Explanation>,
 }
 
 pub struct Reply {
@@ -431,8 +490,9 @@ mod tests {
     #[test]
     fn usage_lists_stats_and_optional_feedback_notes() {
         let usage = concat!(
-            "usage: oxidepm sentinel status | items | sent | stats | bar | resolve ID [NOTE...] | ",
-            "wrong ID [NOTE...] | canary new NAME | canary list | canary remove NAME"
+            "usage: oxidepm sentinel status | items [ID] | sent | stats | bar | resolve ID [NOTE...] | ",
+            "wrong ID [NOTE...] | attach ID EXPLANATION_JSON | ",
+    "canary new NAME | canary list | canary remove NAME"
         );
         for invalid in [vec!["wrong".into()], vec!["stats".into(), "extra".into()]] {
             let reply = Command::parse(invalid).err().unwrap();

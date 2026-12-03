@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::canary::{Entry, Registry};
 use crate::config::OutputConfig;
-use crate::delta::{Alert, Engine, Feedback, Policy, Transition};
+use crate::delta::{Alert, Engine, Feedback, Item, Policy, Transition};
+use crate::explain_attach::{AttachError, Explanation, Explanations};
 use crate::out::{self, Outputs};
 use crate::rules::logpat::{CanaryMatches, KEYRING_PROMPTS};
 use crate::rules::{clean_with_limit, Options};
@@ -139,6 +140,7 @@ impl Checkpoint {
 pub struct Store {
     dir: PathBuf,
     canaries: Registry,
+    explanations: Explanations,
     checkpoint: Checkpoint,
     ledger: Ledger,
     write_state: WriteState,
@@ -173,10 +175,24 @@ impl Store {
         ledger.flush(dir, &checkpoint.pending)?;
         checkpoint.finish_feedback(dir)?;
         let mut outputs = Outputs::new(config, ledger.last_sequence());
-        outputs.emit(dir, ledger.records.iter(), &checkpoint.engine, now);
+        let explanations = match Explanations::load(dir) {
+            Ok(explanations) => explanations,
+            Err(error) => {
+                outputs.report("read explanations", Err(error));
+                Explanations::default()
+            }
+        };
+        outputs.emit(
+            dir,
+            ledger.records.iter(),
+            &checkpoint.engine,
+            &explanations,
+            now,
+        );
         Ok(Self {
             dir: dir.to_path_buf(),
             canaries,
+            explanations,
             checkpoint,
             ledger,
             write_state: WriteState::Ready,
@@ -188,6 +204,7 @@ impl Store {
         Ok(Self {
             dir: dir.to_path_buf(),
             canaries: Registry::load(dir)?,
+            explanations: Explanations::load(dir).unwrap_or_default(),
             checkpoint: load_checkpoint(dir)?,
             ledger: Ledger::open(dir, false)?,
             write_state: WriteState::Preview,
@@ -197,6 +214,35 @@ impl Store {
 
     pub fn engine(&self) -> &Engine {
         &self.checkpoint.engine
+    }
+
+    pub fn explanation(&self, item: &Item) -> Option<&Explanation> {
+        self.explanations.get(item)
+    }
+
+    pub fn attach(
+        &mut self,
+        id: &str,
+        input: &str,
+        now: u64,
+        dry_run: bool,
+    ) -> Result<(), AttachError> {
+        let engine = self.engine();
+        let item = engine
+            .items()
+            .find(|(item, _)| item.id == id)
+            .and_then(|(item, _)| engine.active_item(&item.key, now))
+            .ok_or(AttachError::UnknownItem)?;
+        let explanation =
+            Explanation::parse(input, item, now).map_err(AttachError::InvalidInput)?;
+        if !dry_run {
+            self.ensure_writable().map_err(AttachError::State)?;
+            self.explanations = Explanations::replace(&self.dir, id, item.first_seen, explanation)
+                .map_err(AttachError::State)?;
+            self.outputs
+                .refresh_feed(&self.dir, &self.checkpoint.engine, &self.explanations, now);
+        }
+        Ok(())
     }
 
     pub fn records(&self) -> &[Record] {
@@ -442,8 +488,13 @@ impl Store {
                     .is_none_or(|first| record.sequence < first.sequence)
             })
             .chain(pending);
-        self.outputs
-            .emit(&self.dir, records, &self.checkpoint.engine, now);
+        self.outputs.emit(
+            &self.dir,
+            records,
+            &self.checkpoint.engine,
+            &self.explanations,
+            now,
+        );
         Ok(())
     }
 }

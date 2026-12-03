@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::config::OutputConfig;
 use crate::delta::{Engine, Item, Severity, Subject, Transition};
+use crate::explain_attach::Explanations;
 use crate::store::Record;
 
 const FEED: &str = "feed.json";
@@ -53,6 +54,7 @@ impl Outputs {
         dir: &Path,
         records: impl Iterator<Item = &'a Record> + Clone,
         engine: &Engine,
+        explanations: &Explanations,
         now: u64,
     ) {
         let dir = match open(dir, DIRECTORY, Mode::empty()) {
@@ -76,16 +78,8 @@ impl Outputs {
             self.report("publish alerts", result);
         }
 
-        let snapshot = feed::Snapshot::new(
-            engine,
-            now,
-            self.config.bar_top_items,
-            self.dropped_by_rate(),
-        );
-        self.report(
-            "write feed",
-            atomic_json(&dir, FEED_TEMP, FEED, &snapshot.feed()),
-        );
+        let snapshot = self.snapshot(engine, explanations, now);
+        self.write_feed(&dir, &snapshot);
         if let Some(spool) = &spool {
             self.report(
                 "write alert snapshot",
@@ -113,6 +107,44 @@ impl Outputs {
         }
     }
 
+    pub fn refresh_feed(
+        &mut self,
+        dir: &Path,
+        engine: &Engine,
+        explanations: &Explanations,
+        now: u64,
+    ) {
+        match open(dir, DIRECTORY, Mode::empty()) {
+            Ok(dir) => {
+                let snapshot = self.snapshot(engine, explanations, now);
+                self.write_feed(&File::from(dir), &snapshot);
+            }
+            Err(error) => self.report("open state directory", Err(error.into())),
+        }
+    }
+
+    fn snapshot<'a>(
+        &self,
+        engine: &Engine,
+        explanations: &'a Explanations,
+        now: u64,
+    ) -> feed::Snapshot<Vec<feed::Entry<'a>>> {
+        feed::Snapshot::new(
+            engine,
+            explanations,
+            now,
+            self.config.bar_top_items,
+            self.dropped_by_rate(),
+        )
+    }
+
+    fn write_feed(&mut self, dir: &File, snapshot: &feed::Snapshot<Vec<feed::Entry<'_>>>) {
+        self.report(
+            "write feed",
+            atomic_json(dir, FEED_TEMP, FEED, &snapshot.feed()),
+        );
+    }
+
     pub fn dropped_by_rate(&self) -> u64 {
         self.spool.dropped_by_rate()
     }
@@ -121,7 +153,7 @@ impl Outputs {
         self.errors
     }
 
-    fn report(&mut self, operation: &'static str, result: io::Result<()>) {
+    pub(crate) fn report(&mut self, operation: &'static str, result: io::Result<()>) {
         if let Err(error) = result {
             self.errors = self.errors.saturating_add(1);
             let message = error.to_string();
