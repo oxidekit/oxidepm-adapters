@@ -44,7 +44,12 @@ fn parse_port(value: &str) -> Option<u16> {
 fn parse_port_from_env(content: &str) -> Option<u16> {
     content
         .lines()
-        .find_map(|line| parse_port(line.trim().strip_prefix("PORT=")?))
+        .rev()
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "PORT").then_some(value)
+        })
+        .and_then(parse_port)
 }
 
 fn parse_port_from_script(script: &str) -> Option<u16> {
