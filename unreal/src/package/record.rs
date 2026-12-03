@@ -264,7 +264,7 @@ impl Store {
     }
 }
 
-fn read(dir: &File, name: &str, private: bool) -> io::Result<Vec<u8>> {
+pub(crate) fn read(dir: &File, name: &str, private: bool) -> io::Result<Vec<u8>> {
     let file: File = at::openat(dir, name, READ_FLAGS, Mode::empty())?.into();
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 || (private && meta.permissions().mode() & 0o077 != 0) {
@@ -280,7 +280,7 @@ fn read(dir: &File, name: &str, private: bool) -> io::Result<Vec<u8>> {
 
 /// Publish a complete, synchronized file. The manifest and the first state record use
 /// a no-replace rename so readers can only see the full contents and an existing name wins.
-fn publish(
+pub(crate) fn publish(
     dir: &File,
     name: &str,
     value: &impl Serialize,
