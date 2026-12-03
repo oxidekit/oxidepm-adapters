@@ -804,6 +804,8 @@ impl Phases for RowRun<'_> {
                 "signal": signal,
                 "elapsed_ms": result.elapsed.as_millis().max(1) as u64,
                 "spent": result.spent,
+                "group_swept": true,
+                "group_signals": result.group_signals,
                 "reason": match result.ended {
                     Ended::Capped(kind) => Some(cap_reason(kind)),
                     _ => None,

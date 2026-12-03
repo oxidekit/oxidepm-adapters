@@ -117,6 +117,7 @@ pub struct Supervised {
     pub ended: Ended,
     pub elapsed: Duration,
     pub spent: Option<u64>,
+    pub group_signals: Vec<&'static str>,
 }
 
 /// Start `command` as the leader of a new session and process group, input closed, output into
@@ -159,14 +160,20 @@ fn leader_done(pid: u32) -> bool {
     }
 }
 
-fn end_group(child: &mut Child) {
+fn end_group(child: &Child) -> Vec<&'static str> {
     let pgid = child.id() as i32;
-    signal_group(pgid, libc::SIGTERM);
+    let mut signals = Vec::with_capacity(2);
+    if signal_group(pgid, libc::SIGTERM) {
+        signals.push("SIGTERM");
+    }
     let until = Instant::now() + GRACE;
     while Instant::now() < until && !leader_done(child.id()) {
         std::thread::sleep(POLL);
     }
-    signal_group(pgid, libc::SIGKILL);
+    if signal_group(pgid, libc::SIGKILL) {
+        signals.push("SIGKILL");
+    }
+    signals
 }
 
 /// Wait for the program, ending its group when a cap is reached or `stop` is set, and sweep
@@ -237,11 +244,14 @@ fn supervise_group(
         std::thread::sleep(POLL);
     }
     // The leader is still unwaited, so the group ID stays reserved through cleanup.
-    if aborted || capped.is_some() || terminate_on_exit {
-        end_group(child);
+    let group_signals = if aborted || capped.is_some() || terminate_on_exit {
+        end_group(child)
     } else {
-        signal_group(pgid, libc::SIGKILL);
-    }
+        signal_group(pgid, libc::SIGKILL)
+            .then_some("SIGKILL")
+            .into_iter()
+            .collect()
+    };
     let elapsed = start.elapsed();
     let status = child.wait()?;
     if let Some(error) = stop_error {
@@ -260,6 +270,7 @@ fn supervise_group(
         ended,
         elapsed,
         spent: meter.as_ref().map(MoneyMeter::spent),
+        group_signals,
     })
 }
 
