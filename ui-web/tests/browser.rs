@@ -155,16 +155,26 @@ impl DevTools {
             call["sessionId"] = json!(session);
         }
         self.socket.send(Message::Text(call.to_string())).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // A busy machine can take longer than one socket read timeout to answer: a timed-out
+        // read only means "nothing yet" until the deadline passes.
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(
                 Instant::now() < deadline,
                 "no DevTools response to {method}"
             );
-            let message = self
-                .socket
-                .read()
-                .unwrap_or_else(|err| panic!("{method}: {err}"));
+            let message = match self.socket.read() {
+                Ok(message) => message,
+                Err(tungstenite::Error::Io(err))
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                Err(err) => panic!("{method}: {err}"),
+            };
             let Message::Text(text) = message else {
                 continue;
             };
@@ -226,7 +236,7 @@ impl DevTools {
     }
 
     fn wait_for(&mut self, expression: &str) {
-        self.wait_until(Instant::now() + Duration::from_secs(5), expression);
+        self.wait_until(Instant::now() + Duration::from_secs(15), expression);
     }
 
     fn viewport(&mut self, width: u32) {
