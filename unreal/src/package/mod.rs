@@ -186,8 +186,10 @@ impl Build {
             "pkg-{created_ms}-{}",
             record::nonce().map_err(io_error("package ID"))?
         );
-        let archive_dir = record::choose_archive(cwd, &archive_root, time, &commit, dry_run)
-            .map_err(io_error("archive directory"))?;
+        let suffix = if variant == "sm5-low" { "-sm5low" } else { "" };
+        let archive_dir =
+            record::choose_archive(cwd, &archive_root, time, &commit, suffix, dry_run)
+                .map_err(io_error("archive directory"))?;
         Ok((
             State::new(
                 id,

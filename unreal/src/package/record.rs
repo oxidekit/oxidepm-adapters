@@ -186,7 +186,7 @@ impl State {
                 exit_code: phase.exit_code,
             })
             .collect();
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "schema": MANIFEST_SCHEMA,
             "version": VERSION,
             "id": self.id,
@@ -201,6 +201,12 @@ impl State {
             "created_ms": self.created_ms,
             "ended_ms": self.phase(Name::Package).ended_ms,
         });
+        if let Some(config) = &recipe.swap_config {
+            value["low_sha256"] = serde_json::json!(config.low_sha256);
+            value["original_sha256"] = serde_json::json!(config.original_sha256);
+            value["swap_restored"] =
+                serde_json::json!(self.swap.as_ref().is_some_and(|swap| swap.restored));
+        }
         let bytes = publish(dir, MANIFEST, &value, 0o644, false)?;
         Ok(self.evidence(&bytes))
     }
@@ -391,6 +397,7 @@ pub fn choose_archive(
     root: &Path,
     mut time: DateTime<Utc>,
     commit: &str,
+    suffix: &str,
     dry_run: bool,
 ) -> io::Result<PathBuf> {
     let part = commit.get(..8).unwrap_or(commit);
@@ -400,7 +407,7 @@ pub fn choose_archive(
         Err(e) => return Err(e),
     };
     loop {
-        let name = format!("{}-{part}", time.format("%Y%m%d-%H%M%S"));
+        let name = format!("{}-{part}{suffix}", time.format("%Y%m%d-%H%M%S"));
         let Some(dir) = &parent else {
             return Ok(root.join(name));
         };
@@ -436,7 +443,7 @@ mod tests {
             .unwrap()
             .to_utc();
         let reserve =
-            || choose_archive(root.path(), root.path(), time, "0123456789", false).unwrap();
+            || choose_archive(root.path(), root.path(), time, "0123456789", "", false).unwrap();
         let (first, second) = std::thread::scope(|scope| {
             let first = scope.spawn(reserve);
             let second = reserve();
