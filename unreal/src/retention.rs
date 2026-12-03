@@ -2,17 +2,21 @@
 
 mod archives;
 
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult};
 use oxidepm_adapter_proto::Limits;
 use oxidepm_adapter_runs_kit::approval::HostCall;
 use oxidepm_adapter_sdk::Output;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::package::record;
 use crate::validate::Limit;
 
 use archives::{Root, Snapshot};
@@ -88,8 +92,38 @@ impl From<io::Error> for Failure {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+struct RetentionPlan {
+    id: String,
+    archive_root: PathBuf,
+    created_ms: i64,
+    keep_last: usize,
+    #[serde(flatten)]
+    snapshot: Snapshot,
+}
+
+struct Store(File);
+
+impl Store {
+    fn open(state: &Path, create: bool) -> io::Result<Self> {
+        let dir = record::open_below(state, &state.join("unreal/retention"), create, true)?;
+        Ok(Self(dir))
+    }
+
+    fn filename(id: &str) -> String {
+        format!("plan-{id}.json")
+    }
+
+    fn save(&self, id: &str, fields: &Value) -> io::Result<()> {
+        record::publish(&self.0, &Self::filename(id), fields, 0o600, false)?;
+        Ok(())
+    }
+}
+
 struct Retention<'a> {
     cwd: PathBuf,
+    state: &'a Path,
+    dry_run: bool,
     limit: Limit<'a>,
     out: &'a Output,
 }
@@ -122,6 +156,25 @@ impl Retention<'_> {
         check_reply_size(&data)?;
         self.print_snapshot(&snapshot, total);
         Ok(data)
+    }
+
+    fn preview(&self, path: &str, keep_last: usize) -> Result<Value, Failure> {
+        let (root, snapshot) = self.snapshot(path, keep_last)?;
+        let total = total_bytes(&snapshot)?;
+        let created_ms = Utc::now().timestamp_millis();
+        let plan = RetentionPlan {
+            id: format!("ret-{created_ms}-{}", record::nonce()?),
+            archive_root: root,
+            created_ms,
+            keep_last,
+            snapshot,
+        };
+        let fields = serde_json::to_value(&plan).map_err(io::Error::from)?;
+        check_reply_size(&fields)?;
+        Store::open(self.state, true)?.save(&plan.id, &fields)?;
+        self.print_snapshot(&plan.snapshot, total);
+        self.out.stdout(format!("plan {}\n", plan.id));
+        Ok(json!({"ok": true, "dry_run": true, "plan": fields, "total_bytes": total}))
     }
 
     fn print_snapshot(&self, snapshot: &Snapshot, total: u64) {
@@ -158,7 +211,8 @@ impl Retention<'_> {
                 self.out.stdout(USAGE);
                 json!({"usage": USAGE})
             }
-            Command::Plan(root, count) => self.list(root, count)?,
+            Command::Plan(root, count) if self.dry_run => self.list(root, count)?,
+            Command::Plan(root, count) => self.preview(root, count)?,
             Command::List(root) => self.list(root, DEFAULT_KEEP)?,
         };
         Ok(InvokeResult {
@@ -191,7 +245,7 @@ fn check_reply_size(value: &Value) -> io::Result<()> {
 pub fn invoke(
     args: &[String],
     call: &InvokeParams,
-    _state: &Path,
+    state: &Path,
     _host: &dyn HostCall,
     out: &Output,
     stop: &AtomicBool,
@@ -201,6 +255,8 @@ pub fn invoke(
         let cwd = Path::new(&call.cwd).canonicalize()?;
         let retention = Retention {
             cwd,
+            state,
+            dry_run: call.dry_run,
             limit: Limit {
                 stop,
                 deadline: Instant::now() + Duration::from_secs(3500),
