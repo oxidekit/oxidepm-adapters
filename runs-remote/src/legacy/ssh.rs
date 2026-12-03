@@ -7,7 +7,7 @@ use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use crate::service::Emit;
+use super::service::Emit;
 
 #[async_trait]
 pub trait SshRunner: Sync {

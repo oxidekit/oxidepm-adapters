@@ -1,9 +1,9 @@
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult, OutputStream};
 use serde_json::json;
 
-use crate::service::{check_plan, finish, parse_args, Emit};
-use crate::shell::{cwd_command, shell_quote, valid_branch};
-use crate::ssh::{SshRunner, Step};
+use super::service::{check_plan, finish, parse_args, Emit};
+use super::shell::{cwd_command, shell_quote, valid_branch};
+use super::ssh::{SshRunner, Step};
 
 pub const USAGE: &str = "Usage: oxidepm [--dry-run] deploy <HOST> [--cwd DIR] [--branch BRANCH] [--restart TARGET] [--post CMD] [--remote-bin PATH]";
 
@@ -130,8 +130,8 @@ mod tests {
     use oxidepm_adapter_proto::messages::OutputStream;
     use serde_json::json;
 
-    use crate::service::{invoke, tests::call};
-    use crate::ssh::tests::{output, FakeSsh};
+    use super::super::service::{invoke, tests::call};
+    use super::super::ssh::tests::{output, FakeSsh};
 
     #[tokio::test]
     async fn deploy_defaults_branch_to_remote_head_not_prod() {

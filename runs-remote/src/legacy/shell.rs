@@ -40,11 +40,11 @@ mod tests {
         let expected = r#"'a'"'"'b; rm -rf /'"#;
         assert_eq!(shell_quote(dir), expected);
         assert_eq!(
-            crate::deploy::pull_command(&cwd_command(Some(dir)), "main"),
+            super::super::deploy::pull_command(&cwd_command(Some(dir)), "main"),
             format!("cd {expected} && git pull origin -- 'main'"),
         );
         assert_eq!(
-            crate::diff::commands(&cwd_command(Some(dir)), 5)[0].2,
+            super::super::diff::commands(&cwd_command(Some(dir)), 5)[0].2,
             format!("cd {expected} && git log --oneline --no-decorate -n 5"),
         );
         assert_eq!(cwd_command(Some("-")), "cd './-' && ");

@@ -1,8 +1,4 @@
-mod deploy;
-mod diff;
 mod service;
-mod shell;
-mod ssh;
 
 use oxidepm_adapter_sdk::Exit;
 

@@ -1,9 +1,9 @@
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult, OutputStream};
 use serde_json::json;
 
-use crate::service::{check_plan, finish, parse_args, Emit};
-use crate::shell::cwd_command;
-use crate::ssh::{SshRunner, Step};
+use super::service::{check_plan, finish, parse_args, Emit};
+use super::shell::cwd_command;
+use super::ssh::{SshRunner, Step};
 
 pub const USAGE: &str = "Usage: oxidepm [--dry-run] diff <HOST> [--cwd DIR] [--count N]";
 
@@ -68,8 +68,8 @@ pub async fn run(
 mod tests {
     use std::io;
 
-    use crate::service::{invoke, tests::call};
-    use crate::ssh::tests::{output, FakeSsh};
+    use super::super::service::{invoke, tests::call};
+    use super::super::ssh::tests::{output, FakeSsh};
 
     #[tokio::test]
     async fn diff_validates_count_and_previews_on_global_dry_run() {
