@@ -55,9 +55,10 @@ or app log grant.
 The scanner reads Git config, packed-refs, tracking refs under refs/remotes,
 reflogs under logs/refs/remotes, and logs/HEAD. It uses descriptor-relative opens
 with symlinks blocked inside the roots. A Git directory pointer must resolve
-within a configured root. A repo with inaccessible or invalid metadata appears
-as scan_refused in status. The scanner reads config files up to 1 MiB and reads
-up to 256 KiB from the tail of each reflog.
+within a configured root. For a standard linked worktree, the shared config and
+tracking metadata must also lie within that root. A repo with inaccessible or
+invalid metadata appears as scan_refused in status. The scanner reads config
+files up to 1 MiB and up to 256 KiB from the tail of each reflog.
 
 Items, alerts, the feed and the inboxes carry repository labels, sanitized remote
 names, counts and evidence identifiers. They omit URLs, raw paths, credentials

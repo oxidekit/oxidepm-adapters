@@ -5,7 +5,7 @@ use std::path::Path;
 
 use oxidepm_adapter_sentinel::config::Config as SentinelConfig;
 use oxidepm_adapter_sentinel::delta::{Key, Policy, Reading, Sample, Severity, Subject};
-use oxidepm_adapter_sentinel::out::{atomic_json, open_private};
+use oxidepm_adapter_sentinel::out::{atomic_write, open_private};
 use oxidepm_adapter_sentinel::store::Store;
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,8 @@ impl<O: Opener> Scanner<O> {
         mut opener: impl FnMut(&Path) -> io::Result<O>,
     ) -> io::Result<Self> {
         let dir = File::open(state)?;
+        dir.try_lock()
+            .map_err(|_| io::Error::other("repository scan state is already in use"))?;
         let mut baselines = read_baselines(&dir)?;
         let roots: Vec<_> = config
             .repos
@@ -131,6 +133,13 @@ impl<O: Opener> Scanner<O> {
             .cloned()
             .collect();
 
+        let mut document = serde_json::to_vec(&baselines)?;
+        document.push(b'\n');
+        if document.len() as u64 > MAX_STATE_BYTES {
+            return Err(io::Error::other(
+                "repository baseline exceeds its size limit",
+            ));
+        }
         self.store.update(now, self.policy, |engine| {
             for key in clear {
                 engine.observe(key, None, now, self.policy);
@@ -140,7 +149,7 @@ impl<O: Opener> Scanner<O> {
             }
         })?;
         // Keep the old cursors if publishing the observations failed.
-        atomic_json(&self.state, ".repos.json.tmp", STATE, &baselines)?;
+        atomic_write(&self.state, ".repos.json.tmp", STATE, &document)?;
         self.baselines = baselines;
         Ok(report)
     }

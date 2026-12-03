@@ -293,7 +293,7 @@ pub fn open_private(dir: impl std::os::fd::AsFd, name: &str, flags: OFlags) -> i
     Ok(file)
 }
 
-pub fn atomic_json(
+pub(crate) fn atomic_json(
     dir: impl std::os::fd::AsFd,
     staging: &str,
     name: &str,
@@ -304,7 +304,7 @@ pub fn atomic_json(
     atomic_write(dir, staging, name, &bytes)
 }
 
-fn atomic_write(
+pub fn atomic_write(
     dir: impl std::os::fd::AsFd,
     staging: &str,
     name: &str,

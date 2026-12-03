@@ -72,6 +72,7 @@ pub fn digest(bytes: &[u8]) -> String {
 pub struct Metadata<'a, O> {
     root: &'a O,
     git: PathBuf,
+    common: PathBuf,
 }
 
 impl<'a, O: Opener> Metadata<'a, O> {
@@ -82,6 +83,7 @@ impl<'a, O: Opener> Metadata<'a, O> {
                 return Ok(Self {
                     root,
                     git: dot_git.into(),
+                    common: dot_git.into(),
                 })
             }
             Err(error) if error.kind() == io::ErrorKind::NotADirectory => {}
@@ -106,19 +108,33 @@ impl<'a, O: Opener> Metadata<'a, O> {
                 _ => {}
             }
         }
-        let (root, git) = roots
-            .filter_map(|root| target.strip_prefix(root.root()).ok().map(|git| (root, git)))
-            .max_by_key(|(root, _)| root.root().components().count())
+        // Standard linked worktrees put their private logs under worktrees/NAME
+        // and the shared configuration and tracking refs in its parent Git directory.
+        let common = target
+            .parent()
+            .filter(|parent| parent.ends_with("worktrees"))
+            .and_then(Path::parent)
+            .unwrap_or(&target);
+        let root = roots
+            .filter(|root| common.starts_with(root.root()))
+            .max_by_key(|root| root.root().components().count())
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "Git directory is outside the configured roots",
                 )
             })?;
+        let git = target
+            .strip_prefix(root.root())
+            .expect("confined Git directory");
+        let common = common
+            .strip_prefix(root.root())
+            .expect("confined common directory");
         root.open_dir(git)?;
         Ok(Self {
             root,
             git: git.into(),
+            common: common.into(),
         })
     }
 
@@ -133,7 +149,10 @@ impl<'a, O: Opener> Metadata<'a, O> {
     }
 
     pub fn remotes(&self) -> io::Result<BTreeMap<String, Remote>> {
-        let config = text(self.root.open_file(&self.git.join("config"))?, CONFIG_LIMIT)?;
+        let config = text(
+            self.root.open_file(&self.common.join("config"))?,
+            CONFIG_LIMIT,
+        )?;
         let mut result = BTreeMap::<String, Remote>::new();
         let mut active = None;
         let mut urls = 0;
@@ -174,7 +193,7 @@ impl<'a, O: Opener> Metadata<'a, O> {
             let Some(file) = self.optional(&path)? else {
                 continue;
             };
-            if object_id(text(file, REFS_LIMIT)?.trim()) {
+            if object_id(text(file, 4096)?.trim()) {
                 refs.push(path.strip_prefix(root).expect("tracking ref prefix").into());
             }
         }
@@ -212,7 +231,12 @@ impl<'a, O: Opener> Metadata<'a, O> {
     }
 
     fn optional(&self, path: &Path) -> io::Result<Option<File>> {
-        match self.root.open_file(&self.git.join(path)) {
+        let parent = if path == Path::new("logs/HEAD") {
+            &self.git
+        } else {
+            &self.common
+        };
+        match self.root.open_file(&parent.join(path)) {
             Ok(file) => Ok(Some(file)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -224,7 +248,7 @@ impl<'a, O: Opener> Metadata<'a, O> {
         let mut dirs = vec![root.to_path_buf()];
         let mut count = 0;
         while let Some(relative) = dirs.pop() {
-            let dir = match self.root.open_dir(&self.git.join(&relative)) {
+            let dir = match self.root.open_dir(&self.common.join(&relative)) {
                 Ok(dir) => dir,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
@@ -243,7 +267,7 @@ impl<'a, O: Opener> Metadata<'a, O> {
                 match entry.file_type() {
                     FileType::Directory => dirs.push(path),
                     FileType::RegularFile => files.push(path),
-                    FileType::Unknown => match self.root.open_dir(&self.git.join(&path)) {
+                    FileType::Unknown => match self.root.open_dir(&self.common.join(&path)) {
                         Ok(_) => dirs.push(path),
                         Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
                             files.push(path)

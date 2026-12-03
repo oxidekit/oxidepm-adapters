@@ -29,6 +29,10 @@ impl Fixture {
             .env("HOME", self.working.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
             .args(args)
             .output()
             .unwrap();
@@ -187,7 +191,15 @@ fn a_removed_remote() {
 fn a_push_reflog_line_raises_a_push_item() {
     let f = Fixture::new();
     f.git(&["remote", "add", "origin", "https://example.invalid/project"]);
-    f.reflog("origin/main", "fetch");
+    f.git(&["commit", "--allow-empty", "-qm", "Fixture"]);
+    f.git(&[
+        "update-ref",
+        "--create-reflog",
+        "-m",
+        "fetch",
+        "refs/remotes/origin/main",
+        "HEAD",
+    ]);
     let mut first = f.scanner();
     first.scan(1000).unwrap();
     drop(first);
@@ -204,6 +216,41 @@ fn a_push_reflog_line_raises_a_push_item() {
     );
     scanner.scan(3000).unwrap();
     assert_eq!(scanner.store().records().len(), 1);
+}
+
+#[test]
+fn a_linked_worktree_uses_the_configured_common_git_directory() {
+    let f = Fixture::new();
+    let linked = tempfile::tempdir().unwrap();
+    let checkout = linked.path().join("linked");
+    f.git(&["commit", "--allow-empty", "-qm", "Fixture"]);
+    f.git(&[
+        "worktree",
+        "add",
+        "-qb",
+        "fixture-linked",
+        checkout.to_str().unwrap(),
+    ]);
+    let root = f.working.path().to_str().unwrap();
+    let checkout = checkout.to_str().unwrap();
+    let config = Config::parse(&format!(
+        "[[repos]]\nlabel = 'project'\npath = {root:?}\n[[repos]]\nlabel = 'linked'\npath = {checkout:?}\n"
+    )).unwrap();
+    let mut scanner = Scanner::open(f.state.path(), &config, 1000).unwrap();
+    assert_eq!(scanner.scan(1000).unwrap().scanned, 2);
+    f.git(&["remote", "add", "origin", "https://example.invalid/project"]);
+    scanner.scan(2000).unwrap();
+    let observed: Vec<_> = items(&scanner)
+        .into_iter()
+        .map(|item| &item.key.subject)
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            &Subject::Host("linked/origin".into()),
+            &Subject::Host("project/origin".into())
+        ]
+    );
 }
 
 #[test]
