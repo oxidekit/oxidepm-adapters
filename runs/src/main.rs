@@ -8,11 +8,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_runs::{verbs, STOPPING};
-use oxidepm_adapter_sdk::{run, Exit, Output, Service};
+use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
 use serde_json::json;
 
 struct RunsService {
     state: PathBuf,
+    host: Host,
 }
 
 #[async_trait]
@@ -20,9 +21,11 @@ impl Service for RunsService {
     async fn event(self: Arc<Self>, _event: EventParams) {}
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
-        let reply = tokio::task::spawn_blocking(move || verbs::execute(&self.state, &call))
-            .await
-            .unwrap_or_else(|error| Err(io::Error::other(error)));
+        let reply = tokio::task::spawn_blocking(move || {
+            verbs::execute_with_host(&self.state, &call, &self.host)
+        })
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error)));
         match reply {
             Ok(reply) => {
                 out.stdout(reply.text);
@@ -54,8 +57,11 @@ impl Service for RunsService {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let exit = run("runs", env!("CARGO_PKG_VERSION"), |init| RunsService {
-        state: PathBuf::from(&init.paths.state),
+    let exit = run_with_host("runs", env!("CARGO_PKG_VERSION"), |init, host| {
+        RunsService {
+            state: PathBuf::from(&init.paths.state),
+            host,
+        }
     })
     .await;
     if let Exit::Refused(reason) = exit {

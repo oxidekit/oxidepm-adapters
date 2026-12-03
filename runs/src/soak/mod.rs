@@ -1,10 +1,16 @@
 //! Time-sliced sampling and stored measurements.
 
+mod disk;
+mod slice;
+mod source;
+
 use std::collections::BTreeMap;
 use std::io;
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use oxidepm_adapter_proto::messages::InvokeParams;
+use oxidepm_adapter_sdk::Host;
 use serde_json::json;
 
 use crate::skeleton::valid_campaign;
@@ -161,7 +167,7 @@ impl<'a> Options<'a> {
     }
 }
 
-pub(crate) fn invoke(call: &InvokeParams) -> io::Result<Reply> {
+pub(crate) fn invoke(state: &Path, call: &InvokeParams, host: Option<&Host>) -> io::Result<Reply> {
     if call.argv == ["watch", "--help"] {
         return Ok(Reply {
             text: format!("usage: runs-soak {WATCH}\n"),
@@ -181,9 +187,33 @@ pub(crate) fn invoke(call: &InvokeParams) -> io::Result<Reply> {
             if call.dry_run {
                 return Ok(watch.plan(name));
             }
-            Err(io::Error::other("soak sampling is unavailable"))
+            let host = host.ok_or_else(|| usage("watch requires the daemon"))?;
+            run_watch(state, name, Path::new(&call.cwd), &watch, host)
         }
         "show" | "series" => Err(io::Error::other("soak storage is unavailable")),
         _ => Err(usage(USAGE)),
     }
+}
+
+fn run_watch(
+    state: &Path,
+    name: &str,
+    cwd: &Path,
+    watch: &Watch<'_>,
+    host: &Host,
+) -> io::Result<Reply> {
+    let deadline = Instant::now() + watch.slice;
+    let mut source = source::SnapshotSource::new(host, watch, cwd, state, deadline, None)?;
+    let mut samples = 0;
+    let mut last = None;
+    let ended = slice::run(&mut source, watch.interval, deadline, |sample| {
+        samples += 1;
+        last = Some(sample);
+        Ok(None)
+    })?;
+    Ok(Reply {
+        text: format!("soak {name}: {samples} samples\n"),
+        exit_code: 0,
+        data: json!({"samples_taken": samples, "last_sample": last, "slice_ended": ended}),
+    })
 }

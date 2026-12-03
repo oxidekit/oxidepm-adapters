@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use oxidepm_adapter_proto::messages::InvokeParams;
+use oxidepm_adapter_sdk::Host;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -36,11 +37,19 @@ const RUNS_USAGE: &str =
 const EXEC_USAGE: &str = "usage: runs-exec CAMPAIGN [--wall SECS] [--money-cap N --unit-cost N --unit-secs N] [--source ID] [--tree HASH] [--pass-line REGEX] [--forbid REGEX]... [--result-json PATH [--proof-class CLASS]] -- PROGRAM [ARGS...]";
 
 pub fn execute(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
+    dispatch(state, call, None)
+}
+
+pub fn execute_with_host(state: &Path, call: &InvokeParams, host: &Host) -> io::Result<Reply> {
+    dispatch(state, call, Some(host))
+}
+
+fn dispatch(state: &Path, call: &InvokeParams, host: Option<&Host>) -> io::Result<Reply> {
     match call.verb.as_str() {
         "runs" => runs(state, call),
         "runs-exec" => exec(state, call),
         "runs-campaign" => crate::campaign::invoke(state, call),
-        "runs-soak" => crate::soak::invoke(call),
+        "runs-soak" => crate::soak::invoke(state, call, host),
         _ => Err(usage("unknown verb")),
     }
 }

@@ -151,7 +151,7 @@ fn samples_an_opted_in_app_and_times_a_local_probe() {
     let last = &result["last_sample"];
     assert!(last["rss_bytes"].as_u64().unwrap() > 0);
     assert_eq!(last["fds"], Value::Null);
-    assert_eq!(last["disk_bytes"], 10);
+    assert_eq!(last["disk_bytes"], Value::Null);
     assert!(last["probe_ms"].is_u64());
     let pid = fs::read_to_string(cwd.join("probe.pid"))
         .unwrap()
@@ -160,6 +160,34 @@ fn samples_an_opted_in_app_and_times_a_local_probe() {
         .unwrap();
     assert!(pid > 1);
     // SAFETY: the PID was written by this test's probe.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    let timed_out = reply(
+        &env,
+        &[
+            "--json",
+            "runs-soak",
+            "watch",
+            "slow-probe",
+            "--app",
+            "fixture",
+            "--slice",
+            "2",
+            "--probe-timeout",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s\n' \"$$\" > slow.pid; exec sleep 20",
+        ],
+    );
+    assert_eq!(timed_out["last_sample"]["probe_ms"], Value::Null);
+    let pid = fs::read_to_string(cwd.join("slow.pid"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    assert!(pid > 1);
+    // SAFETY: the PID was written by this test's timed-out probe.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     env.stop_all();
 }
