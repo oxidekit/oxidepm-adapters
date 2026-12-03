@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "name": "sentinel-scan",
+  "version": "0.5.0-rc.4",
+  "kind": "service",
+  "summary": "Monitors Git remotes and pushes in configured repositories.",
+  "description": "Reads local Git metadata and records changes in private state.",
+  "tags": ["sentinel", "git"],
+  "protocol": [1],
+  "min_daemon": "0.5.0-rc.4",
+  "exec": "oxidepm-sentinel-scan",
+  "provides": {
+    "verbs": [
+      {
+        "name": "sentinel-scan",
+        "summary": "Scan configured repositories and inspect Sentinel items.",
+        "tier": "caution",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 30,
+        "args_summary": "status | items [ID] | sent | resolve ID | wrong ID | scan-now | stats"
+      }
+    ]
+  },
+  "permissions": {
+    "host": {"level": "read", "scope": "opted-in"},
+    "events": [],
+    "env_pass": [],
+    "network": {"mode": "none"},
+    "fs": {"read": ["$STATE", "any"], "write": ["$STATE"]},
+    "spawn": {"mode": "none"},
+    "memory_mb": 256,
+    "requires_enforcement": ["network", "fs_read", "fs_write", "spawn"]
+  }
+}

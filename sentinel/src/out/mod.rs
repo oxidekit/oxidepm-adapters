@@ -272,11 +272,7 @@ pub(crate) fn private_directory(parent: &File, name: &str) -> io::Result<File> {
     Ok(dir)
 }
 
-pub(crate) fn open_private(
-    dir: impl std::os::fd::AsFd,
-    name: &str,
-    flags: OFlags,
-) -> io::Result<File> {
+pub fn open_private(dir: impl std::os::fd::AsFd, name: &str, flags: OFlags) -> io::Result<File> {
     let file = File::from(openat(
         dir,
         name,
@@ -297,7 +293,7 @@ pub(crate) fn open_private(
     Ok(file)
 }
 
-pub(crate) fn atomic_json(
+pub fn atomic_json(
     dir: impl std::os::fd::AsFd,
     staging: &str,
     name: &str,

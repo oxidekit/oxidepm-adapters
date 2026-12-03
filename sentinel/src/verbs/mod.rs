@@ -415,7 +415,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn ok(text: String, data: Value) -> Self {
+    pub fn ok(text: String, data: Value) -> Self {
         Self {
             code: 0,
             text,

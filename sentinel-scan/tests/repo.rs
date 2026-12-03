@@ -1,0 +1,252 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use oxidepm_adapter_sentinel::delta::{Feedback, Item, Subject};
+use oxidepm_adapter_sentinel_scan::config::Config;
+use oxidepm_adapter_sentinel_scan::confine::Confined;
+use oxidepm_adapter_sentinel_scan::repo::Scanner;
+
+struct Fixture {
+    working: tempfile::TempDir,
+    state: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let fixture = Self {
+            working: tempfile::tempdir().unwrap(),
+            state: tempfile::tempdir().unwrap(),
+        };
+        fixture.git(&["init", "-q"]);
+        fixture
+    }
+
+    fn git(&self, args: &[&str]) {
+        let result = Command::new("git")
+            .current_dir(self.working.path())
+            .env("HOME", self.working.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    fn scanner(&self) -> Scanner<Confined> {
+        let path = self.working.path().to_str().unwrap();
+        let config =
+            Config::parse(&format!("[[repos]]\nlabel = 'project'\npath = {path:?}\n")).unwrap();
+        Scanner::open(self.state.path(), &config, 1000).unwrap()
+    }
+
+    fn reflog(&self, path: &str, message: &str) {
+        let path = self
+            .working
+            .path()
+            .join(".git/logs/refs/remotes")
+            .join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(
+            log,
+            "{} {} User <operator@example.invalid> 12345 +0000\t{message}",
+            "0".repeat(40),
+            "1".repeat(40)
+        )
+        .unwrap();
+    }
+}
+
+fn items(scanner: &Scanner<Confined>) -> Vec<&Item> {
+    scanner
+        .store()
+        .engine()
+        .items()
+        .filter_map(|(item, feedback)| (feedback != Some(Feedback::Resolved)).then_some(item))
+        .collect()
+}
+
+fn only_item<'a>(scanner: &'a Scanner<Confined>, kind: &str) -> &'a Item {
+    let items = items(scanner);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].key.kind, kind);
+    items[0]
+}
+
+fn all_state_files(root: &Path) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    for entry in root.read_dir().unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            result.extend(all_state_files(&entry.path()));
+        } else {
+            result.push(entry.path());
+        }
+    }
+    result
+}
+
+#[test]
+fn the_first_scan_raises_nothing() {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "https://example.invalid/project"]);
+    f.reflog("origin/main", "update by push");
+    let mut scanner = f.scanner();
+    assert_eq!(scanner.scan(1000).unwrap().scanned, 1);
+    assert!(items(&scanner).is_empty());
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.state.path().join("repos.json")).unwrap()).unwrap();
+    assert!(state.to_string().contains("example.invalid/project"));
+}
+
+#[test]
+fn a_new_remote_raises_one_item_without_the_url() {
+    let f = Fixture::new();
+    let mut scanner = f.scanner();
+    scanner.scan(1000).unwrap();
+    f.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://example.invalid/private-project",
+    ]);
+    scanner.scan(2000).unwrap();
+    let item = only_item(&scanner, "repo_remote_added");
+    assert_eq!(item.key.subject, Subject::Host("project/origin".into()));
+    assert_eq!(item.sample.value.numeric(), Some(1));
+    assert!(!serde_json::to_string(item)
+        .unwrap()
+        .contains("example.invalid"));
+}
+
+#[test]
+fn a_changed_remote_url_is_detected_and_credentials_never_appear_anywhere() {
+    let f = Fixture::new();
+    f.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://fixture-user:fixture-secret@example.invalid/project?fixture-query",
+    ]);
+    let mut scanner = f.scanner();
+    scanner.scan(1000).unwrap();
+    f.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://fixture-user:fixture-updated@example.invalid/project?fixture-query",
+    ]);
+    scanner.scan(2000).unwrap();
+    only_item(&scanner, "repo_remote_changed");
+
+    for path in all_state_files(f.state.path()) {
+        let text = fs::read_to_string(&path).unwrap();
+        for marker in [
+            "fixture-user",
+            "fixture-secret",
+            "fixture-updated",
+            "fixture-query",
+            "https://",
+        ] {
+            assert!(!text.contains(marker), "unexpected text in {path:?}");
+        }
+        if path.file_name().unwrap() != "repos.json" {
+            assert!(!text.contains("example.invalid"), "{path:?}");
+        }
+    }
+}
+
+#[test]
+fn a_removed_remote() {
+    let f = Fixture::new();
+    f.git(&[
+        "remote",
+        "add",
+        "origin",
+        "git@example.invalid:owner/project",
+    ]);
+    let mut scanner = f.scanner();
+    scanner.scan(1000).unwrap();
+    f.git(&["remote", "remove", "origin"]);
+    scanner.scan(2000).unwrap();
+    only_item(&scanner, "repo_remote_removed");
+}
+
+#[test]
+fn a_push_reflog_line_raises_a_push_item() {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "https://example.invalid/project"]);
+    f.reflog("origin/main", "fetch");
+    let mut first = f.scanner();
+    first.scan(1000).unwrap();
+    drop(first);
+    f.reflog("origin/main", "update by push: example");
+    f.reflog("origin/main", "fetch");
+    f.reflog("origin/main", "update by push");
+    let mut scanner = f.scanner();
+    scanner.scan(2000).unwrap();
+    let item = only_item(&scanner, "repo_push");
+    assert_eq!(item.sample.value.numeric(), Some(2));
+    assert_eq!(
+        item.sample.evidence_ids,
+        ["scan:project:origin:2", "scan:project:origin:4"]
+    );
+    scanner.scan(3000).unwrap();
+    assert_eq!(scanner.store().records().len(), 1);
+}
+
+#[test]
+fn a_clean_repo_raises_nothing() {
+    let f = Fixture::new();
+    let mut scanner = f.scanner();
+    assert_eq!(scanner.scan(1000).unwrap().scanned, 1);
+    assert_eq!(scanner.scan(2000).unwrap().scanned, 1);
+    assert!(scanner.store().records().is_empty());
+}
+
+#[test]
+fn remote_names_are_sanitised() {
+    let f = Fixture::new();
+    let mut scanner = f.scanner();
+    scanner.scan(1000).unwrap();
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(f.working.path().join(".git/config"))
+        .unwrap();
+    writeln!(
+        config,
+        "[remote \"name with spaces\"]\n  url = https://example.invalid/project"
+    )
+    .unwrap();
+    scanner.scan(2000).unwrap();
+    let item = only_item(&scanner, "repo_remote_added");
+    assert_eq!(item.key.subject, Subject::Host("project/remote-1".into()));
+    assert!(!serde_json::to_string(item)
+        .unwrap()
+        .contains("name with spaces"));
+}
+
+#[test]
+fn the_item_clears_when_the_remote_list_matches_again() {
+    let f = Fixture::new();
+    let mut scanner = f.scanner();
+    scanner.scan(1000).unwrap();
+    f.git(&["remote", "add", "origin", "https://example.invalid/project"]);
+    scanner.scan(2000).unwrap();
+    only_item(&scanner, "repo_remote_added");
+    f.git(&["remote", "remove", "origin"]);
+    scanner.scan(3000).unwrap();
+    assert!(items(&scanner).is_empty());
+    assert_eq!(scanner.store().records().len(), 2);
+}

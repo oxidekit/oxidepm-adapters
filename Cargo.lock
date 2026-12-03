@@ -1870,6 +1870,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidepm-adapter-sentinel-scan"
+version = "0.5.0-rc.4"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "oxidepm-adapter-proto",
+ "oxidepm-adapter-sdk",
+ "oxidepm-adapter-sentinel",
+ "oxidepm-runtime-testkit",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "url",
+]
+
+[[package]]
 name = "oxidepm-adapter-ui-tui"
 version = "0.5.0-rc.4"
 dependencies = [
