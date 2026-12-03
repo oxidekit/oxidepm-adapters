@@ -80,6 +80,14 @@ fn the_dashboard_shows_the_apps_on_the_terminal_and_q_leaves_it_clean() {
         "{}",
         monit.screen.text()
     );
+    let raw = monit.screen.raw_text();
+    let selection_style = raw
+        .split_once('▌')
+        .and_then(|(before_bar, _)| before_bar.rsplit_once("\x1b[4;2H"))
+        .map(|(_, style)| style)
+        .expect("the selection marker starts the first process row");
+    assert!(selection_style.contains("\x1b[7m"), "{selection_style:?}");
+    assert!(!raw.contains("48;5;8m"), "no muted background");
     // the session is a process of the daemon's, not the CLI's
     assert!(
         !env.adapter_pids().is_empty(),
@@ -167,6 +175,11 @@ fn stop_asks_first_and_stops_only_after_y() {
     assert_eq!(
         env.app_state("web").map(|s| s.0).as_deref(),
         Some("stopped")
+    );
+    assert!(
+        monit.screen.wait_for_text("○ stopped", 10),
+        "{}",
+        monit.screen.text()
     );
     monit.screen.type_keys("q");
     assert_eq!(monit.wait_exit(), 0);

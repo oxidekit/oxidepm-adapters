@@ -3,8 +3,8 @@
 //!
 //! The look: no boxes. A header line with the tabs, a thin rule, the content, a thin rule and a
 //! line of keys. What matters (names, states) is bright, everything secondary is dim. The adapter
-//! runs with a scrubbed environment, so it cannot know what the terminal supports: it uses only
-//! the 16 ANSI colours with bold, dim and reverse, and the terminal's theme supplies the shades.
+//! uses the terminal's default foreground and background, named ANSI colours and the bold, dim
+//! and reverse attributes.
 
 use oxidepm_core::{AppInfo, AppStatus};
 use ratatui::{
@@ -17,25 +17,18 @@ use ratatui::{
 
 use crate::app::{clean, App, Note, Tab};
 
-/// Titles, key names, the selection bar.
-const ACCENT: Color = Color::Blue;
-/// The product name, a question.
-const HIGHLIGHT: Color = Color::Yellow;
-/// The background of the selected row.
-const SELECTED: Color = Color::DarkGray;
-
 const NAME: &str = "OxidePM Monitor";
 
 fn dim() -> Style {
-    Style::default().add_modifier(Modifier::DIM)
+    Style::default()
+        .fg(Color::Reset)
+        .add_modifier(Modifier::DIM)
 }
 
 fn bold() -> Style {
-    Style::default().add_modifier(Modifier::BOLD)
-}
-
-fn accent() -> Style {
-    bold().fg(ACCENT)
+    Style::default()
+        .fg(Color::Reset)
+        .add_modifier(Modifier::BOLD)
 }
 
 fn width(text: &str) -> usize {
@@ -115,10 +108,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     for tab in Tab::ALL {
         let title = format!(" {} ", tab_title(tab));
         if tab == app.tab {
-            tabs.push(Span::styled(
-                title,
-                accent().add_modifier(Modifier::REVERSED),
-            ));
+            tabs.push(Span::styled(title, bold().add_modifier(Modifier::REVERSED)));
         } else {
             tabs.push(Span::styled(title, dim()));
         }
@@ -128,7 +118,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     // the name gives way to the tabs on a narrow terminal
     let named = width(NAME) + 2 + tabs_width <= room;
     if named {
-        spans.push(Span::styled(NAME, bold().fg(HIGHLIGHT)));
+        spans.push(Span::styled(NAME, bold()));
         spans.push(Span::raw("  "));
     }
     spans.extend(tabs);
@@ -151,15 +141,15 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
 pub fn bottom_line(app: &App) -> (String, Style) {
     if let Some(confirm) = &app.confirm {
         let text = format!("{} '{}'? y/n", capitalised(confirm.action), confirm.name);
-        return (text, bold().fg(HIGHLIGHT));
+        return (text, bold().fg(Color::Yellow));
     }
     match &app.note {
-        Some(Note::Info(text)) => return (text.clone(), Style::default().fg(Color::Green)),
-        Some(Note::Error(text)) => return (text.clone(), Style::default().fg(Color::Red)),
+        Some(Note::Info(text)) => return (text.clone(), bold().fg(Color::Green)),
+        Some(Note::Error(text)) => return (text.clone(), bold().fg(Color::Red)),
         None => {}
     }
     if let Some(error) = &app.link_error {
-        return (error.clone(), Style::default().fg(Color::Red));
+        return (error.clone(), bold().fg(Color::Red));
     }
     let help = keys(app.tab)
         .iter()
@@ -197,8 +187,8 @@ fn keys(tab: Tab) -> &'static [(&'static str, &'static str, u8)] {
     }
 }
 
-/// The bottom line as it is drawn, `room` columns wide. A question is followed by a reminder of
-/// what answers it; a problem is marked; the keys are the key in colour and what it does in dim.
+/// The bottom line as it is drawn, `room` columns wide. Questions get a reminder, errors get a
+/// mark, and the help text is dimmed.
 fn footer(app: &App, room: u16) -> Line<'static> {
     let room = usize::from(room);
     let (text, style) = bottom_line(app);
@@ -236,8 +226,7 @@ fn footer(app: &App, room: u16) -> Line<'static> {
         if i > 0 {
             spans.push(Span::raw("   "));
         }
-        spans.push(Span::styled(*key, accent()));
-        spans.push(Span::styled(format!(" {action}"), dim()));
+        spans.push(Span::styled(format!("{key} {action}"), dim()));
     }
     Line::from(spans)
 }
@@ -249,19 +238,19 @@ fn capitalised(action: crate::app::Action) -> &'static str {
     }
 }
 
-/// A state as a badge: a mark, the word, and its colour. A stopped app is dim, not red: stopped
-/// is not a fault.
+/// A state as a badge with a mark, the word and its colour.
 fn badge(status: AppStatus) -> (String, Style) {
-    let (mark, style) = match status {
-        AppStatus::Running => ("●", Style::default().fg(Color::Green)),
-        AppStatus::Stopped => ("○", dim()),
-        AppStatus::Errored => ("✗", bold().fg(Color::Red)),
-        AppStatus::Starting | AppStatus::Stopping => ("◌", Style::default().fg(Color::Yellow)),
-        AppStatus::Building | AppStatus::Waiting => ("◌", Style::default().fg(ACCENT)),
-        AppStatus::Backoff => ("↻", Style::default().fg(Color::Yellow)),
-        AppStatus::Unhealthy => ("▲", Style::default().fg(Color::Red)),
+    let (mark, color) = match status {
+        AppStatus::Running => ("●", Color::Green),
+        AppStatus::Stopped => ("○", Color::Red),
+        AppStatus::Errored => ("✗", Color::Red),
+        AppStatus::Starting | AppStatus::Stopping | AppStatus::Building | AppStatus::Waiting => {
+            ("◌", Color::Yellow)
+        }
+        AppStatus::Backoff => ("↻", Color::Yellow),
+        AppStatus::Unhealthy => ("▲", Color::Red),
     };
-    (format!("{mark} {}", status.as_str()), style)
+    (format!("{mark} {}", status.as_str()), bold().fg(color))
 }
 
 /// A column of the process list.
@@ -297,7 +286,7 @@ const COLUMNS: [Column; 10] = [
         title: "NAME",
         right: false,
         drop: 0,
-        cell: |info| (clean(&info.spec.name), bold()),
+        cell: |info| (clean(&info.spec.name), bold().fg(Color::Cyan)),
     },
     Column {
         title: "STATUS",
@@ -314,7 +303,7 @@ const COLUMNS: [Column; 10] = [
             let style = if restarts == 0 {
                 dim()
             } else {
-                Style::default().fg(Color::Yellow)
+                bold().fg(Color::Yellow)
             };
             (restarts.to_string(), style)
         },
@@ -447,23 +436,19 @@ fn render_processes(f: &mut Frame, app: &App, area: Rect) {
         .enumerate()
         .map(|(n, mut row)| {
             let selected = n == app.selected;
-            let bar = if selected {
-                Cell::from(Span::styled("▌", Style::default().fg(ACCENT)))
-            } else {
-                Cell::from("")
-            };
+            let bar = Cell::from(if selected { "▌" } else { "" });
             let rest = shown.iter().map(|&i| {
                 let (text, mut style) = std::mem::take(&mut row[i]);
                 let text = fit(text, widths[i]);
                 if selected {
-                    // dim text on the selection is hard to read: the selected row is all bright
+                    // Use full intensity on the reversed row.
                     style = style.remove_modifier(Modifier::DIM);
                 }
                 Cell::from(aligned(text, &COLUMNS[i])).style(style)
             });
             let cells: Vec<Cell> = std::iter::once(bar).chain(rest).collect();
             let style = if selected {
-                bold().fg(Color::White).bg(SELECTED)
+                bold().add_modifier(Modifier::REVERSED)
             } else {
                 Style::default()
             };
@@ -483,7 +468,7 @@ fn render_processes(f: &mut Frame, app: &App, area: Rect) {
 }
 
 /// A one-line meter: the label, a bar `ratio` full, and the value.
-fn meter(label: &str, ratio: f64, value: String, color: Color, room: usize) -> Line<'static> {
+fn meter(label: &str, ratio: f64, value: String, fill: Style, room: usize) -> Line<'static> {
     let label = format!("  {label:<11}");
     let cells = room
         .saturating_sub(width(&label) + width(&value) + 2)
@@ -496,7 +481,7 @@ fn meter(label: &str, ratio: f64, value: String, color: Color, room: usize) -> L
     let full = ((cells as f64) * ratio).round() as usize;
     Line::from(vec![
         Span::styled(label, dim()),
-        Span::styled("━".repeat(full), Style::default().fg(color)),
+        Span::styled("━".repeat(full), fill),
         Span::styled("─".repeat(cells.saturating_sub(full)), dim()),
         Span::raw("  "),
         Span::raw(value),
@@ -522,20 +507,18 @@ fn render_details(f: &mut Frame, app: &App, area: Rect) {
     let (state, state_style) = badge(info.state.status);
     let room = usize::from(area.width);
     let cpu = info.state.cpu_percent;
-    let cpu_color = match cpu {
-        c if c >= 90.0 => Color::Red,
-        c if c >= 70.0 => Color::Yellow,
-        _ => Color::Green,
-    };
     // how it is first, then what it is
     let mut lines = vec![
-        field("Name:", vec![Span::styled(clean(&info.spec.name), bold())]),
+        field(
+            "Name:",
+            vec![Span::styled(clean(&info.spec.name), bold().fg(Color::Cyan))],
+        ),
         field("Status:", vec![Span::styled(state, state_style)]),
         meter(
             "CPU:",
             f64::from(cpu) / 100.0,
             format!("{cpu:.1}%"),
-            cpu_color,
+            bold().fg(Color::Green),
             room,
         ),
         // against one gibibyte, as a rough scale
@@ -543,7 +526,7 @@ fn render_details(f: &mut Frame, app: &App, area: Rect) {
             "Memory:",
             info.state.memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             format_bytes(info.state.memory_bytes),
-            ACCENT,
+            Style::default().fg(Color::Blue),
             room,
         ),
         field(
@@ -569,7 +552,7 @@ fn render_details(f: &mut Frame, app: &App, area: Rect) {
     env.sort();
     if !env.is_empty() {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("  Environment", accent())));
+        lines.push(Line::from(Span::styled("  Environment", bold())));
         for (k, v) in env.into_iter().take(10) {
             lines.push(Line::from(vec![
                 Span::raw(format!("  {}", clean(k))),
@@ -611,17 +594,17 @@ fn render_logs(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Length(1), Constraint::Min(0)])
         .split(area);
 
-    let mut title = vec![Span::styled(" Logs", accent())];
+    let mut title = vec![Span::styled(" Logs", bold())];
     if let Some(info) = app.selected_app() {
         title.push(Span::styled(
             format!(" - {}", clean(&info.spec.name)),
-            bold(),
+            bold().fg(Color::Cyan),
         ));
     }
     if app.log_scroll > 0 {
         title.push(Span::styled(
             "  (scrolled; End shows the latest)",
-            Style::default().fg(Color::Yellow),
+            bold().fg(Color::Yellow),
         ));
     }
     f.render_widget(Paragraph::new(Line::from(title)), chunks[0]);
@@ -667,12 +650,16 @@ mod tests {
     use super::*;
     use crate::app::{Action, Confirm};
     use crate::testkit::*;
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
 
-    fn draw(app: &App, width: u16, height: u16) -> String {
+    fn draw_buffer(app: &App, width: u16, height: u16) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| ui(f, app)).unwrap();
-        let buffer = terminal.backend().buffer().clone();
+        terminal.backend().buffer().clone()
+    }
+
+    fn draw(app: &App, width: u16, height: u16) -> String {
+        let buffer = draw_buffer(app, width, height);
         (0..height)
             .map(|y| {
                 (0..width)
@@ -735,29 +722,111 @@ mod tests {
                 " s stop   r restart   q quit",
             ]
         );
-        // the open tab is a block in the accent colour, the others are dim
-        assert_eq!(buffer[(2, 0)].fg, ACCENT);
+        // the open tab reverses the terminal defaults, the others are dim
+        assert_eq!(buffer[(2, 0)].fg, Color::Reset);
         assert_eq!(buffer[(2, 0)].modifier, Modifier::BOLD | Modifier::REVERSED);
         assert_eq!(buffer[(13, 0)].modifier, Modifier::DIM);
         // rules and column titles are dim
         assert_eq!(buffer[(1, 1)].modifier, Modifier::DIM);
         assert_eq!(buffer[(4, 2)].modifier, Modifier::DIM);
-        // the selected row: the bar, bright bold text on the selection, and the state's own colour
+        // the selected row keeps the bar and reverses both the name and the state
         assert_eq!(buffer[(1, 3)].symbol(), "▌");
-        assert_eq!(buffer[(1, 3)].fg, ACCENT);
-        assert_eq!(buffer[(4, 3)].bg, SELECTED);
-        assert_eq!(buffer[(4, 3)].fg, Color::White);
-        assert_eq!(buffer[(4, 3)].modifier, Modifier::BOLD);
+        assert_eq!(buffer[(1, 3)].fg, Color::Reset);
+        assert_eq!(buffer[(4, 3)].bg, Color::Reset);
+        assert_eq!(buffer[(4, 3)].fg, Color::Cyan);
+        assert_eq!(buffer[(4, 3)].modifier, Modifier::BOLD | Modifier::REVERSED);
         assert_eq!(buffer[(10, 3)].fg, Color::Green);
-        assert_eq!(buffer[(10, 3)].bg, SELECTED);
+        assert_eq!(buffer[(10, 3)].bg, Color::Reset);
+        assert_eq!(
+            buffer[(10, 3)].modifier,
+            Modifier::BOLD | Modifier::REVERSED
+        );
         // the row below it: no selection, the state still green, the quiet numbers dim
         assert_eq!(buffer[(4, 4)].bg, Color::Reset);
         assert_eq!(buffer[(10, 4)].fg, Color::Green);
         assert_eq!(buffer[(21, 4)].modifier, Modifier::DIM);
-        // the keys: the key in the accent colour, what it does dim
-        assert_eq!(buffer[(1, 13)].fg, ACCENT);
-        assert_eq!(buffer[(1, 13)].modifier, Modifier::BOLD);
+        // the key and its description both use the dimmed terminal foreground
+        assert_eq!(buffer[(1, 13)].fg, Color::Reset);
+        assert_eq!(buffer[(1, 13)].modifier, Modifier::DIM);
         assert_eq!(buffer[(3, 13)].modifier, Modifier::DIM);
+    }
+
+    #[test]
+    fn selected_row_is_marked_without_a_background_colour() {
+        let mut app = busy_app(Tab::Processes);
+        app.selected = 1;
+        let buffer = draw_buffer(&app, 80, 12);
+        for x in 1..79 {
+            assert_eq!(buffer[(x, 4)].bg, Color::Reset, "column {x}");
+            assert!(
+                buffer[(x, 4)].modifier.contains(Modifier::REVERSED),
+                "column {x}"
+            );
+            assert!(
+                !buffer[(x, 3)].modifier.contains(Modifier::REVERSED),
+                "column {x}"
+            );
+        }
+        assert_eq!(buffer[(1, 4)].symbol(), "▌");
+    }
+
+    #[test]
+    fn help_line_is_dimmed_not_grey() {
+        for tab in Tab::ALL {
+            let buffer = draw_buffer(&busy_app(tab), 80, 12);
+            assert!(buffer[(1, 11)].modifier.contains(Modifier::DIM), "{tab:?}");
+            for cell in &buffer.content()[80 * 11..] {
+                if cell.symbol() != " " {
+                    assert_eq!(cell.fg, Color::Reset, "{tab:?}: {cell:?}");
+                    assert_eq!(cell.modifier, Modifier::DIM, "{tab:?}: {cell:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn view_uses_only_named_ansi_colors_and_modifiers() {
+        use AppStatus::*;
+        let check = |app: &App| {
+            let buffer = draw_buffer(app, 100, 30);
+            for cell in buffer.content() {
+                for color in [cell.fg, cell.bg] {
+                    assert!(
+                        !matches!(color, Color::Rgb(..) | Color::Indexed(_)),
+                        "{cell:?}"
+                    );
+                }
+            }
+        };
+
+        for tab in Tab::ALL {
+            check(&App { tab, ..App::new() });
+            let mut app = busy_app(tab);
+            app.processes[0].state.cpu_percent = 95.0;
+            app.processes[0].state.memory_bytes = 512 * 1024 * 1024;
+            app.processes[0].state.restarts = 1;
+            app.logs[0] = "[2026-01-01 00:00:00] started".into();
+            for status in [
+                Running, Stopped, Errored, Starting, Stopping, Building, Waiting, Backoff,
+                Unhealthy,
+            ] {
+                app.processes[0].state.status = status;
+                check(&app);
+            }
+            app.log_scroll = 30;
+            app.link_error = Some("daemon disconnected".into());
+            check(&app);
+            app.note = Some(Note::Info("restarted 'web'".into()));
+            check(&app);
+            app.note = Some(Note::Error("could not restart 'web'".into()));
+            check(&app);
+            app.confirm = Some(Confirm {
+                action: Action::Restart,
+                id: 7,
+                name: "web".into(),
+            });
+            check(&app);
+        }
     }
 
     #[test]
@@ -794,20 +863,42 @@ mod tests {
     }
 
     #[test]
-    fn every_state_has_a_mark_and_stopped_is_not_red() {
-        use oxidepm_core::AppStatus::*;
+    fn every_state_has_a_mark_a_word_and_a_colour() {
+        use AppStatus::*;
         for (status, text, color) in [
-            (Running, "● running", Some(Color::Green)),
-            (Stopped, "○ stopped", None),
-            (Errored, "✗ errored", Some(Color::Red)),
-            (Backoff, "↻ backoff", Some(Color::Yellow)),
-            (Unhealthy, "▲ unhealthy", Some(Color::Red)),
-            (Waiting, "◌ waiting", Some(ACCENT)),
+            (Running, "● running", Color::Green),
+            (Stopped, "○ stopped", Color::Red),
+            (Errored, "✗ errored", Color::Red),
+            (Starting, "◌ starting", Color::Yellow),
+            (Stopping, "◌ stopping", Color::Yellow),
+            (Building, "◌ building", Color::Yellow),
+            (Waiting, "◌ waiting", Color::Yellow),
+            (Backoff, "↻ backoff", Color::Yellow),
+            (Unhealthy, "▲ unhealthy", Color::Red),
         ] {
             let (badge, style) = badge(status);
             assert_eq!(badge, text);
-            assert_eq!(style.fg, color, "{text}");
+            assert_eq!(style.fg, Some(color), "{text}");
+            assert_eq!(style.add_modifier, Modifier::BOLD, "{text}");
         }
+    }
+
+    #[test]
+    fn details_show_the_name_and_meter_values_with_their_colours() {
+        let mut app = busy_app(Tab::Details);
+        app.processes[0].state.cpu_percent = 95.0;
+        app.processes[0].state.memory_bytes = 512 * 1024 * 1024;
+        let buffer = draw_buffer(&app, 80, 24);
+        assert_eq!(buffer[(14, 2)].fg, Color::Cyan);
+        assert_eq!(buffer[(14, 2)].modifier, Modifier::BOLD);
+        assert_eq!(buffer[(14, 4)].symbol(), "━");
+        assert_eq!(buffer[(14, 4)].fg, Color::Green);
+        assert_eq!(buffer[(14, 4)].modifier, Modifier::BOLD);
+        assert_eq!(buffer[(14, 5)].symbol(), "━");
+        assert_eq!(buffer[(14, 5)].fg, Color::Blue);
+        let screen = draw(&app, 80, 24);
+        assert!(screen.contains("95.0%"), "{screen}");
+        assert!(screen.contains("512.0M"), "{screen}");
     }
 
     #[test]

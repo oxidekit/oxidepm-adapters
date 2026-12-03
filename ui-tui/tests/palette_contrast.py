@@ -12,8 +12,7 @@ MIN_CONTRAST = 3.0
 COLORS = ("yellow", "green", "red", "cyan", "blue")
 PAIRS = {
     "foreground": ("foreground", "background"),
-    "muted": ("muted", "background"),
-    "selected": ("foreground", "muted"),
+    "selected": ("background", "foreground"),
     **{color: (color, "background") for color in COLORS},
     **{f"bright_{color}": (f"bright_{color}", "background") for color in COLORS},
 }
@@ -100,7 +99,9 @@ def check(directory, allowed):
         )
         print(f"{name:<{widths[0]}}  {columns}")
     print()
-    print("Foreground colours are on background, except selected (foreground on muted).")
+    print("Selection reverses the terminal defaults. Reversed ANSI colours have the same ratios.")
+    print("The help line uses the terminal's dim rendering of the default foreground.")
+    print("Bright columns cover terminals that render bold text with bright ANSI colours.")
     print(f"! below {MIN_CONTRAST:.1f}   * allowed   - optional colour absent")
     for exception in exceptions:
         print(exception)

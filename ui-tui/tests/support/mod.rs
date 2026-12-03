@@ -184,6 +184,10 @@ impl Env {
         let child = Command::new(&bins.daemon)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .envs(
+                std::env::var_os("OXIDEPM_TEST_LANDLOCK_ABI")
+                    .map(|abi| ("OXIDEPM_TEST_LANDLOCK_ABI", abi)),
+            )
             .env("OXIDEPM_HOME", &home)
             .env("HOME", &home)
             .stdin(Stdio::null())

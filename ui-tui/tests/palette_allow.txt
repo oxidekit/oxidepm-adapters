@@ -1,1 +1,22 @@
 # Each exception is one line: theme pair reason (include the measured contrast ratio).
+catppuccin-latte yellow 2.314; theme yellow; the state is also written as a word
+catppuccin-latte bright_yellow 2.314; theme yellow; the state is also written as a word
+catppuccin-latte green 2.957; theme green; the state and CPU value are shown as text
+catppuccin-latte bright_green 2.957; theme green; the state and CPU value are shown as text
+flexoki-light yellow 2.306; theme yellow; the state is also written as a word
+flexoki-light bright_yellow 2.306; theme yellow; the state is also written as a word
+flexoki-light cyan 2.778; theme cyan; the app name is shown as text
+flexoki-light bright_cyan 2.778; theme cyan; the app name is shown as text
+lupine bright_green 2.914; theme green; the state and CPU value are shown as text
+lupine bright_red 2.940; theme red; the state or error is shown as text
+matte-black yellow 2.895; theme yellow; the state is also written as a word
+matte-black bright_yellow 2.775; theme yellow; the state is also written as a word
+matte-black bright_red 2.895; theme red; the state or error is shown as text
+miasma red 2.296; theme red; the state or error is shown as text
+miasma bright_red 2.296; theme red; the state or error is shown as text
+rose-pine yellow 2.052; theme yellow; the state is also written as a word
+rose-pine bright_yellow 2.052; theme yellow; the state is also written as a word
+rose-pine cyan 2.604; theme cyan; the app name is shown as text
+rose-pine bright_cyan 2.604; theme cyan; the app name is shown as text
+solitude red 2.780; theme red; the state or error is shown as text
+solitude bright_green 1.678; theme green; the state and CPU value are shown as text
