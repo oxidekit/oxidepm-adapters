@@ -34,7 +34,7 @@
         "code": {
           "enum": [
             null, "no_pass_line_declared", "pass_line_missing", "forbidden_line",
-            "nonzero_exit", "signaled", "capped", "aborted"
+            "nonzero_exit", "signaled", "capped", "aborted", "protected_path_changed"
           ]
         },
         "text": { "type": "string", "maxLength": 200 },

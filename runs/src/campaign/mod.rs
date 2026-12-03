@@ -1,5 +1,6 @@
 //! Run a campaign one call budget at a time.
 
+mod protected;
 pub mod state;
 
 use std::collections::BTreeSet;
@@ -17,7 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::caps::{CapKind, Caps, Ended, MoneyCap};
 use crate::exec::{resolve, run_row_with_stop, Env};
 use crate::files::{invalid, open_private, private_dir};
-use crate::line_judge::{judge_row, RowInput, RowVerdict};
+use crate::line_judge::{judge_row, FailureCode, RowInput, RowVerdict};
 use crate::record::{new_run_id, now_ms, scope_hash, Identity, Record, State, Store};
 use crate::skeleton::{self, CampaignLock, Outcome, Phases, Request, RunError, Verdict};
 use crate::spec::{Row, Spec, MAX_ROW_SECS};
@@ -102,6 +103,7 @@ pub(crate) fn invoke(state_dir: &Path, call: &InvokeParams) -> io::Result<Reply>
 
     if action == "start" {
         let (spec, bytes) = Spec::load(arg, &cwd)?;
+        protected::check_scope(&cwd, state_dir, &spec.protect)?;
         let areas = selected_areas(&spec, options.only)?;
         if call.dry_run {
             return plan(&spec, &cwd, budget, areas.as_ref());
@@ -524,6 +526,8 @@ fn advance(
     clock: Instant,
     options: &Options,
 ) -> io::Result<Reply> {
+    let state_dir = store.dir().parent().expect("runs directory has a parent");
+    protected::check_scope(cwd, state_dir, &spec.protect)?;
     let areas = selected_areas(spec, options.only)?;
     recover_running_row(store, files, spec, cwd, campaign)?;
     if campaign.status.is_final() {
@@ -614,7 +618,7 @@ fn advance(
                 row,
                 work_dir: row.work_dir(cwd)?,
                 cwd,
-                state_dir: store.dir().parent().expect("runs directory has a parent"),
+                state_dir,
                 files,
                 campaign,
                 call_id: &call_id,
@@ -622,6 +626,8 @@ fn advance(
                 env: Env::clean(&row.env, &home, &tmp).map_err(|e| usage(&e))?,
                 rules: row.rules()?,
                 judgement: None,
+                protect: &spec.protect,
+                protected_failure: None,
             };
             runner.execute(store, caps)?
         };
@@ -695,6 +701,8 @@ struct RowRun<'a> {
     state_dir: &'a Path,
     rules: crate::line_judge::Row,
     judgement: Option<RowVerdict>,
+    protect: &'a [String],
+    protected_failure: Option<RowVerdict>,
     files: &'a CampaignFiles,
     campaign: &'a mut Campaign,
     call_id: &'a str,
@@ -758,6 +766,7 @@ impl Phases for RowRun<'_> {
     }
 
     fn run(&mut self, run: &Identity) -> io::Result<Outcome> {
+        let before = protected::Snapshot::capture(self.cwd, self.protect)?;
         let path = self.state_dir.join(log_name(run));
         let log = open_private(&path, OpenOptions::new().write(true).create_new(true))?;
         let program = row_program(self.row, self.cwd)?;
@@ -791,6 +800,14 @@ impl Phases for RowRun<'_> {
         )?;
         self.campaign.rows[self.index].ended_ms = Some(now_ms().max(started_ms));
 
+        let after = protected::Snapshot::capture(self.cwd, self.protect)?;
+        let changed = before.changed(&after);
+        if !changed.is_empty() {
+            self.protected_failure = Some(RowVerdict::Fail {
+                code: FailureCode::ProtectedPathChanged,
+                text: format!("protected files changed: {}", changed.join(", ")),
+            });
+        }
         let (exit_code, signal) = match result.ended {
             Ended::Exited(code) => (Some(code), None),
             Ended::Signaled(signal) => (None, Some(signal)),
@@ -806,6 +823,11 @@ impl Phases for RowRun<'_> {
                 "spent": result.spent,
                 "group_swept": true,
                 "group_signals": result.group_signals,
+                "protected_changed": changed,
+                "protected_unreadable_before": before.unreadable_paths(),
+                "protected_unreadable_before_count": before.unreadable_count(),
+                "protected_unreadable_after": after.unreadable_paths(),
+                "protected_unreadable_after_count": after.unreadable_count(),
                 "reason": match result.ended {
                     Ended::Capped(kind) => Some(cap_reason(kind)),
                     _ => None,
@@ -817,7 +839,7 @@ impl Phases for RowRun<'_> {
     }
 
     fn judge(&mut self, run: &Identity, outcome: &Outcome) -> Verdict {
-        let judgement = judge_row(&self.rules, &self.input(run, outcome));
+        let judgement = self.evaluate(&self.input(run, outcome));
         let verdict = match &judgement {
             RowVerdict::Pass => Verdict::Pass,
             RowVerdict::Fail { text, .. } => Verdict::Fail(text.clone()),
@@ -831,7 +853,7 @@ impl Phases for RowRun<'_> {
         let judgement = self
             .judgement
             .take()
-            .unwrap_or_else(|| judge_row(&self.rules, &input));
+            .unwrap_or_else(|| self.evaluate(&input));
         let row = &mut self.campaign.rows[self.index];
         let mut summary = SummaryRow::new(
             self.row.id.clone(),
@@ -849,6 +871,12 @@ impl Phases for RowRun<'_> {
 }
 
 impl RowRun<'_> {
+    fn evaluate(&self, input: &RowInput) -> RowVerdict {
+        self.protected_failure
+            .clone()
+            .unwrap_or_else(|| judge_row(&self.rules, input))
+    }
+
     fn input(&self, run: &Identity, outcome: &Outcome) -> RowInput {
         RowInput {
             exit: outcome.ended,

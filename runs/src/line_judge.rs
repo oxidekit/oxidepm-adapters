@@ -73,6 +73,7 @@ pub enum FailureCode {
     Signaled,
     Capped,
     Aborted,
+    ProtectedPathChanged,
 }
 
 impl FailureCode {
@@ -85,6 +86,7 @@ impl FailureCode {
             Self::Signaled => "signaled",
             Self::Capped => "capped",
             Self::Aborted => "aborted",
+            Self::ProtectedPathChanged => "protected_path_changed",
         }
     }
 }
