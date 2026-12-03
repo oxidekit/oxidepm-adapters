@@ -4,6 +4,15 @@ The web adapter exposes process status and lifecycle controls over HTTP and stre
 
 See the [view API reference](docs/VIEW-API.md) for routes, source formats, and limits. Owners can submit confirmed answers to choice questions. Core approvals are decided in a terminal. [Who can answer](docs/VIEW-API.md#who-can-answer)
 
+## Controls
+
+Set `controls = true` at the top level of the web adapter's `config.toml`
+and restart the adapter to enable the stop-tree and requeue API routes.
+Both take a numeric app ID. Request the daemon's dry-run plan first, then
+send a single-use confirmation to run the action. The daemon applies the
+adapter's lifecycle grant and records the request in its audit log.
+[Controls API](docs/VIEW-API.md#controls)
+
 ## Dashboard
 
 With the web adapter enabled, open `http://127.0.0.1:9615/` in a browser,

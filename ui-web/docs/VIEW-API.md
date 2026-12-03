@@ -1,6 +1,6 @@
 # Web view API
 
-The web adapter serves these read routes and accepts confirmed owner answers.
+The web adapter serves these read routes and accepts confirmed owner answers and lifecycle controls.
 Send the configured access key in
 `X-API-Key` and use a `Host` accepted by the listener. This can be the bound
 address and port, `localhost` with that port for a loopback listener, or an
@@ -190,6 +190,65 @@ the append result afterward. The file is mode `0600` and rotates at
 1 MiB to `audit.jsonl.1`. Repair an unfinished audit line to resume
 writing. The daemon receives a bounded, best-effort
 note and may drop or rate-limit it. Use the local audit for details.
+
+## Controls
+
+Set `controls = true` at the top level of the web adapter's `config.toml`
+and restart the adapter to enable the controls. The default is `false`.
+Authenticated requests to disabled control routes get the usual HTTP 404.
+
+| Method | Path | Daemon action |
+| --- | --- | --- |
+| POST | `/api/controls/stop-tree` | Stop the app and its process group, as with `oxidepm stop <id>`. |
+| POST | `/api/controls/requeue` | Restart the app by its numeric ID. |
+
+Send a JSON object with an integer `app` from the lane's `id` field and a
+boolean `dry_run`. Names, tags, and IDs encoded as strings return HTTP 400.
+Each request needs the web access key and an allowed Host. An Origin, if
+present, must pass the same check as for question submissions. Requests with
+an `X-OXD-Actor` header require a single valid `human:<label>` claim. Other
+claims return HTTP 403 with `E_ACTOR_REFUSED`.
+
+1. Send `{"app":42,"dry_run":true}` to the chosen route. The daemon evaluates
+   the request through its usual policy and returns the plan without making
+   changes. An unknown app ID returns HTTP 404. On success, `data` contains
+   the daemon's `type: "dry_run"` response and its `plan`, with `name` and
+   the latest sampled `process_count` from the app status. If the daemon
+   returns a plan with a policy refusal, the response includes that plan in
+   `data` and uses the daemon's error code and matching HTTP status.
+2. Review the plan. Mint a token with `POST /api/confirm` and send
+   `{"app":42,"dry_run":false}` to the same route with the token in
+   `X-OXD-Confirm`. An allowed plan for the same action and app must be
+   younger than 120 seconds. A missing or expired plan returns HTTP 409
+   with `run the plan first`. An invalid, expired, or spent confirmation
+   returns HTTP 403 with `E_CONFIRM_REQUIRED`.
+
+The adapter remembers up to 64 plans and evicts the oldest when full.
+Key rotation and restarts clear stored plans. An admitted run consumes its
+plan and token, including when the daemon refuses the action. A new attempt
+after admission requires a fresh plan and token. The daemon applies its
+policy again at execution and returns its usual response in `data` on
+success. Only unprotected apps that list `ui-web` under `adapters` are
+in scope under the default lifecycle grant.
+
+A confirmation guards against blind or accidental posts. A same-UID
+process with the web key can mint one. Keep the key and adapter state
+private. The daemon receives the unverified end-user label `web` and
+applies its change limit of five requests per minute with a burst of ten.
+The daemon checks this limit for previews and runs. Rate-limited calls
+return HTTP 429.
+
+The adapter records plans, authorizations, results, and refusals in
+`$STATE/audit.jsonl`. Control records contain the fixed action, outcome
+and reason, plus the numeric app ID and dry-run flag when the body could
+be validated. A run requires a successful local authorization record.
+If the audit is unavailable, the request returns HTTP 503 with
+`E_AUDIT_UNAVAILABLE`. The adapter also sends best-effort audit notes to
+the daemon.
+
+Clients using `/api/processes/:selector/stop` and
+`/api/processes/:selector/restart` continue to send their existing
+selectors and access key. The two-step flow applies to `/api/controls/`.
 
 ## Source files
 
