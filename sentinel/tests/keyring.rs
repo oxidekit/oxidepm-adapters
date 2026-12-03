@@ -13,7 +13,7 @@ use oxidepm_adapter_sentinel::store::Store;
 use oxidepm_runtime_testkit::{wait_for, Env};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{UnixListener, UnixSocket, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -120,8 +120,10 @@ async fn a_stopped_service_after_running_says_it_stopped() {
 async fn refused_connection_timeout_and_garbage_frames_are_unknown_not_locked() {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("bus");
-    let listener = UnixListener::bind(&path).unwrap();
-    drop(listener);
+    let socket = UnixSocket::new_stream().unwrap();
+    // A concurrent fork can retain a listener until exec. A socket that never listened
+    // refuses connections even if another process temporarily holds its descriptor.
+    socket.bind(&path).unwrap();
     assert_eq!(
         keyring::probe(Some(&path)).await,
         State::Unknown(Unknown::Error(io::ErrorKind::ConnectionRefused))
@@ -156,6 +158,28 @@ async fn refused_connection_timeout_and_garbage_frames_are_unknown_not_locked() 
     assert_eq!(
         fake_hello(&scratch.path().join("garbage"), Some(&[b'?'; 16])).await,
         State::Unknown(Unknown::Error(io::ErrorKind::InvalidData))
+    );
+}
+
+#[tokio::test]
+async fn a_reset_before_authentication_is_unknown() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("bus");
+    let listener = UnixListener::bind(&path).unwrap();
+    let reset = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        // Close with unread authentication bytes, before sending any bus reply.
+        stream.readable().await.unwrap();
+        drop(stream);
+        pending::<()>().await;
+    };
+    let state = tokio::select! {
+        state = keyring::probe(Some(&path)) => state,
+        () = reset => unreachable!(),
+    };
+    assert_eq!(
+        state,
+        State::Unknown(Unknown::Error(io::ErrorKind::ConnectionReset))
     );
 }
 
@@ -357,8 +381,8 @@ async fn daemon_reports_keyring_health_and_clears_the_warning() {
 async fn an_unconnectable_bus_reports_unknown_without_an_item() {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("bus");
-    // Keep the socket path in place while leaving it without a listener.
-    drop(UnixListener::bind(&path).unwrap());
+    let socket = UnixSocket::new_stream().unwrap();
+    socket.bind(&path).unwrap();
     let (env, fingerprint) = daemon_at(&path, true);
     if !support::enable(&env, &fingerprint, &[]) {
         return;
