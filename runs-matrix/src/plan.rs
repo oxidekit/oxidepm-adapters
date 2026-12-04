@@ -8,6 +8,7 @@ use oxidepm_adapter_runs::skeleton::valid_campaign;
 use rustix::fs::{self as fd, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const MAX_SPEC_BYTES: usize = 64 * 1024;
 const MAX_CELLS: usize = 32;
@@ -73,6 +74,8 @@ pub(crate) struct Command {
 /// A validated matrix. Loading and rendering a plan only read the local project.
 #[derive(Debug)]
 pub struct Plan {
+    pub(crate) root: PathBuf,
+    pub(crate) spec_hash: String,
     pub(crate) name: String,
     pub(crate) parallel: usize,
     pub(crate) cells: Vec<Cell>,
@@ -142,10 +145,11 @@ impl Plan {
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid("the spec must be UTF-8"))?;
         let spec: Spec = toml::from_str(text)
             .map_err(|error| invalid(format!("invalid spec: {}", error.message())))?;
-        Self::validate(&root, spec)
+        let spec_hash = format!("{:x}", Sha256::digest(&bytes));
+        Self::validate(root, spec_hash, spec)
     }
 
-    fn validate(root: &Path, spec: Spec) -> io::Result<Self> {
+    fn validate(root: PathBuf, spec_hash: String, spec: Spec) -> io::Result<Self> {
         if !valid_campaign(&spec.name) {
             return Err(invalid("invalid matrix name"));
         }
@@ -164,12 +168,12 @@ impl Plan {
             ));
         }
         let mut mounts = vec![Mount {
-            source: artifact(root, &spec.artifact, "artifact")?,
+            source: artifact(&root, &spec.artifact, "artifact")?,
             target: "/artifact",
         }];
         if let Some(path) = spec.artifact_new {
             mounts.push(Mount {
-                source: artifact(root, &path, "artifact_new")?,
+                source: artifact(&root, &path, "artifact_new")?,
                 target: "/artifact-new",
             });
         }
@@ -210,12 +214,23 @@ impl Plan {
         .filter_map(|(step, raw)| Some(validate_command(step, raw?, spec.timeout_secs)))
         .collect::<io::Result<_>>()?;
         Ok(Self {
+            root,
+            spec_hash,
             name: spec.name,
             parallel: spec.parallel,
             cells,
             mounts,
             commands,
         })
+    }
+
+    pub(crate) fn check_artifacts(&self) -> io::Result<()> {
+        for mount in &self.mounts {
+            if artifact(&self.root, &mount.source, "artifact")? != mount.source {
+                return Err(invalid("an artifact path changed after validation"));
+            }
+        }
+        Ok(())
     }
 
     /// The fixed cell and command order, with canonical host paths and offline settings.
