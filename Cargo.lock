@@ -1757,6 +1757,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidepm-adapter-repo"
+version = "0.5.0-rc.4"
+
+[[package]]
 name = "oxidepm-adapter-runs"
 version = "0.5.0-rc.4"
 dependencies = [
