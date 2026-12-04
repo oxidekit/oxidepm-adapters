@@ -1791,6 +1791,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidepm-adapter-runs-matrix"
+version = "0.5.0-rc.4"
+dependencies = [
+ "oxidepm-adapter-runs",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "oxidepm-adapter-runs-remote"
 version = "0.5.0-rc.4"
 dependencies = [

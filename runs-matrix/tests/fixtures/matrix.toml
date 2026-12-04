@@ -1,0 +1,37 @@
+name = "package-smoke"
+artifact = "old.txt"
+artifact_new = "new.txt"
+parallel = 2
+timeout_secs = 20
+
+[[cells]]
+id = "linux-x86"
+image = "local/smoke@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+arch = "x86_64"
+
+[[cells]]
+id = "linux-arm"
+image = "local/smoke:fixture"
+pinned = false
+arch = "aarch64"
+
+[steps.install]
+argv = ["fixture", "install", "/artifact"]
+pass_line = "^installed$"
+
+[steps.start]
+argv = ["fixture", "start"]
+pass_line = "^started$"
+
+[steps.health]
+argv = ["fixture", "health"]
+pass_line = "^healthy$"
+timeout_secs = 3
+
+[steps.update]
+argv = ["fixture", "update", "/artifact-new"]
+pass_line = "^updated$"
+
+[steps.uninstall]
+argv = ["fixture", "uninstall"]
+pass_line = "^uninstalled$"
