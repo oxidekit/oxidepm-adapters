@@ -5,7 +5,8 @@
 
 mod support;
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -545,15 +546,15 @@ fn new_key_replaces_the_key_at_once_and_prints_it_once() {
 #[test]
 fn a_broken_configuration_binds_nothing_and_says_why() {
     let port = free_port();
-    let env = Env::with(port, Some("key = \"short\"\n"), false);
+    let config = format!("listen = \"127.0.0.1:{port}\"\nkey = \"short\"\n");
+    let env = Env::with(port, Some(&config), false);
     assert_eq!(env.adapter_info()["state"], "ready", "the adapter runs");
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(!listening(port));
     assert!(
         wait_for(10, || env.adapter_stderr().contains("nothing is listening")),
         "{}",
         env.adapter_stderr()
     );
+    assert!(!listening(port));
     let status = env.cli(&["web"]);
     assert!(
         status.stdout.contains("is not listening") && status.stdout.contains("at least 24"),
@@ -561,16 +562,10 @@ fn a_broken_configuration_binds_nothing_and_says_why() {
         status.stdout
     );
     // the file was not replaced
-    assert_eq!(
-        std::fs::read_to_string(env.config_path()).unwrap(),
-        "key = \"short\"\n"
-    );
+    assert_eq!(std::fs::read_to_string(env.config_path()).unwrap(), config);
     let new_key = env.cli(&["web", "new-key"]);
     assert_eq!(new_key.code, 1, "{}", new_key.all());
-    assert_eq!(
-        std::fs::read_to_string(env.config_path()).unwrap(),
-        "key = \"short\"\n"
-    );
+    assert_eq!(std::fs::read_to_string(env.config_path()).unwrap(), config);
 }
 
 #[test]
@@ -997,15 +992,15 @@ fn the_websocket_log_excludes_client_text() {
 
 #[test]
 fn only_so_many_event_streams_and_connections_at_once() {
-    let (_env, port) = start();
+    let (env, port) = start();
     // 16 streams are allowed; the 17th is told to come back later
     let mut streams = Vec::new();
     for _ in 0..16 {
-        streams.push(
-            Ws::connect(port, &[("X-API-Key", KEY)])
-                .ok()
-                .expect("a stream"),
-        );
+        let mut stream = Ws::connect(port, &[("X-API-Key", KEY)])
+            .ok()
+            .expect("a stream");
+        assert_eq!(stream.next_json(10).expect("stream hello")["type"], "hello");
+        streams.push(stream);
     }
     assert!(matches!(
         Ws::connect(port, &[("X-API-Key", KEY)]),
@@ -1013,28 +1008,67 @@ fn only_so_many_event_streams_and_connections_at_once() {
     ));
     drop(streams);
     assert!(
-        wait_for(10, || Ws::connect(port, &[("X-API-Key", KEY)]).is_ok()),
-        "a freed slot is usable again"
+        wait_for(10, || env
+            .cli(&["web", "status"])
+            .stdout
+            .lines()
+            .any(|line| line == "event streams connected: 0")),
+        "the event streams did not close"
     );
-    // idle connections: the cap is 64, the next one is closed at once and the API still answers
+    let connect = || {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    };
+    let health = format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    // A response on each keep-alive connection proves the server has accepted all 64.
     let idle: Vec<_> = (0..64)
-        .filter_map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).ok())
+        .map(|_| {
+            let mut stream = connect();
+            stream.write_all(health.as_bytes()).unwrap();
+            stream
+        })
         .collect();
-    assert_eq!(idle.len(), 64);
-    std::thread::sleep(Duration::from_millis(200));
-    let mut extra = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    extra
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut buf = [0u8; 16];
+    for (index, stream) in idle.iter().enumerate() {
+        let mut status = String::new();
+        BufReader::new(stream)
+            .read_line(&mut status)
+            .unwrap_or_else(|error| panic!("connection {}: {error}", index + 1));
+        assert_eq!(
+            status.trim_end(),
+            "HTTP/1.1 200 OK",
+            "connection {}",
+            index + 1
+        );
+    }
+    let mut extra = connect();
+    let result = extra
+        .write_all(health.as_bytes())
+        .and_then(|()| extra.read(&mut [0]));
     assert!(
-        matches!(extra.read(&mut buf), Ok(0) | Err(_)),
-        "the connection over the cap is dropped"
+        matches!(&result, Ok(0))
+            || matches!(&result, Err(error) if matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe)),
+        "the connection over the cap was not closed: {result:?}"
     );
     drop(idle);
+    let addr = format!("127.0.0.1:{port}");
     assert!(
-        wait_for(10, || api(port, "GET", "/api/processes", "").status == 200),
+        wait_for(10, || request_with(
+            &addr,
+            "GET",
+            "/api/processes",
+            Some(&addr),
+            &[("X-API-Key", KEY)],
+            ""
+        )
+        .is_ok_and(|reply| reply.status == 200)),
         "after they leave it answers again"
+    );
+    assert!(
+        wait_for(10, || Ws::connect(port, &[("X-API-Key", KEY)]).is_ok()),
+        "a freed stream slot is usable again"
     );
 }
 
@@ -1134,11 +1168,16 @@ fn hammering_the_api_is_answered_by_the_adapter_and_never_gets_it_struck() {
     assert!(codes.iter().all(|c| *c == 200 || *c == 429), "{codes:?}");
     assert!(codes.contains(&429), "the adapter's rate was never reached");
     assert!(codes.contains(&200));
-    std::thread::sleep(Duration::from_millis(1100));
-    assert_eq!(
-        api(port, "GET", "/api/processes/web", "").status,
-        200,
-        "it recovers"
+    // The adapter refills one token every 50 ms.
+    let mut status = 0;
+    assert!(
+        wait_for_at_interval(10, Duration::from_millis(50), || {
+            let reply = api(port, "GET", "/api/processes/web", "");
+            status = reply.status;
+            assert!(matches!(status, 200 | 429), "HTTP {status}: {}", reply.body);
+            status == 200
+        }),
+        "the limiter did not recover: HTTP {status}"
     );
     assert_eq!(
         env.adapter_info()["state"],

@@ -52,16 +52,21 @@ pub fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub fn wait_for(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+pub fn wait_for(secs: u64, f: impl FnMut() -> bool) -> bool {
+    wait_for_at_interval(secs, Duration::from_millis(25), f)
+}
+
+pub fn wait_for_at_interval(secs: u64, interval: Duration, mut f: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         if f() {
             return true;
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(interval.min(remaining));
     }
 }
 
