@@ -1,7 +1,9 @@
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
 
 use rustix::fs::{openat, openat2, Mode, OFlags, ResolveFlags, CWD};
 use rustix::io::Errno;
@@ -11,6 +13,7 @@ use crate::{Error, MAX_FILE_BYTES};
 
 /// A verified daemon state directory held open while its entries are read.
 pub struct State {
+    path: PathBuf,
     dir: File,
     uid: u32,
 }
@@ -46,11 +49,21 @@ impl State {
         if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
             return Err(Error::StateDirectory);
         }
-        Ok(Self { dir, uid })
+        Ok(Self {
+            path: path.components().collect(),
+            dir,
+            uid,
+        })
     }
 
-    pub(crate) fn read_private(&self, name: &str) -> Result<Vec<u8>, ReadError> {
-        if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0']) {
+    pub(crate) fn local_entry<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let root = self.path.to_str()?.trim_end_matches('/');
+        let name = path.strip_prefix(root)?.strip_prefix('/')?;
+        valid_component(name).then_some(name)
+    }
+
+    pub(crate) fn read_private(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, ReadError> {
+        if !valid_component(name) {
             return Err(ReadError::File);
         }
         let file = File::from(
@@ -79,7 +92,7 @@ impl State {
         if meta.len() > MAX_FILE_BYTES as u64 {
             return Err(ReadError::TooLarge);
         }
-        let mut bytes = Vec::with_capacity(MAX_FILE_BYTES + 1);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_FILE_BYTES + 1));
         file.take((MAX_FILE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| ReadError::File)?;
@@ -88,4 +101,8 @@ impl State {
         }
         Ok(bytes)
     }
+}
+
+fn valid_component(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\0'])
 }

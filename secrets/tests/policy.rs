@@ -21,7 +21,7 @@ fn write_private(path: &Path, bytes: &[u8]) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-fn load(state: &State) -> Result<Policy, Error> {
+fn load(state: &State) -> Result<Policy<'_>, Error> {
     Policy::load(state)
 }
 

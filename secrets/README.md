@@ -36,3 +36,21 @@ Use `oxidepm secrets status` for the policy digest and entry count,
 `oxidepm secrets list` for selector and purpose metadata, or
 `oxidepm secrets policy check` to validate the file. The commands also
 work as dry runs. They inspect policy metadata only.
+
+## State-local envfiles
+
+The read-only library backend accepts an absolute `path#KEY` pointer to
+one file directly in the verified state directory. Use an owner-owned
+regular UTF-8 file with mode `0600` and at most 64 KiB. The selected key
+must occur once. Its value must be nonempty, NUL-free and meet the
+configured byte minimum. Quoted values support escaped newlines.
+
+The backend returns an opaque, non-serializable buffer for future private
+delivery. Owned read and parsed value buffers are cleared when released.
+Parser intermediates, swap and copies held by other processes are outside
+that guarantee.
+
+The default OxidePM backup excludes adapter state, including these source
+files. A whole-home backup may include them. The daemon's app `env_file`
+setting is a separate configuration feature that can save environment
+values in daemon state.

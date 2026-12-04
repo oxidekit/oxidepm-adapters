@@ -1913,6 +1913,7 @@ dependencies = [
  "oxidepm-adapter-kit",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
+ "oxidepm-adapter-secrets",
  "oxidepm-core",
  "oxidepm-runtime-testkit",
  "rustix",
@@ -1921,6 +1922,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "zeroize",
 ]
 
 [[package]]

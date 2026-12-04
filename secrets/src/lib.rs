@@ -1,6 +1,7 @@
 //! Human-only inspection of private secret policy.
 #![forbid(unsafe_code)]
 
+mod envfile;
 mod policy;
 mod state;
 
@@ -10,6 +11,7 @@ use oxidepm_adapter_kit::actor::require_human;
 use oxidepm_adapter_proto::{manifest::VerbTier, messages::ActorView};
 use serde_json::{json, Value};
 
+pub use envfile::{BackendError, Secret};
 pub use policy::{Policy, Target};
 pub use state::State;
 

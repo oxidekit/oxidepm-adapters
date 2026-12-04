@@ -49,7 +49,8 @@ struct Document {
     secret: BTreeMap<String, Entry>,
 }
 
-pub struct Policy {
+pub struct Policy<'a> {
+    pub(crate) state: &'a State,
     entries: BTreeMap<String, Entry>,
     digest: String,
 }
@@ -60,8 +61,8 @@ pub enum Target<'a> {
     Run,
 }
 
-impl Policy {
-    pub fn load(state: &State) -> Result<Self, Error> {
+impl<'a> Policy<'a> {
+    pub fn load(state: &'a State) -> Result<Self, Error> {
         let bytes = state
             .read_private("policy.toml")
             .map_err(|error| match error {
@@ -80,6 +81,7 @@ impl Policy {
             return Err(Error::InvalidPolicy);
         }
         Ok(Self {
+            state,
             entries: document.secret,
             digest: digest_hex(&bytes),
         })
