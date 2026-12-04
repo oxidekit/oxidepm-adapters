@@ -343,18 +343,17 @@ fn stuck_is_true_only_for_a_silent_running_lane() {
         &json!({"schema": 1, "name": "file-only", "state": "running"}),
     );
 
-    let mut doc = Value::Null;
+    let mut last = None;
     assert!(
-        wait_for(60, || {
-            doc = document(port);
-            if lane(&doc, "silent")["stuck"] == true {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(475));
-            false
+        wait_for_at_interval(60, Duration::from_millis(500), || {
+            let reply = api(port, "GET", "/api/lanes", "");
+            let stuck = reply.status == 200 && lane(&reply.json(), "silent")["stuck"] == true;
+            last = Some(reply);
+            stuck
         }),
-        "{doc}"
+        "the silent lane did not become stuck: {last:?}"
     );
+    let doc = last.expect("the last lane response").json();
     assert_eq!(lane(&doc, "silent")["state"], "running");
     assert!(
         lane(&doc, "silent")["last_output_secs"].as_u64().unwrap() >= 30,

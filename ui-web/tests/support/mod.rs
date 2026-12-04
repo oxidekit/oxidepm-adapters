@@ -551,6 +551,7 @@ fn a_port_is_not_handed_out_twice() {
     assert_eq!(again, 0);
 }
 
+#[derive(Debug)]
 pub struct Http {
     pub status: u16,
     /// Header names in lower case.
