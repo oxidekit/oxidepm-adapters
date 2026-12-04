@@ -24,6 +24,12 @@ chrono = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 sha2 = { workspace = true }
 url = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+gix-diff = { version = "0.70.0", default-features = false, features = ["sha1", "sha256"] }
+gix-hash = { version = "0.28.1", default-features = false, features = ["sha1", "sha256"] }
+gix-imara-diff = { version = "0.3.3", default-features = false }
+gix-object = { version = "0.66.1", default-features = false, features = ["sha1", "sha256"] }
+gix-pack = { version = "0.77.0", default-features = false, features = ["sha1", "sha256"] }
 
 [dev-dependencies]
 oxidepm-runtime-testkit = { path = "../runtime-testkit" }
