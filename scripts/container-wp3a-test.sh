@@ -98,7 +98,6 @@ run_container() {
 }
 
 prepare_context() {
-    local repository
     mkdir -p "$context/oxidepm" "$context/oxidepm-adapters" "$context/cargo" || return
     git -C "$core" archive "$core_commit" | tar -xf - -C "$context/oxidepm" || return
     git -C "$root" archive "$adapters_commit" | tar -xf - -C "$context/oxidepm-adapters" || return
@@ -176,7 +175,7 @@ run_browser() {
 run_arch() {
     local arch=$1 platform=$2 rc=0 toolchain_image=$3
     scratch="$context/$arch"
-    mkdir -p "$scratch"/{bin,cargo,tmp} "$scratch/browser-home" || return
+    mkdir -p "$scratch"/{bin,cargo,tmp,state} "$scratch/browser-home" || return
     image=$toolchain_image
     printf 'Building release binaries for %s\n' "$arch"
     if ! compile_arch "$arch" > "$work/$arch-build.log" 2>&1; then
@@ -189,6 +188,7 @@ run_arch() {
     fi
     run_container 600 scenarios "$platform" none \
         --mount "type=bind,src=$scratch/bin,dst=/proof-bin,readonly" \
+        --mount "type=bind,src=$scratch/state,dst=/proof-work" \
         "$image" "$arch" > "$work/$arch.log" 2>&1 || rc=$?
     if [[ $rc == 0 ]]; then
         run_browser "$arch" "$platform" > "$work/$arch-browser.log" 2>&1 || rc=$?
