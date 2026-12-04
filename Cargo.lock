@@ -2378,6 +2378,7 @@ dependencies = [
  "oxidepm-adapter-sdk",
  "oxidepm-core",
  "oxidepm-runtime-testkit",
+ "regex",
  "rustix",
  "serde",
  "serde_json",

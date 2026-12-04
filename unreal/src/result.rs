@@ -3,6 +3,9 @@
 //! Output lines are data. Key lines are cut short, stripped of control characters and capped in
 //! number, so a program cannot flood the result or smuggle terminal escapes into it.
 
+use std::time::Duration;
+
+use oxidepm_adapter_runs::caps::{CapKind, Ended};
 use oxidepm_adapter_unreal::parse::LogReport;
 use serde::Serialize;
 
@@ -19,6 +22,8 @@ pub struct RunResult {
     #[serde(skip)]
     pub signal: Option<i32>,
     pub wall_s: f64,
+    #[serde(skip)]
+    pub elapsed: Duration,
     /// The log of the run (everything the program printed).
     pub log: String,
     #[serde(skip)]
@@ -38,6 +43,20 @@ pub struct RunResult {
     /// The program and its arguments, as started.
     pub argv: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+impl RunResult {
+    pub fn ended(&self) -> Option<Ended> {
+        if self.timed_out {
+            Some(Ended::Capped(CapKind::Wall))
+        } else if self.stopped {
+            Some(Ended::Aborted)
+        } else {
+            self.exit_code
+                .map(Ended::Exited)
+                .or_else(|| self.signal.map(Ended::Signaled))
+        }
+    }
 }
 
 fn clean(line: &str) -> String {
@@ -140,6 +159,7 @@ mod tests {
             exit_code: Some(0),
             signal: None,
             wall_s: 1.5,
+            elapsed: Duration::from_millis(1500),
             log: "/w/logs/a.log".into(),
             log_complete: true,
             log_sha256: None,

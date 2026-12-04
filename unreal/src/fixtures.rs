@@ -413,17 +413,9 @@ fn observe(req: &mut Request, deadline: Instant, out: &Output, stop: &AtomicBool
         }
     };
     let run = result.run;
-    let exit = if run.timed_out {
-        Some(Ended::Capped(CapKind::Wall))
-    } else if run.stopped
-        || (run.exit_code.is_none() && run.signal.is_none() && stop.load(Ordering::Relaxed))
-    {
-        Some(Ended::Aborted)
-    } else {
-        run.exit_code
-            .map(Ended::Exited)
-            .or_else(|| run.signal.map(Ended::Signaled))
-    };
+    let exit = run
+        .ended()
+        .or_else(|| stop.load(Ordering::Relaxed).then_some(Ended::Aborted));
     Observed {
         exit,
         path: if run.log_sha256.is_some() {

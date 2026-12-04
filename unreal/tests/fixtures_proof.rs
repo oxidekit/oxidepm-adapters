@@ -94,6 +94,7 @@ fn the_manifest_routes_only_declared_verbs() {
         .iter()
         .all(|verb| verb["args_summary"].as_str().unwrap().len() <= 120));
     let fixture = &verbs[2];
+    assert_eq!(verbs[1]["tier"], "dangerous");
     assert_eq!(fixture["args_summary"], "run SPEC");
     assert_eq!(fixture["tier"], "caution");
     assert_eq!(fixture["mode"], "relayed");
@@ -444,4 +445,131 @@ fn daemon_routes_commandlet_fixtures_through_the_engine_gate() {
         .adapter_state_dir("unreal")
         .join("unreal/locks/heavy-0.lock")
         .is_file());
+}
+
+const COMPARISON: &str = r#"
+name = "package-startup"
+baseline_exe = "Baseline.sh"
+candidate_exe = "Candidate.sh"
+timeout_secs = 5
+ok_marker = "READY [A.B]"
+args = ["-fixture"]
+"#;
+
+impl Project {
+    fn packages(&self, baseline: &str, candidate: &str) {
+        for (file, setup) in [("Baseline.sh", baseline), ("Candidate.sh", candidate)] {
+            install_fixture(&self.cwd.join(file), "fake-packaged-game", setup);
+        }
+    }
+
+    fn compare(&self, spec: &str, dry_run: bool) -> (i64, Value) {
+        fs::write(self.cwd.join("compare.toml"), spec).unwrap();
+        self.invoke("unreal-package", &["compare", "compare.toml"], dry_run)
+    }
+}
+
+#[test]
+fn comparison_dry_run_plans_both_arms_without_writes() {
+    let project = Project::new();
+    project.packages("touch started", "touch started");
+    let (code, result) = project.compare(COMPARISON, true);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["dry_run"], true);
+    assert_eq!(result["rounds"], 3);
+    assert_eq!(
+        result["baseline_exe"],
+        project.cwd.join("Baseline.sh").to_str().unwrap()
+    );
+    assert_eq!(
+        result["candidate_exe"],
+        project.cwd.join("Candidate.sh").to_str().unwrap()
+    );
+    assert!(!project.cwd.join("started").exists());
+    assert!(!project.cwd.join(".oxidepm").exists());
+    assert_eq!(fs::read_dir(&project.state).unwrap().count(), 0);
+}
+
+#[test]
+fn comparison_alternates_games_and_reports_missing_required_load() {
+    let project = Project::new();
+    let record = r#"
+for arg do last=$arg; done
+printf '%s %s\n' "${0##*/}" "$last" >> arms.txt
+export FAKE_MARKER='READY [A.B]' FAKE_DELAY_SECONDS=0.01
+"#;
+    project.packages(record, record);
+    let (code, result) = project.compare(&format!("{COMPARISON}\nmax_load = 2\n"), false);
+    assert_eq!(code, 3, "{result}");
+    assert_eq!(result["verdict"], "inconclusive");
+    assert_eq!(result["host_metrics"], "unavailable");
+    assert!(result["reason"]
+        .as_str()
+        .unwrap()
+        .contains("missing required host metrics"));
+    let arms = fs::read_to_string(project.cwd.join("arms.txt")).unwrap();
+    assert_eq!(
+        arms,
+        "Baseline.sh -fixture\nCandidate.sh -fixture\n".repeat(3)
+    );
+    let runs = result["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 6);
+    assert!(runs
+        .iter()
+        .all(|run| run["bad"] == false && run["load_start"].is_null()));
+    assert!(runs.iter().all(|run| run["log"]
+        .as_str()
+        .is_some_and(|path| std::path::Path::new(path).is_file())));
+}
+
+#[test]
+fn comparison_requires_the_literal_marker_even_for_a_zero_exit() {
+    let project = Project::new();
+    project.packages(
+        "export FAKE_MARKER='READY [A.B]'",
+        "export FAKE_MARKER='READY A'",
+    );
+    let (code, result) = project.compare(&format!("{COMPARISON}\nrounds = 1\n"), false);
+    assert_eq!(code, 3, "{result}");
+    assert_eq!(result["verdict"], "inconclusive");
+    assert_eq!(result["runs"][0]["bad"], false);
+    assert_eq!(result["runs"][1]["bad"], true);
+    assert!(result["reason"]
+        .as_str()
+        .unwrap()
+        .contains("candidate round 1"));
+    assert!(result["reason"].as_str().unwrap().contains("ok_marker"));
+}
+
+#[test]
+fn comparison_rejects_invalid_specs_before_starting_either_arm() {
+    use std::os::unix::fs::symlink;
+
+    let project = Project::new();
+    project.packages("touch started", "touch started");
+    let outside = project.cwd.with_file_name("Outside.sh");
+    install_fixture(&outside, "fake-packaged-game", "touch started");
+    symlink(outside, project.cwd.join("linked.sh")).unwrap();
+    for (invalid, message) in [
+        (COMPARISON.replace("Candidate.sh", "linked.sh"), "outside"),
+        (
+            COMPARISON.replace("timeout_secs = 5", "timeout_secs = 0"),
+            "timeout_secs",
+        ),
+        (format!("{COMPARISON}\nrounds = 21"), "rounds"),
+        (format!("{COMPARISON}\nmax_load = nan"), "max_load"),
+        (format!("{COMPARISON}\nnoise_pct = -1"), "noise_pct"),
+        (COMPARISON.replace("READY [A.B]", ""), "ok_marker"),
+        (format!("{COMPARISON}\n#{}", "a".repeat(65536)), "64 KiB"),
+    ] {
+        let (code, result) = project.compare(&invalid, false);
+        assert_eq!(code, 2, "{result}");
+        assert!(
+            result["error"].as_str().unwrap().contains(message),
+            "{result}"
+        );
+    }
+    assert!(!project.cwd.join("started").exists());
+    assert!(!project.cwd.join(".oxidepm").exists());
+    assert_eq!(fs::read_dir(&project.state).unwrap().count(), 0);
 }

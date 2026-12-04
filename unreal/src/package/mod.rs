@@ -18,7 +18,7 @@ use crate::flags::{self, Kind};
 use crate::gate::{self, FailKind, GateOpts};
 use crate::mutex::EngineLock;
 use crate::run::{self, Refused, Request};
-use crate::{swap, validate};
+use crate::{compare, swap, validate};
 
 use record::{Evidence, Name, Phase, Recipe, State, Status, Store};
 
@@ -30,6 +30,7 @@ const USAGE: &str =
        unreal-package validate ARCHIVE_DIR [--variant normal|sm5-low] [--project FILE]
          [--expect-pak NAME]... [--min-pak-kib N] [--shader-marker TEXT]...
        unreal-package verify ARCHIVE_DIR
+       unreal-package compare SPEC
        unreal-package status ID
        unreal-package recover
        unreal-package retain --help
@@ -966,6 +967,17 @@ fn dispatch(
     let cwd = Path::new(&call.cwd)
         .canonicalize()
         .map_err(io_error("working directory"))?;
+    // Comparing games does not use the package build state or configuration swap.
+    match call.argv.as_slice() {
+        [verb, path] if verb == "compare" => {
+            let deadline = start + Duration::from_secs(BUDGET_LIMIT_SECS);
+            return compare::invoke(&cwd, state_dir, path, call.dry_run, deadline, out, stop);
+        }
+        [verb, ..] if verb == "compare" => {
+            return Err(Refused("usage: unreal-package compare SPEC".into()));
+        }
+        _ => {}
+    }
     let recovery =
         swap::recover(state_dir, &cwd, call.dry_run).map_err(io_error("scan swap journals"))?;
     for entry in &recovery {

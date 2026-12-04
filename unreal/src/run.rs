@@ -348,6 +348,7 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
         exit_code: None,
         signal: None,
         wall_s: 0.0,
+        elapsed: Duration::ZERO,
         log: prepared.log.display().to_string(),
         log_complete: false,
         log_sha256: None,
@@ -494,7 +495,7 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
     };
     // Whatever the program left behind in its group goes with it, and closes the pipe.
     kill_group(pid);
-    let wall_s = started.elapsed().as_secs_f64();
+    let elapsed = started.elapsed();
     let (scan, parsed, log_complete, log_sha256) = reader_thread.join().unwrap_or_default();
 
     let exit_code = status.and_then(|s| s.code());
@@ -502,7 +503,8 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
     result.ok = !timed_out && !stopped && exit_code == Some(0);
     result.exit_code = exit_code;
     result.signal = status.and_then(|s| s.signal());
-    result.wall_s = (wall_s * 1000.0).round() / 1000.0;
+    result.wall_s = (elapsed.as_secs_f64() * 1000.0).round() / 1000.0;
+    result.elapsed = elapsed;
     result.timed_out = timed_out;
     result.stopped = stopped;
     result.key_lines = scan.key_lines;

@@ -4,6 +4,7 @@
 //! `unreal` verb (this program runs one engine program in a sandbox and reports the result).
 
 mod checksum;
+mod compare;
 mod fixtures;
 mod flags;
 mod gate;
