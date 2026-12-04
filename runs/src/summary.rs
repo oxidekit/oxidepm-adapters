@@ -74,6 +74,13 @@ impl SummaryRow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProofLevel {
+    BotProven,
+    PlayerSeen,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     schema: String,
@@ -83,6 +90,8 @@ pub struct Summary {
     pub source_id: Option<String>,
     pub tree_hash: Option<String>,
     pub verdict: SummaryVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_level: Option<ProofLevel>,
     pub rows: Vec<SummaryRow>,
     pub areas_declared: Vec<String>,
     pub areas_covered: Vec<String>,
@@ -105,6 +114,7 @@ impl Summary {
             source_id: run.source_id.clone(),
             tree_hash: run.tree_hash.clone(),
             verdict: Self::verdict_from_rows(&rows, &areas_declared, &areas_covered),
+            proof_level: None,
             rows,
             areas_declared,
             areas_covered,

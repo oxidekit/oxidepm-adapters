@@ -255,3 +255,105 @@ fn requires_a_must_expect_for_each_row_and_reports_exit_status() {
         assert_eq!(result.rows[0].failures[0].code, code);
     }
 }
+
+#[test]
+fn packaged_fixture_produces_a_checksummed_bot_proof_and_reports_missing_and_forbidden_markers() {
+    let project = Project::new();
+    let fixture = oxidepm_runtime_testkit::fixtures::unreal_fixture("fake-packaged-game");
+    let program = project.cwd.join("packaged");
+    fs::copy(fixture, &program).unwrap();
+    let spec = SPEC.replace(
+        "[\"sh\", \"-c\", \"echo READY; touch started\"]",
+        "[\"sh\", \"./packaged\"]",
+    );
+    for (mode, forbidden, failure) in [
+        ("success", "", None),
+        ("missing-marker", "", Some("ready")),
+        ("success", "SECRET LINE", Some("forbidden")),
+    ] {
+        let spec = spec.replace(
+            "timeout_secs = 5",
+            &format!("timeout_secs = 5\nenv = {{ FAKE_MODE = '{mode}', FAKE_MARKER = 'READY', FAKE_FORBIDDEN_MARKER = '{forbidden}' }}"),
+        ) + "\n[[expect]]\nid = 'forbidden'\nkind = 'must_not'\ntext = 'SECRET LINE'\n";
+        project.spec(&spec);
+        let reply = project.call(&["run", "proof.toml"], false).unwrap();
+        assert_eq!(reply.data["proof_level"], "bot-proven");
+        assert_eq!(reply.exit_code, i32::from(failure.is_some()));
+        if let Some(id) = failure {
+            assert_eq!(reply.data["rows"][0]["failures"][0]["expect_id"], id);
+            assert!(reply.text.contains(id));
+        }
+        assert!(!reply.text.contains("SECRET LINE"));
+        let summary = project.state.join(reply.data["summary"].as_str().unwrap());
+        let bytes = fs::read(summary).unwrap();
+        assert_eq!(
+            reply.data["summary_sha256"],
+            oxidepm_runtime_testkit::hex(&bytes)
+        );
+        let summary: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(summary["proof_level"], "bot-proven");
+        assert_eq!(summary["source_id"], "fixture-v1");
+        assert_eq!(summary["tree_hash"], "tree-v1");
+        assert_eq!(
+            summary["verdict"],
+            if failure.is_some() { "FAIL" } else { "PASS" }
+        );
+        let log = project
+            .state
+            .join(summary["rows"][0]["log"].as_str().unwrap());
+        assert_eq!(
+            summary["rows"][0]["log_sha256"],
+            oxidepm_runtime_testkit::hex(&fs::read(log).unwrap())
+        );
+    }
+}
+
+#[test]
+fn applies_profile_marks_only_to_the_matching_invocation() {
+    let project = Project::new();
+    let spec =
+        SPEC.replace(
+            "echo READY; touch started",
+            "echo READY; echo $DEVICE; echo $1; echo $DEVICE >> started",
+        )
+        .replace(
+            "timeout_secs = 5",
+            "timeout_secs = 5\nprofile = ['keys', 'pad']",
+        ) + r#"
+[[profile]]
+name = "keys"
+env = { DEVICE = "keyboard" }
+extra_argv = ["fixture", "keys glyph"]
+
+[[profile]]
+name = "pad"
+env = { DEVICE = "controller" }
+extra_argv = ["fixture", "wrong glyph"]
+
+[[expect]]
+id = "keys_glyph"
+kind = "must"
+text = "keys glyph"
+profile = "keys"
+
+[[expect]]
+id = "pad_glyph"
+kind = "must"
+text = "pad glyph"
+profile = "pad"
+"#;
+    project.spec(&spec);
+    let reply = project.call(&["run", "proof.toml"], false).unwrap();
+    assert_eq!(reply.exit_code, 1);
+    assert_eq!(reply.data["rows"][0]["profile"], "keys");
+    assert_eq!(reply.data["rows"][0]["failures"], serde_json::json!([]));
+    assert_eq!(reply.data["rows"][1]["profile"], "pad");
+    assert_eq!(
+        reply.data["rows"][1]["failures"][0]["expect_id"],
+        "pad_glyph"
+    );
+    assert_eq!(
+        fs::read_to_string(project.cwd.join("started")).unwrap(),
+        "keyboard\ncontroller\n"
+    );
+}

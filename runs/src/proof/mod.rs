@@ -1,6 +1,7 @@
 //! Run commands and evaluate their proof markers.
 
 mod evaluate;
+mod local;
 mod spec;
 
 pub use evaluate::{evaluate, Failure, ProofResult, RowLog, RowResult};
@@ -17,17 +18,18 @@ use crate::verbs::{usage, Reply};
 const USAGE: &str =
     "usage: runs-proof run SPEC | show RUN_ID | ack RUN_ID [--note TEXT] [--approval ID]";
 
-pub(crate) fn invoke(_state: &Path, call: &InvokeParams) -> io::Result<Reply> {
+pub(crate) fn invoke(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     let [sub, path] = call.argv.as_slice() else {
         return Err(usage(USAGE));
     };
     if sub != "run" {
         return Err(usage(USAGE));
     }
-    let spec = Spec::load(path, Path::new(&call.cwd))?;
+    let cwd = Path::new(&call.cwd);
     if !call.dry_run {
-        return Err(usage("proof execution is unavailable"));
+        return local::run(state, cwd, path);
     }
+    let spec = Spec::load(path, cwd)?;
     let rows: Vec<_> = spec.runs.iter().map(|row| {
         json!({
             "id": row.id,

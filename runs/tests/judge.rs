@@ -261,6 +261,7 @@ fn written_summary_text_cannot_carry_terminal_controls() {
 #[test]
 fn sample_summaries_match_the_schema_keys_and_enums() {
     use oxidepm_adapter_runs::line_judge::FailureCode;
+    use oxidepm_adapter_runs::summary::ProofLevel;
     use serde_json::{json, Value};
 
     fn check_keys(document: &Value, schema: &Value) {
@@ -276,6 +277,13 @@ fn sample_summaries_match_the_schema_keys_and_enums() {
         serde_json::from_str(include_str!("../schemas/runs-summary.schema.json")).unwrap();
     let row_schema = &schema["$defs"]["row"];
     let sample = summary_sample(RowVerdict::Pass);
+    let mut proof = summary_sample(RowVerdict::Fail {
+        code: FailureCode::ProofCountMismatch,
+        text: "expect frames (pattern 2) failed".into(),
+    });
+    proof.proof_level = Some(ProofLevel::BotProven);
+    let mut acknowledged = proof.clone();
+    acknowledged.proof_level = Some(ProofLevel::PlayerSeen);
     let mut partial = sample.clone();
     partial.areas_declared.push("build".into());
     partial.verdict = Summary::verdict_from_rows(&partial.rows, &partial.areas_declared, &[]);
@@ -303,7 +311,24 @@ fn sample_summaries_match_the_schema_keys_and_enums() {
         schema["properties"]["verdict"]["enum"],
         json!(["PASS", "FAIL", "PARTIAL PASS", "CAPPED", "STOPPED"])
     );
-    for summary in [sample, partial, failing, capped, stopped, protected] {
+    assert_eq!(
+        schema["properties"]["proof_level"]["enum"],
+        json!(["bot-proven", "player-seen"])
+    );
+    assert!(serde_json::to_value(&sample)
+        .unwrap()
+        .get("proof_level")
+        .is_none());
+    for summary in [
+        sample,
+        partial,
+        failing,
+        capped,
+        stopped,
+        protected,
+        proof,
+        acknowledged,
+    ] {
         let value = serde_json::to_value(&summary).unwrap();
         check_keys(&value, &schema);
         assert_eq!(value["schema"], schema["properties"]["schema"]["const"]);
@@ -312,6 +337,12 @@ fn sample_summaries_match_the_schema_keys_and_enums() {
             .as_array()
             .unwrap()
             .contains(&value["verdict"]));
+        if let Some(level) = value.get("proof_level") {
+            assert!(schema["properties"]["proof_level"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(level));
+        }
         for row in value["rows"].as_array().unwrap() {
             check_keys(row, row_schema);
             for field in ["verdict", "code"] {

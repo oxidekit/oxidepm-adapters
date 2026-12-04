@@ -244,7 +244,7 @@ fn dry(campaign: &str, verb: &str, command: Option<&[String]>, caps: Caps) -> Re
     }
 }
 
-fn finish(result: Result<Record, RunError>) -> io::Result<Reply> {
+pub(crate) fn finish(result: Result<Record, RunError>) -> io::Result<Reply> {
     match result {
         Ok(record) => {
             let ok = record.state == State::Passed;

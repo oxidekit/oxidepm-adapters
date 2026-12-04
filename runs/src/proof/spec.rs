@@ -262,7 +262,7 @@ impl RawRow {
         }
         validate_argv(&self.argv).map_err(invalid)?;
         let dir = work_dir(self.dir.as_deref(), cwd).map_err(|error| invalid(&error))?;
-        exec::resolve(&self.argv[0], &dir).map_err(|error| invalid(&error))?;
+        let program = exec::resolve(&self.argv[0], &dir).map_err(|error| invalid(&error))?;
         let mut seen = BTreeSet::new();
         let selected: Vec<Option<&Profile>> = if self.profile.is_empty() {
             vec![None]
@@ -297,7 +297,9 @@ impl RawRow {
             runs.push(PlannedRow {
                 id: self.id.clone(),
                 profile: profile.map(|profile| profile.name.clone()),
-                argv: argv.into_iter().map(OsString::from).collect(),
+                argv: std::iter::once(program.as_os_str().to_os_string())
+                    .chain(argv[1..].iter().map(OsString::from))
+                    .collect(),
                 dir: dir.clone(),
                 timeout_secs: self.timeout_secs,
                 env,
