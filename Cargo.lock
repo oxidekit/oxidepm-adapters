@@ -2103,7 +2103,20 @@ dependencies = [
 name = "oxidepm-adapter-relay"
 version = "0.5.0-rc.4"
 dependencies = [
+ "async-trait",
+ "chrono",
+ "libc",
  "oxidepm-adapter-kit",
+ "oxidepm-adapter-proto",
+ "oxidepm-adapter-sdk",
+ "oxidepm-core",
+ "oxidepm-runtime-testkit",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
 ]
 
 [[package]]

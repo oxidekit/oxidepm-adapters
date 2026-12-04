@@ -97,12 +97,7 @@ pub fn prepare(request: Request<'_>) -> Result<Prepared<'_>, Error> {
     if !valid_pane(target.pane)
         || !valid_token(target.endpoint, 512, b"/._:-")
         || !valid_token(target.recipient, 512, b"/._:-")
-        || !valid_token(request.peer, 32, b"._-")
-        || !request
-            .peer
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
+        || !valid_peer(request.peer)
     {
         return Err(Error::InvalidTarget);
     }
@@ -138,7 +133,17 @@ fn valid_token(token: &str, limit: usize, extra: &[u8]) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
 }
 
-fn valid_pane(pane: &str) -> bool {
+/// Accept a peer label that can be included in the provenance prefix and approval subject.
+pub fn valid_peer(peer: &str) -> bool {
+    valid_token(peer, 32, b"._-")
+        && peer
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+}
+
+/// Accept an exact numeric tmux pane ID.
+pub fn valid_pane(pane: &str) -> bool {
     let Some(digits) = pane.strip_prefix('%') else {
         return false;
     };

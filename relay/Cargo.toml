@@ -4,7 +4,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Bounded relay text and delivery checks for OxidePM"
+description = "Approve and paste bounded messages into tmux panes"
 
 [dependencies]
 oxidepm-adapter-kit = { path = "../kit" }
+oxidepm-adapter-proto.workspace = true
+oxidepm-adapter-sdk = { path = "../sdk" }
+oxidepm-core.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+rustix = { version = "1", features = ["fs", "rand"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process"] }
+toml.workspace = true
+
+[[bin]]
+name = "oxidepm-relay"
+path = "src/main.rs"
+
+[dev-dependencies]
+oxidepm-adapter-kit = { path = "../kit", features = ["testing"] }
+libc = "0.2"
+oxidepm-runtime-testkit = { path = "../runtime-testkit" }
+tempfile = "3"
