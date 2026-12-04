@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import socket
@@ -32,6 +33,10 @@ CSP = (
 )
 KEY = "fixture-key-0123456789-abcdefghij"
 SENTINEL_CONFIG = "poll_interval_secs = 1\ndebounce_ms = 0\nrate_limit_secs = 0\n"
+DATE_TIME = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 def expect(condition, message):
@@ -558,7 +563,18 @@ class Web:
 
 
 def view(f):
-    from jsonschema import Draft202012Validator
+    from jsonschema import Draft202012Validator, FormatChecker
+
+    formats = FormatChecker()
+
+    @formats.checks("date-time", raises=ValueError)
+    def date_time(value):
+        if not isinstance(value, str):
+            return True
+        if not DATE_TIME.fullmatch(value):
+            return False
+        datetime.fromisoformat(value.upper())
+        return True
 
     web = Web(f)
     app = f.start_app("view-worker", "exec sleep 120", {"ui-web": {}})
@@ -569,7 +585,7 @@ def view(f):
           json.dumps({"schema": 1, "name": "queued-worker", "wait_reason": "Waiting for capacity"}))
     document = web.json("GET", "/api/lanes")
     schema = read_json(SOURCE / "ui-web/schemas/lanes-document.schema.json")
-    Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER).validate(document)
+    Draft202012Validator(schema, format_checker=formats).validate(document)
     expect({row["name"]: row["id"] for row in document["lanes"]}
            == {"view-worker": app, "queued-worker": None}, "the lane document did not join the fixture")
     expect(document["edges"] == [{"from": "view-worker", "to": "queued-worker"}],

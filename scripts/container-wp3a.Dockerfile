@@ -14,7 +14,7 @@ ENV CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 
 FROM ${RUNTIME_IMAGE} AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git jq python3 python3-jsonschema python3-rfc3339-validator util-linux && \
+        git jq python3 python3-jsonschema util-linux && \
     rm -rf /var/lib/apt/lists/* && useradd --create-home proof
 ENV PATH="/proof-bin:${PATH}"
 USER proof
