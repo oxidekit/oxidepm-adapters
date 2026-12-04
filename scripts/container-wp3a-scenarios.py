@@ -138,9 +138,9 @@ class Fixture:
     def cli(self, *args):
         return json.loads(self.command("oxidepm", "--json", *args).stdout)
 
-    def rpc(self, kind, **fields):
+    def rpc(self, request_type, **fields):
         envelope = {"protocol": 2, "request_id": "container-proof",
-                    "request": {"type": kind, **fields}}
+                    "request": {"type": request_type, **fields}}
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(10)
             conn.connect(str(self.home / "daemon.sock"))
