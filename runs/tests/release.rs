@@ -112,6 +112,10 @@ impl Project {
         fs::write(self.cwd.join("release.toml"), text).unwrap();
     }
 
+    fn summary(&self, file: &str) -> Value {
+        serde_json::from_slice(&fs::read(self.cwd.join(file)).unwrap()).unwrap()
+    }
+
     fn write_summary(&self, file: &str, value: &Value) {
         fs::write(self.cwd.join(file), serde_json::to_vec(value).unwrap()).unwrap();
     }
@@ -159,6 +163,22 @@ impl Project {
                 tty: false,
             },
         )
+    }
+    fn check<'a>(&self, reply: &'a Reply, id: &str) -> &'a Value {
+        reply.data["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == id)
+            .unwrap()
+    }
+
+    fn assert_check(&self, id: &str, status: &str, code: &str) -> Reply {
+        let reply = self.call(false).unwrap();
+        let check = self.check(&reply, id);
+        assert_eq!(check["status"], status, "{}", reply.text);
+        assert_eq!(check["code"], code, "{}", reply.text);
+        reply
     }
 }
 
@@ -263,4 +283,66 @@ fn classifies_the_release_verb_and_keeps_the_existing_grant() {
             .count(),
         1
     );
+}
+
+#[test]
+fn detects_dirty_tree_wrong_branch_and_content_mismatches() {
+    let project = Project::new();
+    fs::write(project.repo.join("loose.txt"), "new").unwrap();
+    project.assert_check("clean_tree", "FAIL", "dirty_tree");
+    fs::remove_file(project.repo.join("loose.txt")).unwrap();
+    project.spec(&SPEC.replace(
+        "expected_branch = \"fixture\"",
+        "expected_branch = \"other\"",
+    ));
+    project.assert_check("branch", "FAIL", "branch_mismatch");
+    project.spec(SPEC);
+    fs::write(project.repo.join("VERSION"), "other = \"1.2.3\"\n").unwrap();
+    project.commit();
+    project.evidence();
+    project.assert_check("version", "FAIL", "version_mismatch");
+    fs::write(project.repo.join("VERSION"), "version = \"1.2.4\"\n").unwrap();
+    project.commit();
+    project.evidence();
+    project.assert_check("changelog", "FAIL", "changelog_mismatch");
+}
+
+#[test]
+fn evidence_must_match_both_object_ids_and_have_a_consistent_verdict() {
+    let project = Project::new();
+    let tests = project.summary("tests.json");
+    let fresh = project.summary("fresh.json");
+    for (field, wrong) in [
+        ("schema", json!("other")),
+        ("version", json!(2)),
+        ("extra", json!(true)),
+        ("rows", json!([])),
+        ("areas_covered", json!(["unlisted"])),
+    ] {
+        let mut summary = tests.clone();
+        summary[field] = wrong;
+        project.write_summary("tests.json", &summary);
+        project.assert_check("tests", "FAIL", "invalid_summary");
+    }
+    for field in ["source_id", "tree_hash"] {
+        let mut summary = tests.clone();
+        summary[field] = json!("0".repeat(40));
+        project.write_summary("tests.json", &summary);
+        project.assert_check("tests", "FAIL", "stale_summary");
+        let mut summary = fresh.clone();
+        summary[field] = json!("0".repeat(40));
+        project.write_summary("fresh.json", &summary);
+        project.assert_check("fresh_clone", "FAIL", "stale_summary");
+    }
+    project.write_summary("fresh.json", &tests);
+    project.assert_check("fresh_clone", "FAIL", "invalid_summary");
+    let mut partial = tests.clone();
+    partial["areas_declared"] = json!(["first", "second"]);
+    partial["areas_covered"] = json!(["first"]);
+    partial["rows"][0]["area"] = json!("first");
+    partial["verdict"] = json!("PARTIAL PASS");
+    project.write_summary("tests.json", &partial);
+    project.assert_check("tests", "FAIL", "partial");
+    project.spec(&SPEC.replace("[\"tests.json\"]", "[]"));
+    project.assert_check("tests", "FAIL", "no_test_evidence");
 }

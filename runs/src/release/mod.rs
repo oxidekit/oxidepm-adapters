@@ -1,10 +1,14 @@
 //! Check and report on a local release candidate.
 
+mod checks;
+mod evidence;
+mod git;
 mod paths;
 mod spec;
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use oxidepm_adapter_proto::messages::InvokeParams;
 use serde::{Deserialize, Serialize};
@@ -12,9 +16,12 @@ use serde_json::json;
 
 use crate::exec;
 use crate::verbs::{usage, Reply};
+use checks::{Check, Status};
+use git::Git;
 use spec::Spec;
 
 const VERB: &str = "runs-release";
+const WALL_SECS: u64 = 900;
 const USAGE: &str = "usage: runs-release preflight SPEC";
 const NOTICE: &str = "This check only reports. It does not tag, pu\
 sh, sign or upload.\n";
@@ -53,7 +60,7 @@ pub(crate) fn invoke(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     let cwd = Path::new(&call.cwd);
     let spec = Spec::load(path, cwd, state)?;
     if !call.dry_run {
-        return Err(io::Error::other("release checks are unavailable"));
+        return check_local(state, cwd, &spec);
     }
     resolve_git(cwd)?;
     let patterns = spec
@@ -100,4 +107,35 @@ fn resolve_git(cwd: &Path) -> io::Result<PathBuf> {
         Some("/usr/bin/git" | "/usr/local/bin/git") => Ok(git),
         _ => Err(error()),
     }
+}
+
+fn check_local(state: &Path, cwd: &Path, spec: &Spec) -> io::Result<Reply> {
+    let home = tempfile::tempdir_in(state)?;
+    let program = resolve_git(cwd)?;
+    let git = Git {
+        program: &program,
+        home: home.path(),
+        started: Instant::now(),
+    };
+    let repo = spec.repo.path().canonicalize()?;
+    let snapshot = git.snapshot(&repo).ok();
+    let tree = snapshot
+        .as_ref()
+        .and_then(|snapshot| git.entries(&repo, &snapshot.tree).ok());
+    let mut checks = checks::repository(spec, &git, &repo, snapshot.as_ref(), tree.as_ref());
+    checks.push(Check::fail(
+        CheckId::Scan,
+        "scan_incomplete",
+        "the mandatory scan did not run",
+    ));
+    checks.push(Check::skip(
+        CheckId::Artifacts,
+        "artifacts were not checked",
+    ));
+    let ready = checks.iter().all(|check| check.status != Status::Fail);
+    Ok(Reply {
+        exit_code: i32::from(!ready),
+        text: format!("NOT READY\n{NOTICE}"),
+        data: json!({"checks": checks, "readiness": "NOT READY", "verdict": "FAIL"}),
+    })
 }
