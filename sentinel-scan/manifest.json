@@ -3,8 +3,8 @@
   "name": "sentinel-scan",
   "version": "0.5.0-rc.4",
   "kind": "service",
-  "summary": "Monitors Git remotes and pushes in configured repositories.",
-  "description": "Reads local Git metadata and records changes in private state.",
+  "summary": "Monitors repository changes and scans added Git lines for leaks.",
+  "description": "Reads local Git metadata, commit diffs and canary file metadata. Records redacted findings in private state.",
   "tags": ["sentinel", "git"],
   "protocol": [1],
   "min_daemon": "0.5.0-rc.4",
@@ -19,7 +19,7 @@
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 30,
-        "args_summary": "status | items [ID] | sent | resolve ID | wrong ID | scan-now | stats"
+        "args_summary": "status | items [ID] | sent | resolve ID | wrong ID | scan-now | stats | canary new NAME | canary list | canary remove NAME"
       }
     ]
   },

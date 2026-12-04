@@ -4,6 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
+use gix_hash::ObjectId;
 use rustix::fs::{Dir, FileType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -184,6 +185,110 @@ impl<'a, O: Opener> Metadata<'a, O> {
             return Err(invalid("too many Git remote URLs"));
         }
         Ok(result)
+    }
+
+    pub fn diff_tips(&self) -> io::Result<(Option<ObjectId>, Vec<ObjectId>)> {
+        let mut packed = BTreeMap::new();
+        if let Some(file) = self.optional(Path::new("packed-refs"))? {
+            for line in text(file, REFS_LIMIT)?.lines() {
+                if line.starts_with(['#', '^']) || line.is_empty() {
+                    continue;
+                }
+                let (id, name) = line
+                    .split_once(' ')
+                    .ok_or_else(|| invalid("invalid packed Git reference"))?;
+                let id = ObjectId::from_hex(id.as_bytes())
+                    .map_err(|_| invalid("invalid Git object id"))?;
+                packed.insert(PathBuf::from(name), id);
+                if packed.len() > FILES_LIMIT {
+                    return Err(invalid("too many packed Git references"));
+                }
+            }
+        }
+        let head = text(self.root.open_file(&self.git.join("HEAD"))?, 4096)?;
+        let head = self.resolve_ref(&head, &packed)?;
+        let mut tips = Vec::new();
+        if let Some(head) = head {
+            tips.push(head);
+        }
+        let tracking = Path::new("refs/remotes");
+        let mut refs = packed
+            .keys()
+            .filter(|name| name.starts_with(tracking))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        refs.extend(self.files(tracking)?);
+        if refs.len() > FILES_LIMIT {
+            return Err(invalid("too many remote-tracking references"));
+        }
+        for path in refs {
+            if let Some(id) = self.ref_at(&path, &packed)? {
+                if tips.first().is_some_and(|tip| tip.kind() != id.kind()) {
+                    return Err(invalid("inconsistent Git object id formats"));
+                }
+                tips.push(id);
+            }
+        }
+        Ok((head, tips))
+    }
+
+    fn ref_at(
+        &self,
+        path: &Path,
+        packed: &BTreeMap<PathBuf, ObjectId>,
+    ) -> io::Result<Option<ObjectId>> {
+        match self.optional(path)? {
+            Some(file) => self.resolve_ref(&text(file, 4096)?, packed),
+            None => Ok(packed.get(path).copied()),
+        }
+    }
+
+    fn resolve_ref(
+        &self,
+        value: &str,
+        packed: &BTreeMap<PathBuf, ObjectId>,
+    ) -> io::Result<Option<ObjectId>> {
+        let mut value = value.to_owned();
+        for _ in 0..8 {
+            let content = value.trim_end_matches(['\r', '\n']);
+            let Some(target) = content.strip_prefix("ref: ") else {
+                return ObjectId::from_hex(content.as_bytes())
+                    .map(Some)
+                    .map_err(|_| invalid("invalid Git object id"));
+            };
+            let path = Path::new(target);
+            if !target.starts_with("refs/")
+                || target.chars().any(char::is_control)
+                || !path
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+            {
+                return Err(invalid("invalid symbolic Git reference"));
+            }
+            match self.optional(path)? {
+                Some(file) => value = text(file, 4096)?,
+                None => return Ok(packed.get(path).copied()),
+            }
+        }
+        Err(invalid("too many symbolic Git references"))
+    }
+
+    pub fn object_file(&self, relative: &Path) -> io::Result<File> {
+        self.root
+            .open_file(&self.common.join("objects").join(relative))
+    }
+
+    pub fn pack_indexes(&self) -> io::Result<Vec<PathBuf>> {
+        Ok(self
+            .files(Path::new("objects/pack"))?
+            .into_iter()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .map(|path| {
+                path.strip_prefix("objects")
+                    .expect("object directory")
+                    .to_owned()
+            })
+            .collect())
     }
 
     pub fn tracking_refs(&self) -> io::Result<Vec<PathBuf>> {

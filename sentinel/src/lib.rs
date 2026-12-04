@@ -7,5 +7,6 @@ pub mod hook;
 pub mod out;
 pub mod probes;
 pub mod rules;
+pub mod shapes;
 pub mod store;
 pub mod verbs;

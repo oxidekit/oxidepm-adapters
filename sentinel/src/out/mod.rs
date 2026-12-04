@@ -5,6 +5,8 @@ mod inbox;
 mod sanitize;
 mod spool;
 
+pub use sanitize::text as sanitize_text;
+
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Write};

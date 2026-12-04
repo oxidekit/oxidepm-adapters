@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
 
 const PUBLIC_FLIP: &str = "public-flip check: not checked (no network access)";
-const USAGE: &str = "usage: oxidepm sentinel-scan status | items [ID] | sent | resolve ID | wrong ID | scan-now | stats";
+const USAGE: &str = "usage: oxidepm sentinel-scan status | items [ID] | sent | resolve ID | wrong ID | scan-now | stats | canary new NAME | canary list | canary remove NAME";
 
 struct Runner {
     scanner: Scanner<Confined>,
@@ -62,11 +62,15 @@ impl Runner {
             "public_flip": "not_checked",
             "refused": [],
             "scanned": 0,
+            "diff": {},
+            "canary_files_not_checked": {},
         });
         if let Some(report) = &self.report {
             text.push_str(&report_text(report));
             data["refused"] = json!(report.refused);
             data["scanned"] = json!(report.scanned);
+            data["diff"] = json!(report.diff);
+            data["canary_files_not_checked"] = json!(report.canary_files_not_checked);
         }
         if self.scan_error {
             text.push_str("The latest scan could not be committed.\n");
@@ -89,7 +93,8 @@ impl Runner {
                 };
             }
             [op] if matches!(op.as_str(), "items" | "sent" | "stats") => {}
-            [op, _] if matches!(op.as_str(), "items" | "resolve" | "wrong") => {}
+            [op, _] if matches!(op.as_str(), "items" | "resolve" | "wrong" | "canary") => {}
+            [op, _, _] if op == "canary" => {}
             _ => return Reply::error(2, USAGE),
         }
         let command = match Command::parse(args) {
@@ -118,6 +123,37 @@ fn report_text(report: &ScanReport) -> String {
     let mut text = format!("Scanned {} repositories.\n", report.scanned);
     for label in &report.refused {
         writeln!(text, "{label}: scan_refused").expect("write to string");
+    }
+    for (label, diff) in &report.diff {
+        if diff.commits_scanned != 0 || diff.skipped_blobs != 0 {
+            writeln!(
+                text,
+                "{label}: {} commits scanned, {} blobs skipped",
+                diff.commits_scanned, diff.skipped_blobs
+            )
+            .expect("write to string");
+        }
+        if diff.commits_left != 0 {
+            writeln!(
+                text,
+                "{label}: window truncated: {} commits left",
+                diff.commits_left
+            )
+            .expect("write to string");
+            if diff.remaining_is_lower_bound {
+                writeln!(
+                    text,
+                    "{label}: more commits may remain beyond the recorded frontier"
+                )
+                .expect("write to string");
+            }
+        }
+        if let Some(reason) = diff.not_checked {
+            writeln!(text, "{label}: not checked: {reason}").expect("write to string");
+        }
+    }
+    for (canary, reason) in &report.canary_files_not_checked {
+        writeln!(text, "Canary {canary}: not checked: {reason}").expect("write to string");
     }
     text
 }

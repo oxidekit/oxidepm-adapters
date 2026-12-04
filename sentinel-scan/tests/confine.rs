@@ -82,6 +82,7 @@ fn only_listed_files_are_opened() {
             [
                 ".git",
                 ".git/config",
+                ".git/HEAD",
                 ".git/packed-refs",
                 ".git/refs/remotes",
                 ".git/logs/refs/remotes",

@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::canary::{Found, Registry};
 use crate::config::{BreakerConfig, Config};
 use crate::delta::{Engine, Key, Policy, Reading, Sample, Severity, Subject, Timed};
+use crate::shapes::SECRET_SHAPES;
 use crate::store::LogEvidence;
 
 const MAX_LINE_BYTES: usize = 1024;
@@ -27,13 +28,6 @@ const LOGIN: &str = r"(?i)\b(?:please log in|log in at|open (?:this|the followin
 const QUOTA: &str = r"(?i)\b(?:quota|429|rate[ -]limit(?:ed)?)\b";
 const PROMPT: &str =
     r"(?i)\b(?:waiting for input|prompt (?:stuck|timed out)|press enter to continue)\b";
-const SECRET_SHAPE: &str = concat!(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-    r"|\bgh[pousr]_[A-Za-z0-9]{36,}\b",
-    r"|\bAKIA[0-9A-Z]{16}\b",
-    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b",
-    r"|\bsk-[A-Za-z0-9]{20,}\b",
-);
 pub(crate) const KEYRING_PROMPTS: [&str; 4] = [
     "unlock the keyring",
     "Failed to unlock",
@@ -113,7 +107,15 @@ impl PackRule {
             Self::Quota => ("quota", QUOTA.into(), 1),
             Self::StuckPrompt => ("stuck-prompt", PROMPT.into(), 1),
             Self::KeyringPrompt => ("keyring-prompt", KEYRING_PROMPTS.join("|"), 1),
-            Self::SecretShape => ("secret-shape", SECRET_SHAPE.into(), 1),
+            Self::SecretShape => (
+                "secret-shape",
+                SECRET_SHAPES
+                    .iter()
+                    .map(|shape| shape.pattern)
+                    .collect::<Vec<_>>()
+                    .join("|"),
+                1,
+            ),
         };
         RuleConfig {
             name: name.into(),

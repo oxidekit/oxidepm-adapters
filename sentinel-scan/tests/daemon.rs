@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+mod support;
+
 use std::fs;
 
 use oxidepm_runtime_testkit::{wait_for, Adapter, Env};
@@ -97,5 +100,32 @@ fn accepts_the_read_grant_and_scans_only_accessible_repositories() {
         "example.invalid",
     ] {
         assert!(!stderr.contains(secret));
+    }
+
+    let setup = |args: &[&str]| {
+        assert!(
+            support::git_command(&allowed)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "Git fixture setup failed"
+        );
+    };
+    setup(&["init", "-q", "-b", "main"]);
+    let secret = ["-----", "BEGIN ", "PRIVATE", " KEY", "-----"].concat();
+    let payload = "disposable fixture line";
+    fs::write(allowed.join("fixture.txt"), format!("{secret} {payload}\n")).unwrap();
+    setup(&["add", "fixture.txt"]);
+    setup(&["commit", "-qm", "Fixture"]);
+    let scan = env.cli_raw(&["sentinel-scan", "scan-now"]);
+    assert_eq!(scan.code, 0, "{}", scan.all());
+    let items = env.cli_raw(&["--json", "sentinel-scan", "items"]);
+    assert_eq!(items.code, 0);
+    assert!(items.stdout.contains("leak:private_key"));
+    for result in [scan.all(), items.all(), env.daemon_stderr()] {
+        assert!(!result.contains(&secret));
+        assert!(!result.contains(payload));
     }
 }

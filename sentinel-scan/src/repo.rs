@@ -10,11 +10,14 @@ use oxidepm_adapter_sentinel::store::Store;
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{valid_label, Config};
+use crate::canary_files;
+use crate::config::{valid_label, CanaryFile, Config, Leak};
 use crate::confine::{Confined, Opener};
+use crate::diffscan::{self, Rules, Watermark};
 use crate::git::{digest, Cursor, Metadata, Remote};
 
 const STATE: &str = "repos.json";
+const SCANNED: &str = "scanned.json";
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 const ADDED: &str = "repo_remote_added";
 const CHANGED: &str = "repo_remote_changed";
@@ -25,6 +28,8 @@ const PUSH: &str = "repo_push";
 pub struct ScanReport {
     pub scanned: usize,
     pub refused: Vec<String>,
+    pub diff: BTreeMap<String, diffscan::Report>,
+    pub canary_files_not_checked: BTreeMap<String, &'static str>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -34,15 +39,25 @@ struct Baseline {
     logs: BTreeMap<String, Cursor>,
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct Scanned {
+    repos: BTreeMap<String, Watermark>,
+    canary_files: BTreeMap<String, canary_files::Baseline>,
+}
+
 struct Root<O> {
     label: String,
-    opener: Option<O>,
+    opener: Result<O, io::ErrorKind>,
 }
 
 pub struct Scanner<O> {
     state: File,
     roots: Vec<Root<O>>,
     baselines: BTreeMap<String, Baseline>,
+    scanned: Scanned,
+    leak: Leak,
+    rules: Rules,
+    canary_files: Vec<CanaryFile>,
     store: Store,
     policy: Policy,
 }
@@ -63,16 +78,21 @@ impl<O: Opener> Scanner<O> {
         let dir = File::open(state)?;
         dir.try_lock()
             .map_err(|_| io::Error::other("repository scan state is already in use"))?;
-        let mut baselines = read_baselines(&dir)?;
+        let mut baselines: BTreeMap<String, Baseline> = read_state(&dir, STATE)?;
+        let mut scanned: Scanned = read_state(&dir, SCANNED)?;
+        let rules = Rules::new(&config.leak)?;
         let roots: Vec<_> = config
             .repos
             .iter()
             .map(|repo| Root {
                 label: repo.label.clone(),
-                opener: opener(&repo.path).ok(),
+                opener: opener(&repo.path).map_err(|error| error.kind()),
             })
             .collect();
         baselines.retain(|label, _| roots.iter().any(|root| &root.label == label));
+        scanned
+            .repos
+            .retain(|label, _| roots.iter().any(|root| &root.label == label));
         let defaults = SentinelConfig::default();
         let store = Store::open_with_outputs(state, defaults.outputs, now)?;
         let policy = Policy {
@@ -84,6 +104,10 @@ impl<O: Opener> Scanner<O> {
             state: dir,
             roots,
             baselines,
+            scanned,
+            leak: config.leak.clone(),
+            rules,
+            canary_files: config.canary_files.clone(),
             store,
             policy,
         })
@@ -104,10 +128,46 @@ impl<O: Opener> Scanner<O> {
     pub fn scan(&mut self, now: u64) -> io::Result<ScanReport> {
         let mut report = ScanReport::default();
         let mut baselines = self.baselines.clone();
-        let mut changes = BTreeMap::new();
+        let mut scanned = self.scanned.clone();
+        let canaries = self.store.canaries();
+        let files = canary_files::scan(&self.canary_files, canaries, &scanned.canary_files);
+        scanned.canary_files = files.baselines;
+        report.canary_files_not_checked = files.not_checked;
+        let mut changes = files.observations;
         let mut checked = BTreeSet::new();
+        let mut diff_complete = BTreeSet::new();
         for root in &self.roots {
-            let result = self.read_root(root);
+            let metadata = match self.metadata(root) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    report.refused.push(root.label.clone());
+                    let mut diff = diffscan::Report::default();
+                    diff.failed(error.kind());
+                    report.diff.insert(root.label.clone(), diff);
+                    continue;
+                }
+            };
+            let identity = metadata.identity();
+            let watermark = scanned.repos.entry(root.label.clone()).or_default();
+            if watermark.identity != identity {
+                *watermark = Watermark::default();
+                watermark.identity = identity;
+            }
+            let diff = diffscan::scan(
+                &metadata,
+                watermark,
+                &self.leak,
+                &self.rules,
+                canaries,
+                &root.label,
+            );
+            if diff.report.commits_left == 0 && diff.report.not_checked.is_none() {
+                diff_complete.insert(root.label.clone());
+            }
+            changes.extend(diff.findings);
+            report.diff.insert(root.label.clone(), diff.report);
+
+            let result = self.read_root(root, &metadata);
             let Ok((baseline, observations)) = result else {
                 report.refused.push(root.label.clone());
                 continue;
@@ -122,24 +182,25 @@ impl<O: Opener> Scanner<O> {
             .engine()
             .items()
             .map(|(item, _)| &item.key)
-            .filter(|key| matches!(key.kind.as_str(), ADDED | CHANGED | REMOVED))
             .filter(|key| match &key.subject {
-                Subject::Host(subject) => subject
-                    .split_once('/')
-                    .is_some_and(|(label, _)| checked.contains(label)),
+                Subject::Host(label) if key.kind == diffscan::TRUNCATED => {
+                    diff_complete.contains(label)
+                }
+                Subject::Host(subject)
+                    if matches!(key.kind.as_str(), ADDED | CHANGED | REMOVED) =>
+                {
+                    subject
+                        .split_once('/')
+                        .is_some_and(|(label, _)| checked.contains(label))
+                }
                 _ => false,
             })
             .filter(|key| !changes.contains_key(*key))
             .cloned()
             .collect();
 
-        let mut document = serde_json::to_vec(&baselines)?;
-        document.push(b'\n');
-        if document.len() as u64 > MAX_STATE_BYTES {
-            return Err(io::Error::other(
-                "repository baseline exceeds its size limit",
-            ));
-        }
+        let document = state_document(&baselines)?;
+        let scanned_document = state_document(&scanned)?;
         self.store.update(now, self.policy, |engine| {
             for key in clear {
                 engine.observe(key, None, now, self.policy);
@@ -151,18 +212,29 @@ impl<O: Opener> Scanner<O> {
         // Keep the old cursors if publishing the observations failed.
         atomic_write(&self.state, ".repos.json.tmp", STATE, &document)?;
         self.baselines = baselines;
+        atomic_write(&self.state, ".scanned.json.tmp", SCANNED, &scanned_document)?;
+        self.scanned = scanned;
         Ok(report)
     }
 
-    fn read_root(&self, root: &Root<O>) -> io::Result<(Baseline, BTreeMap<Key, Sample>)> {
+    fn metadata<'a>(&'a self, root: &'a Root<O>) -> io::Result<Metadata<'a, O>> {
         let opener = root
             .opener
             .as_ref()
-            .ok_or_else(|| io::Error::other("repository root is unavailable"))?;
-        let metadata = Metadata::open(
+            .map_err(|kind| io::Error::from(*kind))?;
+        Metadata::open(
             opener,
-            self.roots.iter().filter_map(|root| root.opener.as_ref()),
-        )?;
+            self.roots
+                .iter()
+                .filter_map(|root| root.opener.as_ref().ok()),
+        )
+    }
+
+    fn read_root(
+        &self,
+        root: &Root<O>,
+        metadata: &Metadata<'_, O>,
+    ) -> io::Result<(Baseline, BTreeMap<Key, Sample>)> {
         let identity = metadata.identity();
         let previous = self
             .baselines
@@ -261,20 +333,31 @@ impl<O: Opener> Scanner<O> {
     }
 }
 
-fn read_baselines(dir: &File) -> io::Result<BTreeMap<String, Baseline>> {
-    let file = match open_private(dir, STATE, OFlags::RDONLY) {
+fn read_state<T: serde::de::DeserializeOwned + Default>(dir: &File, name: &str) -> io::Result<T> {
+    let file = match open_private(dir, name, OFlags::RDONLY) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
         Err(error) => return Err(error),
     };
     let mut bytes = Vec::new();
     file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_STATE_BYTES {
         return Err(io::Error::other(
-            "repository baseline exceeds its size limit",
+            "repository scan state exceeds its size limit",
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid repository baseline"))
+    serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid repository scan state"))
+}
+
+fn state_document(state: &impl Serialize) -> io::Result<Vec<u8>> {
+    let mut document = serde_json::to_vec(state)?;
+    document.push(b'\n');
+    if document.len() as u64 > MAX_STATE_BYTES {
+        return Err(io::Error::other(
+            "repository scan state exceeds its size limit",
+        ));
+    }
+    Ok(document)
 }
 
 fn aliases(names: BTreeSet<String>) -> BTreeMap<String, String> {
