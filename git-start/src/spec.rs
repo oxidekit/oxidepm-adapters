@@ -61,12 +61,17 @@ impl Launch<'_> {
             .or_else(|| self.script.map(|_| Runtime::from_static("npm")))
             .or_else(|| Runtime::detect(dir))
             .unwrap_or(Runtime::CMD);
-        let default = match runtime.as_str() {
-            "npm" | "pnpm" | "yarn" => "start",
-            "python" => "main.py",
-            _ => ".",
-        };
-        let command = self.script.or(self.bin).unwrap_or(default);
+        let command = self
+            .script
+            .or(self.bin)
+            .unwrap_or_else(|| match runtime.as_str() {
+                "npm" | "pnpm" | "yarn" => "start",
+                "python" if !dir.join("main.py").is_file() && dir.join("app.py").is_file() => {
+                    "app.py"
+                }
+                "python" => "main.py",
+                _ => ".",
+            });
         let mut spec = AppSpec::try_new(name, runtime, command.into(), dir.into())
             .map_err(|err| err.to_string())?;
         spec.env = self.env;
@@ -104,6 +109,44 @@ mod tests {
         let spec = launch().spec(dir.path(), "project").unwrap();
         assert_eq!(spec.mode.as_str(), "python");
         assert_eq!(spec.command, "app.py");
+    }
+
+    #[test]
+    fn python_entry_point_checks_regular_files_and_respects_explicit_commands() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let app = path.join("app.py");
+        let command = || launch().spec(path, "project").unwrap().command;
+        fs::write(path.join("requirements.txt"), "").unwrap();
+
+        assert_eq!(command(), "main.py");
+        fs::create_dir(&app).unwrap();
+        assert_eq!(command(), "main.py");
+        fs::remove_dir(&app).unwrap();
+        fs::write(path.join("server.py"), "").unwrap();
+        symlink("server.py", &app).unwrap();
+        assert_eq!(command(), "app.py");
+
+        fs::remove_file(&app).unwrap();
+        fs::write(&app, "").unwrap();
+        fs::write(path.join("main.py"), "").unwrap();
+        assert_eq!(command(), "main.py");
+        for launch in [
+            Launch {
+                runtime: Some(Runtime::from_static("python")),
+                script: Some("server.py"),
+                ..launch()
+            },
+            Launch {
+                bin: Some("server.py"),
+                ..launch()
+            },
+        ] {
+            assert_eq!(launch.spec(path, "project").unwrap().command, "server.py");
+        }
     }
 
     #[test]
