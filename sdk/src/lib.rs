@@ -721,6 +721,12 @@ mod tests {
         oxidepm_adapter_proto::parse_frame(&rx.recv().await.unwrap()).unwrap()
     }
 
+    async fn protocol_exchange<T>(exchange: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(30), exchange)
+            .await
+            .expect("the in-memory protocol exchange stalled")
+    }
+
     #[tokio::test]
     async fn request_is_unchanged_for_existing_callers() {
         let (host, pending, _tx, mut rx) = host();
@@ -909,18 +915,44 @@ mod tests {
         assert_eq!(host.request(json!({})).await, Err(HostError::Gone));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_request_that_is_given_up_on_leaves_nothing_behind() {
-        let (host, pending, _tx, _rx) = host();
-        let gave_up = tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            host.request(json!({})),
-        )
+        protocol_exchange(async {
+            let (host, pending, _tx, mut rx) = host();
+            let call = {
+                let host = host.clone();
+                tokio::spawn(async move { host.request(json!({"type": "status"})).await })
+            };
+            let Frame::Request { id, method, .. } = next_frame(&mut rx).await else {
+                panic!("a request")
+            };
+            assert_eq!(method, method::HOST_REQUEST);
+            assert!(
+                pending.lock().as_ref().unwrap().contains_key(&id),
+                "the delivered request was not registered"
+            );
+
+            call.abort();
+            assert!(call.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                pending.lock().as_ref().map(|m| m.len()),
+                Some(0),
+                "the abandoned request was still registered"
+            );
+
+            let next = tokio::spawn(async move { host.request(json!({"type": "status"})).await });
+            let Frame::Request { id: next_id, .. } = next_frame(&mut rx).await else {
+                panic!("a request")
+            };
+            assert_ne!(id, next_id);
+            pending.complete(id, Ok(Params::new()));
+            assert!(pending.lock().as_ref().unwrap().contains_key(&next_id));
+            let reply = json!({"apps": []});
+            let result = oxidepm_adapter_proto::to_params(&json!({"response": reply})).unwrap();
+            pending.complete(next_id, Ok(result));
+            assert_eq!(next.await.unwrap(), Ok(reply));
+        })
         .await;
-        assert!(gave_up.is_err());
-        assert_eq!(pending.lock().as_ref().map(|m| m.len()), Some(0));
-        // an answer that comes late is dropped quietly
-        pending.complete(1, Ok(Params::new()));
     }
 
     #[tokio::test]
@@ -1134,32 +1166,45 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancellation_drops_the_running_call() {
-        let (started, running) = oneshot::channel();
-        let (finished, stopped) = oneshot::channel();
-        let service = Cancellable {
-            started: Mutex::new(Some(started)),
-            finished: Mutex::new(Some(finished)),
-        };
-        let (mut ours, task) = connected(service).await;
-        start_call(&mut ours).await;
-        running.await.unwrap();
-        ours.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"cancel\",\"params\":{\"id\":2}}\n")
-            .await
-            .unwrap();
-        let dropped = tokio::time::timeout(std::time::Duration::from_secs(1), stopped).await;
-        assert!(
-            matches!(dropped, Ok(Err(_))),
-            "the cancelled call was still running"
-        );
-        let reply = ask(&mut ours, 3, "ping", json!({})).await;
-        assert_eq!(reply["id"], 3, "a cancelled call sent a reply: {reply}");
-        drop(ours);
-        assert!(matches!(task.await.unwrap(), Exit::Clean));
+        protocol_exchange(async {
+            let (started, running) = oneshot::channel();
+            let (finished, stopped) = oneshot::channel();
+            let service = Cancellable {
+                started: Mutex::new(Some(started)),
+                finished: Mutex::new(Some(finished)),
+            };
+            let (mut ours, task) = connected(service).await;
+            start_call(&mut ours).await;
+            running.await.expect("the call entered invoke");
+            ours.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"cancel\",\"params\":{\"id\":2}}\n")
+                .await
+                .unwrap();
+            assert!(stopped.await.is_err(), "the call's drop signal must close");
+            let reply = ask(&mut ours, 3, "ping", json!({})).await;
+            assert_eq!(reply["id"], 3, "a cancelled call sent a reply: {reply}");
+            drop(ours);
+            assert!(matches!(task.await.unwrap(), Exit::Clean));
+        })
+        .await;
     }
 
-    struct Chatty;
+    struct Chatty {
+        emitted: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl Chatty {
+        fn new() -> (Self, oneshot::Receiver<()>) {
+            let (send, receive) = oneshot::channel();
+            (
+                Self {
+                    emitted: Mutex::new(Some(send)),
+                },
+                receive,
+            )
+        }
+    }
 
     #[async_trait]
     impl Service for Chatty {
@@ -1170,6 +1215,13 @@ mod tests {
             for _ in 0..256 {
                 out.stdout(text.clone());
             }
+            self.emitted
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
             InvokeResult {
                 exit_code: 0,
                 result: None,
@@ -1179,13 +1231,15 @@ mod tests {
         async fn shutdown(self: Arc<Self>) {}
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_full_output_queue_reports_dropped_output_to_the_command() {
-        let (mut ours, task) = connected(Chatty).await;
-        start_call(&mut ours).await;
-        let (answer, chunks) = tokio::time::timeout(Duration::from_secs(2), async {
+        protocol_exchange(async {
+            let (service, emitted) = Chatty::new();
+            let (mut ours, task) = connected(service).await;
+            start_call(&mut ours).await;
+            emitted.await.expect("the call attempted all output chunks");
             let mut chunks = 0;
-            loop {
+            let answer = loop {
                 let mut text = String::new();
                 assert_ne!(
                     ours.read_line(&mut text).await.unwrap(),
@@ -1194,31 +1248,34 @@ mod tests {
                 );
                 let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                 if frame["id"] == 2 {
-                    break (frame, chunks);
+                    break frame;
                 }
                 assert_eq!(frame["method"], method::INVOKE_OUTPUT);
                 assert_eq!(frame["params"]["id"], 2);
                 chunks += 1;
-            }
+            };
+            assert_eq!(chunks, OUTPUT_QUEUE);
+            assert_eq!(
+                answer["error"]["message"],
+                "adapter command output was incomplete; some output was dropped",
+                "{answer}"
+            );
+            assert_eq!(ask(&mut ours, 3, "ping", json!({})).await["id"], 3);
+            drop(ours);
+            assert!(matches!(task.await.unwrap(), Exit::Clean));
         })
-        .await
-        .expect("the command gets a reply");
-        assert_eq!(chunks, OUTPUT_QUEUE);
-        assert_eq!(
-            answer["error"]["message"],
-            "adapter command output was incomplete; some output was dropped",
-            "{answer}"
-        );
-        assert_eq!(ask(&mut ours, 3, "ping", json!({})).await["id"], 3);
-        drop(ours);
-        assert!(matches!(task.await.unwrap(), Exit::Clean));
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_blocked_writer_cannot_accumulate_unbounded_output() {
-        let (mut ours, task) = connected(Chatty).await;
-        start_call(&mut ours).await;
+        let (service, emitted) = Chatty::new();
+        let (mut ours, task) = protocol_exchange(connected(service)).await;
         let started = tokio::time::Instant::now();
+        start_call(&mut ours).await;
+        protocol_exchange(emitted)
+            .await
+            .expect("the call attempted all output chunks");
         let exit = tokio::time::timeout(OUTPUT_TIMEOUT + Duration::from_secs(1), task).await;
         assert!(tokio::time::Instant::now() - started >= OUTPUT_TIMEOUT);
         assert!(
