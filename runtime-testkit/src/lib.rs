@@ -324,10 +324,9 @@ impl Env {
                 "oxidepm-sandbox",
             ),
         ] {
-            let dest = bin.join(name);
-            if std::fs::hard_link(&source, &dest).is_err() {
-                std::fs::copy(&source, &dest).expect("install the core binary");
-            }
+            stage_executable(&source, &bin.join(name), |source, dest| {
+                fs::hard_link(source, dest)
+            });
         }
         Env::start_daemon(
             daemon_env,
@@ -354,6 +353,7 @@ impl Env {
         };
         let dir = private_tempdir();
         let home = create_home(dir.path());
+        fs::create_dir(dir.path().join("project")).expect("create project directory");
         let stderr = std::fs::File::create(home.join("daemon-test.stderr")).unwrap();
         let mut command = core_command(&bins.daemon, bundle.as_ref());
         command
@@ -364,21 +364,44 @@ impl Env {
             .stdout(Stdio::null())
             .stderr(stderr);
         let child = command.spawn().expect("spawn oxidepmd");
-        std::fs::create_dir_all(dir.path().join("project")).unwrap();
-        let env = Env {
+        let mut env = Env {
             dir,
             home,
             adapter_name: String::new(),
             daemon: Some(child),
             bundle,
         };
-        let socket = env.home.join("daemon.sock");
-        assert!(
-            wait_for(60, || UnixStream::connect(&socket).is_ok()),
-            "the daemon did not come up: {}",
-            env.daemon_stderr()
-        );
+        env.wait_for_daemon(Duration::from_secs(60));
         env
+    }
+
+    fn wait_for_daemon(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let socket = self.home.join("daemon.sock");
+        loop {
+            let status = self
+                .daemon
+                .as_mut()
+                .expect("daemon process")
+                .try_wait()
+                .expect("check oxidepmd startup");
+            if let Some(status) = status {
+                panic!(
+                    "oxidepmd exited early ({status}); stderr: {}",
+                    self.daemon_stderr()
+                );
+            }
+            if UnixStream::connect(&socket).is_ok() {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "the daemon did not come up: {}",
+                self.daemon_stderr()
+            );
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
     }
 
     /// The directory of the release bundle, for an environment made with `with_bundle`.
@@ -671,6 +694,32 @@ impl Env {
     }
 }
 
+fn stage_executable(
+    source: &Path,
+    dest: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) {
+    if link(source, dest).is_err() {
+        // A separate process closes the copy before a concurrent fork can inherit a writer.
+        let status = Command::new("cp")
+            .arg("--")
+            .arg(source)
+            .arg(dest)
+            .status()
+            .expect("run cp for a core binary");
+        assert!(
+            status.success(),
+            "copy {} to {}: {status}",
+            source.display(),
+            dest.display()
+        );
+        let mode = fs::metadata(source)
+            .expect("read core binary mode")
+            .permissions();
+        fs::set_permissions(dest, mode).expect("preserve core binary mode");
+    }
+}
+
 impl Drop for Env {
     fn drop(&mut self) {
         let Some(mut child) = self.daemon.take() else {
@@ -768,4 +817,51 @@ fn cleanup_reaps_a_daemon_that_exited_before_binding_its_socket() {
     };
 
     drop(env);
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(
+    expected = "oxidepmd exited early (exit status: 17); stderr: fixture startup failed"
+)]
+fn startup_reports_daemon_exit_and_stderr() {
+    let dir = private_tempdir();
+    let home = create_home(dir.path());
+    let stderr = fs::File::create(home.join("daemon-test.stderr")).unwrap();
+    let daemon = Command::new("/bin/sh")
+        .args(["-c", "printf 'fixture startup failed\\n' >&2; exit 17"])
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    let mut env = Env {
+        dir,
+        home,
+        daemon: Some(daemon),
+        adapter_name: String::new(),
+        bundle: None,
+    };
+    env.wait_for_daemon(Duration::from_secs(2));
+}
+
+#[cfg(test)]
+#[test]
+fn staging_copies_an_executable_when_linking_fails() {
+    let dir = private_tempdir();
+    let source = dir.path().join("source");
+    let dest = dir.path().join("staged");
+    let script = b"#!/bin/sh\nprintf 'staged fixture\\n'\n";
+    fs::write(&source, script).unwrap();
+    fs::set_permissions(&source, Permissions::from_mode(0o751)).unwrap();
+
+    stage_executable(&source, &dest, |_, _| {
+        Err(std::io::ErrorKind::CrossesDevices.into())
+    });
+    assert_eq!(
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+    assert_eq!(fs::read(&dest).unwrap(), script);
+    let output = Command::new(&dest).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"staged fixture\n");
 }
