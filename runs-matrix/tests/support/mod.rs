@@ -14,6 +14,7 @@ use oxidepm_adapter_runs_matrix::{
 use tempfile::TempDir;
 
 pub const SPEC: &str = include_str!("../fixtures/matrix.toml");
+pub const FIRST_ID: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 pub const UNRELATED_ID: &str = "ffffffffffffffff";
 
 pub struct Project {
@@ -82,6 +83,9 @@ pub enum Fault {
     NonzeroExit,
     Hold,
     Flood,
+    ReturnId(&'static str),
+    Start,
+    Remove,
 }
 
 type Label = (String, String);
@@ -174,14 +178,25 @@ impl Fixture {
     fn record(&self, container: &Container<'_>, action: &'static str) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         let owner = container.owner();
-        if state.active.get(container.id()) != Some(&(owner.run_id.into(), owner.cell_id.into())) {
+        state.event(owner.cell_id, action, container.id());
+        if !state
+            .active
+            .get(container.id())
+            .is_some_and(|(run, cell)| run == owner.run_id && cell == owner.cell_id)
+        {
             return Err(io::Error::other("container owner does not match"));
         }
-        state.event(owner.cell_id, action, container.id());
-        if action == "remove" {
-            state.active.remove(container.id());
+        match (action, self.faults.get(owner.cell_id)) {
+            ("start-container", Some(Fault::Start)) => {
+                Err(io::Error::other("fixture start refused"))
+            }
+            ("remove", Some(Fault::Remove)) => Err(io::Error::other("fixture cleanup refused")),
+            ("remove", _) => {
+                state.active.remove(container.id());
+                Ok(())
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -220,6 +235,10 @@ impl Backend for Fixture {
             assert_eq!(fs::read(mount.source).unwrap(), bytes);
         }
         let mut state = self.state.lock().unwrap();
+        if let Some(Fault::ReturnId(id)) = self.faults.get(owner.cell_id) {
+            state.event(owner.cell_id, "create", id);
+            return Ok((*id).into());
+        }
         state.next_id += 1;
         let id = format!("{:064x}", state.next_id);
         state.event(owner.cell_id, "create", &id);
@@ -279,7 +298,7 @@ impl Backend for Fixture {
                     }
                     return Ok(Ended::Exited(0));
                 }
-                None => {}
+                _ => {}
             }
         }
         writeln!(log, "{line}")?;

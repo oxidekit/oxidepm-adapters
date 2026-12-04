@@ -3,6 +3,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -77,6 +78,7 @@ impl Plan {
                         plan: self,
                         backend,
                         capabilities,
+                        claimed: Mutex::new(Vec::new()),
                         budget,
                         id: options.run_id,
                         dir: &dir,
@@ -137,6 +139,7 @@ fn cell_result(plan: &Plan, cell: &Cell, reason: Option<String>) -> CellResult {
         id: cell.id.clone(),
         architecture: cell.arch,
         execution: None,
+        container_id: None,
         verdict: CellVerdict::NotRun,
         reason,
         steps: plan
@@ -155,6 +158,7 @@ struct Run<'a> {
     plan: &'a Plan,
     backend: &'a dyn Backend,
     capabilities: Capabilities,
+    claimed: Mutex<Vec<String>>,
     budget: Budget<'a>,
     id: &'a str,
     dir: &'a Evidence,
@@ -217,6 +221,7 @@ impl Run<'_> {
                 return Ok(result);
             }
         };
+        result.container_id = Some(container.id().into());
         let mut owned = Owned {
             backend: self.backend,
             container,
@@ -268,6 +273,16 @@ impl Run<'_> {
                 "the backend returned an invalid container id",
             ));
         }
+        let mut claimed = self.claimed.lock().unwrap();
+        if claimed
+            .iter()
+            .any(|seen| seen.starts_with(&id) || id.starts_with(seen.as_str()))
+        {
+            return Err(io::Error::other(
+                "the backend returned an already claimed container id",
+            ));
+        }
+        claimed.push(id.clone());
         Ok(Container { id, owner })
     }
 

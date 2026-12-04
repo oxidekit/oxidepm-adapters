@@ -60,6 +60,7 @@ pub struct CellResult {
     pub id: String,
     pub architecture: Architecture,
     pub execution: Option<Execution>,
+    pub container_id: Option<String>,
     pub verdict: CellVerdict,
     pub reason: Option<String>,
     pub steps: Vec<StepResult>,

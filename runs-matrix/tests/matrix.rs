@@ -340,3 +340,147 @@ fn an_install_only_matrix_uses_one_mount_and_skips_update() {
         .iter()
         .all(|event| event.action != "update"));
 }
+
+#[test]
+fn refuses_malformed_ids_before_start_or_removal() {
+    for bad in ["abc", "FFff00FFff00", "123456789abc\n", "--fixture-bad"] {
+        let mut fixture = Fixture::default();
+        fixture.faults.insert("linux-x86", Fault::ReturnId(bad));
+        let project = Project::new(SPEC);
+        let report = project.run(Some(&fixture)).unwrap();
+        assert_eq!(report.verdict, SummaryVerdict::Fail);
+        assert_eq!(report.cells[0].cleanup, Cleanup::NotCreated);
+        let state = fixture.state.lock().unwrap();
+        let calls: Vec<_> = state
+            .events
+            .iter()
+            .filter(|event| event.cell == "linux-x86")
+            .map(|event| event.action)
+            .collect();
+        assert_eq!(calls, ["create"]);
+        drop(state);
+        assert_only_unrelated_remains(&fixture);
+    }
+}
+
+#[test]
+fn refuses_a_full_or_short_id_already_claimed_in_the_run() {
+    let spec = SPEC.replace("parallel = 2", "parallel = 1");
+    for alias in [support::FIRST_ID, &support::FIRST_ID[..12]] {
+        let mut fixture = Fixture::default();
+        fixture.faults.insert("linux-arm", Fault::ReturnId(alias));
+        let project = Project::new(&spec);
+        let report = project.run(Some(&fixture)).unwrap();
+        assert_eq!(report.verdict, SummaryVerdict::Fail);
+        assert_eq!(report.cells[1].cleanup, Cleanup::NotCreated);
+        assert!(report.cells[1]
+            .reason
+            .as_ref()
+            .unwrap()
+            .contains("already claimed"));
+        assert_removed_created_id(&fixture, "linux-x86");
+        let state = fixture.state.lock().unwrap();
+        let arm_calls: Vec<_> = state
+            .events
+            .iter()
+            .filter(|event| event.cell == "linux-arm")
+            .map(|event| event.action)
+            .collect();
+        assert_eq!(arm_calls, ["create"]);
+        drop(state);
+        assert_only_unrelated_remains(&fixture);
+    }
+}
+
+#[test]
+fn a_start_error_cleans_the_created_id_and_keeps_the_other_cell() {
+    let mut fixture = Fixture::default();
+    fixture.faults.insert("linux-x86", Fault::Start);
+    let project = Project::new(SPEC);
+    let report = project.run(Some(&fixture)).unwrap();
+    assert_eq!(report.verdict, SummaryVerdict::Fail);
+    assert!(report.cells[0]
+        .steps
+        .iter()
+        .all(|step| step.outcome.is_none()));
+    assert_eq!(report.cells[0].cleanup, Cleanup::Removed);
+    assert_eq!(report.cells[1].verdict, CellVerdict::Pass);
+    assert_removed_created_id(&fixture, "linux-x86");
+    assert_only_unrelated_remains(&fixture);
+}
+
+#[test]
+fn a_cleanup_error_fails_an_otherwise_passing_cell_and_records_its_id() {
+    let mut fixture = Fixture::default();
+    fixture.faults.insert("linux-x86", Fault::Remove);
+    let project = Project::new(SPEC);
+    let report = project.run(Some(&fixture)).unwrap();
+    assert_eq!(report.verdict, SummaryVerdict::Fail);
+    assert_eq!(report.cells[0].verdict, CellVerdict::Fail);
+    assert_eq!(
+        report.cells[0].cleanup,
+        Cleanup::Failed {
+            reason: "fixture cleanup refused".into()
+        }
+    );
+    assert!(report.cells[0].steps.iter().all(|step| step
+        .outcome
+        .as_ref()
+        .unwrap()
+        .evidence
+        .verdict
+        == SummaryRowVerdict::Pass));
+    let grid: serde_json::Value =
+        serde_json::from_slice(&fs::read(report.evidence_dir.join("grid.json")).unwrap()).unwrap();
+    let state = fixture.state.lock().unwrap();
+    let expected = state
+        .events
+        .iter()
+        .find(|event| event.cell == "linux-x86" && event.action == "create")
+        .unwrap();
+    assert_eq!(grid["cells"][0]["container_id"], expected.id);
+    assert!(state.active.contains_key(&expected.id));
+    assert!(state.active.contains_key(support::UNRELATED_ID));
+    assert_eq!(state.active.len(), 2);
+}
+
+#[test]
+fn workers_clean_up_when_writing_step_evidence_fails() {
+    use std::sync::atomic::Ordering;
+
+    let mut fixture = Fixture {
+        rendezvous: 2,
+        ..Fixture::default()
+    };
+    fixture.faults.insert("linux-x86", Fault::Hold);
+    fixture.faults.insert("linux-arm", Fault::Hold);
+    let project = Project::new(SPEC);
+    let existing_log = project.path().join("fixture-run/linux-x86.install.log");
+    let error = std::thread::scope(|scope| {
+        let running = scope.spawn(|| project.run(Some(&fixture)));
+        fixture.barrier.wait_until(2).unwrap();
+        fs::write(&existing_log, b"existing evidence").unwrap();
+        project.stop.store(true, Ordering::Relaxed);
+        running.join().unwrap().unwrap_err()
+    });
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(existing_log).unwrap(), b"existing evidence");
+    assert_removed_created_id(&fixture, "linux-x86");
+    assert_removed_created_id(&fixture, "linux-arm");
+    assert_only_unrelated_remains(&fixture);
+}
+
+#[test]
+fn a_run_id_cannot_reuse_an_existing_evidence_directory() {
+    let fixture = Fixture::default();
+    let project = Project::new(SPEC);
+    let report = project.run(None).unwrap();
+    let path = report.evidence_dir.join("grid.json");
+    let before = fs::read(&path).unwrap();
+    assert_eq!(
+        project.run(Some(&fixture)).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert!(fixture.state.lock().unwrap().events.is_empty());
+    assert_eq!(fs::read(path).unwrap(), before);
+}
