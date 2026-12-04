@@ -9,6 +9,7 @@ mod fresh;
 pub mod line_judge;
 pub mod proof;
 pub mod record;
+mod release;
 mod result_json;
 pub mod skeleton;
 mod soak;

@@ -53,6 +53,7 @@ fn dispatch(state: &Path, call: &InvokeParams, host: Option<&Host>) -> io::Resul
         "runs-soak" => crate::soak::invoke(state, call, host),
         "runs-proof" => crate::proof::invoke(state, call, host.map(|host| host as _)),
         "runs-fresh" => crate::fresh::invoke(state, call),
+        "runs-release" => crate::release::invoke(state, call),
         "runs-timing" => crate::timing::invoke(state, call),
         _ => Err(usage("unknown verb")),
     }

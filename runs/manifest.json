@@ -82,6 +82,16 @@
         "args_summary": "run SPEC | show RUN_ID | ack RUN_ID [--note TEXT] [--approval ID]"
       },
       {
+        "name": "runs-release",
+        "summary": "Check local release evidence and save a private report.",
+        "tier": "caution",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 900,
+        "args_summary": "preflight SPEC"
+      },
+      {
         "name": "runs-timing",
         "summary": "Compare baseline and candidate command timing.",
         "tier": "caution",
