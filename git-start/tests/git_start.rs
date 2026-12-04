@@ -231,6 +231,20 @@ fn git_start_json_includes_start_outcome_and_honors_no_start() {
 }
 
 #[test]
+fn git_start_suggests_app_py_without_starting_python() {
+    let (_fixture, commit, env) = new_checkout(&[("requirements.txt", ""), ("app.py", "")]);
+    let run = env.cli(&["--json", "git-start", URL, "--no-start"]);
+    assert_eq!(run.code, 0, "{}", run.all());
+    let json: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(json["result"]["commit"], commit);
+    assert_eq!(json["result"]["auto_start"], false);
+    assert!(json.get("start").is_none(), "{json}");
+    assert!(env.app("b").is_none());
+    assert_eq!(json["result"]["suggested_spec"]["mode"], "python");
+    assert_eq!(json["result"]["suggested_spec"]["command"], "app.py");
+}
+
+#[test]
 fn git_start_installs_node_dependencies_without_running_scripts() {
     if system_program("npm").is_none() {
         eprintln!("npm is unavailable on the adapter search path");

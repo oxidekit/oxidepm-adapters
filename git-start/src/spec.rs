@@ -84,6 +84,28 @@ impl Launch<'_> {
 mod tests {
     use super::*;
 
+    fn launch() -> Launch<'static> {
+        Launch {
+            name: None,
+            runtime: None,
+            script: None,
+            bin: None,
+            port: None,
+            env: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn python_checkout_suggests_app_py() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+        std::fs::write(dir.path().join("app.py"), "").unwrap();
+
+        let spec = launch().spec(dir.path(), "project").unwrap();
+        assert_eq!(spec.mode.as_str(), "python");
+        assert_eq!(spec.command, "app.py");
+    }
+
     #[test]
     fn default_name_is_sanitized_and_explicit_names_are_validated() {
         for (repo, name) in [
