@@ -93,6 +93,32 @@ fn init_dry_run_prints_config_and_writes_nothing() {
 }
 
 #[test]
+fn init_uses_the_project_name_from_a_versioned_go_module() {
+    let env = setup();
+    let dir = env.project();
+    let config = dir.join(CONFIG);
+    fs::write(dir.join("go.mod"), "module example.com/team/httpd/v2\n").unwrap();
+
+    let preview = env.cli(&["--dry-run", "init"]);
+    assert_eq!(preview.code, 0, "{}", preview.all());
+    assert!(!config.exists());
+    let preview_specs = ConfigFile::from_toml(&preview.stdout)
+        .unwrap()
+        .into_specs(&dir)
+        .unwrap();
+
+    let run = env.cli(&["init"]);
+    assert_eq!(run.code, 0, "{}", run.all());
+    let specs = ConfigFile::load(&config).unwrap().into_specs(&dir).unwrap();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(preview_specs.len(), 1);
+    assert_eq!(preview_specs[0].name, specs[0].name);
+    assert_eq!(specs[0].mode.as_str(), "go");
+    assert_eq!(specs[0].command, ".");
+    assert_eq!(specs[0].name, "httpd");
+}
+
+#[test]
 fn init_refuses_to_overwrite_existing_config() {
     let env = setup();
     let config = env.project().join(CONFIG);
