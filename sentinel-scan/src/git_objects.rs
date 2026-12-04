@@ -4,6 +4,7 @@ use std::cell::{Cell, OnceCell};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use flate2::read::ZlibDecoder;
@@ -17,16 +18,18 @@ use crate::git::Metadata;
 const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DELTA_BYTES: usize = 8 * 1024 * 1024;
 
-pub(crate) struct Budget {
+pub(crate) struct Budget<'a> {
+    stopping: &'a AtomicBool,
     start: Instant,
     deadline: Duration,
     remaining: Cell<u64>,
     truncated: Cell<bool>,
 }
 
-impl Budget {
-    pub fn new(deadline: Duration, bytes: u64) -> Self {
+impl<'a> Budget<'a> {
+    pub fn new(deadline: Duration, bytes: u64, stopping: &'a AtomicBool) -> Self {
         Self {
+            stopping,
             start: Instant::now(),
             deadline,
             remaining: Cell::new(bytes),
@@ -35,6 +38,7 @@ impl Budget {
     }
 
     pub fn check(&self) -> io::Result<()> {
+        crate::check_running(self.stopping)?;
         if self.truncated.get() || self.start.elapsed() >= self.deadline {
             return self.stop();
         }
@@ -80,7 +84,7 @@ impl Budget {
 
 pub(crate) struct Objects<'a, 'repo, O> {
     metadata: &'a Metadata<'repo, O>,
-    budget: &'a Budget,
+    budget: &'a Budget<'a>,
     packs: OnceCell<Vec<Pack>>,
     tree_error: Cell<Option<io::ErrorKind>>,
 }
@@ -97,7 +101,7 @@ pub(crate) enum Blob {
 }
 
 impl<'a, 'repo, O: Opener> Objects<'a, 'repo, O> {
-    pub fn new(metadata: &'a Metadata<'repo, O>, budget: &'a Budget) -> Self {
+    pub fn new(metadata: &'a Metadata<'repo, O>, budget: &'a Budget<'a>) -> Self {
         Self {
             metadata,
             budget,
@@ -239,7 +243,7 @@ impl Pack {
         index: index::EntryIndex,
         expected: Kind,
         limit: u64,
-        budget: &Budget,
+        budget: &Budget<'_>,
         bytes: &mut Vec<u8>,
     ) -> io::Result<bool> {
         let data = self.data.get().expect("opened pack");

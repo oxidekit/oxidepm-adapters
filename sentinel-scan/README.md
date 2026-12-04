@@ -21,7 +21,9 @@ $OXIDEPM_HOME/adapters/state, then enable the adapter.
 The config accepts up to 64 repositories. Use an absolute path for each
 repository. Labels can contain up to 48 ASCII letters, digits, dots, underscores
 and hyphens. The default label comes from the directory name. The service scans
-at startup, every 300 seconds by default, and on request.
+at startup, every 300 seconds by default, and on request. Status shows the last
+completed scan and whether a scan is in progress. A scan-now request made
+during a scan waits for that pass to complete.
 
     poll_interval_secs = 300
 

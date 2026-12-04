@@ -10,88 +10,37 @@ use oxidepm_adapter_sdk::{Exit, Output, Service};
 use oxidepm_adapter_sentinel::store::Store;
 use oxidepm_adapter_sentinel::verbs::{Command, PollStatus, Reply, Source};
 use oxidepm_adapter_sentinel_scan::config::Config;
-use oxidepm_adapter_sentinel_scan::confine::Confined;
+use oxidepm_adapter_sentinel_scan::confine::{Confined, Opener};
 use oxidepm_adapter_sentinel_scan::repo::{ScanReport, Scanner};
 use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
 
+mod worker;
+
+use worker::{ScanError, Snapshot, Worker};
+
 const PUBLIC_FLIP: &str = "public-flip check: not checked (no network access)";
 const USAGE: &str = "usage: oxidepm sentinel-scan status | items [ID] | sent | resolve ID | wrong ID | scan-now | stats | canary new NAME | canary list | canary remove NAME";
 
-struct Runner {
-    scanner: Scanner<Confined>,
+struct Runner<O = Confined> {
+    scanner: Scanner<O>,
     interval: u32,
-    report: Option<ScanReport>,
-    scan_error: bool,
 }
 
-impl Runner {
+impl Runner<Confined> {
     fn load(state: &Path) -> std::io::Result<Self> {
         let config = Config::load(state)?;
         Ok(Self {
             scanner: Scanner::open(state, &config, now_ms())?,
             interval: config.poll_interval_secs,
-            report: None,
-            scan_error: false,
         })
     }
+}
 
-    fn scan(&mut self) -> Reply {
-        match self.scanner.scan(now_ms()) {
-            Ok(report) => {
-                self.scan_error = false;
-                let now = report_reply(&report);
-                self.report = Some(report);
-                now
-            }
-            Err(_) => {
-                self.scan_error = true;
-                Reply::error(1, "Could not commit the repository scan.")
-            }
-        }
-    }
-
-    fn status(&self) -> Reply {
-        let mut text = format!(
-            "Repository scan interval: {}s\n{PUBLIC_FLIP}\n",
-            self.interval
-        );
-        let mut data = json!({
-            "poll_interval_secs": self.interval,
-            "public_flip": "not_checked",
-            "refused": [],
-            "scanned": 0,
-            "diff": {},
-            "canary_files_not_checked": {},
-        });
-        if let Some(report) = &self.report {
-            text.push_str(&report_text(report));
-            data["refused"] = json!(report.refused);
-            data["scanned"] = json!(report.scanned);
-            data["diff"] = json!(report.diff);
-            data["canary_files_not_checked"] = json!(report.canary_files_not_checked);
-        }
-        if self.scan_error {
-            text.push_str("The latest scan could not be committed.\n");
-        }
-        data["scan_error"] = json!(self.scan_error);
-        Reply::ok(text, data)
-    }
-
+impl<O: Opener> Runner<O> {
     fn command(&mut self, path: &Path, args: Vec<String>, dry_run: bool) -> Reply {
         match args.as_slice() {
-            [op] if op == "status" => return self.status(),
-            [op] if op == "scan-now" => {
-                return if dry_run {
-                    Reply::ok(
-                        "Would scan the configured repositories.\n".into(),
-                        json!({"dry_run": true}),
-                    )
-                } else {
-                    self.scan()
-                };
-            }
             [op] if matches!(op.as_str(), "items" | "sent" | "stats") => {}
             [op, _] if matches!(op.as_str(), "items" | "resolve" | "wrong" | "canary") => {}
             [op, _, _] if op == "canary" => {}
@@ -115,6 +64,37 @@ impl Runner {
         };
         result.unwrap_or_else(|_| Reply::error(1, "Could not use the repository scan state."))
     }
+}
+
+fn status(interval: u32, snapshot: Snapshot) -> Reply {
+    let mut text = format!("Repository scan interval: {}s\n{PUBLIC_FLIP}\n", interval);
+    let mut data = json!({
+        "poll_interval_secs": interval,
+        "public_flip": "not_checked",
+        "refused": [],
+        "scanned": 0,
+        "scan_active": snapshot.active,
+        "diff": {},
+        "canary_files_not_checked": {},
+    });
+    if let Some(report) = &snapshot.report {
+        text.push_str(&report_text(report));
+        data["refused"] = json!(report.refused);
+        data["scanned"] = json!(report.scanned);
+        data["diff"] = json!(report.diff);
+        data["canary_files_not_checked"] = json!(report.canary_files_not_checked);
+    }
+    if snapshot.report.is_none() {
+        text.push_str("No repository scan has completed yet.\n");
+    }
+    if snapshot.active {
+        text.push_str("A repository scan is in progress.\n");
+    }
+    if snapshot.scan_error {
+        text.push_str("The latest scan could not be committed.\n");
+    }
+    data["scan_error"] = json!(snapshot.scan_error);
+    Reply::ok(text, data)
 }
 
 fn report_text(report: &ScanReport) -> String {
@@ -172,9 +152,9 @@ fn now_ms() -> u64 {
 }
 
 struct ScanService {
-    path: PathBuf,
-    runner: Option<Arc<Mutex<Runner>>>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    interval: u32,
+    worker: Option<Arc<Worker>>,
+    timer: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ScanService {
@@ -183,26 +163,49 @@ impl ScanService {
         let Ok(runner) = Runner::load(&path) else {
             eprintln!("sentinel-scan: could not load the configuration or state");
             return Self {
-                path,
-                runner: None,
-                task: Mutex::new(None),
+                interval: 0,
+                worker: None,
+                timer: Mutex::new(None),
             };
         };
+        Self::start(path, runner)
+    }
+
+    fn start(path: PathBuf, runner: Runner<impl Opener + Send + 'static>) -> Self {
         let seconds = runner.interval;
-        let runner = Arc::new(Mutex::new(runner));
-        let worker = Arc::clone(&runner);
-        let task = tokio::spawn(async move {
+        let worker = Worker::start(path, runner);
+        let periodic = Arc::clone(&worker);
+        let timer = tokio::spawn(async move {
             let mut timer = interval(Duration::from_secs(seconds.into()));
             timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 timer.tick().await;
-                let _ = worker.lock().expect("repository scan lock").scan();
+                let _ = periodic.scan();
             }
         });
         Self {
-            path,
-            runner: Some(runner),
-            task: Mutex::new(Some(task)),
+            interval: seconds,
+            worker: Some(worker),
+            timer: Mutex::new(Some(timer)),
+        }
+    }
+}
+
+async fn scan_now(worker: &Worker) -> Reply {
+    let mut wait = match worker.scan() {
+        Ok(wait) => wait,
+        Err(error) => return error.reply(),
+    };
+    loop {
+        let result = wait.borrow_and_update().clone();
+        if let Some(result) = result {
+            return match result {
+                Ok(report) => report_reply(&report),
+                Err(error) => error.reply(),
+            };
+        }
+        if wait.changed().await.is_err() {
+            return ScanError::Stopping.reply();
         }
     }
 }
@@ -212,25 +215,37 @@ impl Service for ScanService {
     async fn event(self: Arc<Self>, _: EventParams) {}
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
-        let reply = match &self.runner {
-            Some(runner) => runner.lock().expect("repository scan lock").command(
-                &self.path,
-                call.argv,
-                call.dry_run,
-            ),
-            None => Reply::error(
+        let Some(worker) = &self.worker else {
+            return Reply::error(
                 1,
                 "Could not load the repository scan configuration or state.",
+            )
+            .send(out);
+        };
+        let reply = match call.argv.as_slice() {
+            [op] if op == "status" => status(self.interval, worker.snapshot()),
+            [op] if op == "scan-now" && call.dry_run => Reply::ok(
+                "Would scan the configured repositories.\n".into(),
+                json!({"dry_run": true}),
             ),
+            [op] if op == "scan-now" => scan_now(worker).await,
+            _ => worker.command(call).await,
         };
         reply.send(out)
     }
 
     async fn shutdown(self: Arc<Self>) {
-        let task = self.task.lock().expect("repository scan task lock").take();
-        if let Some(task) = task {
-            task.abort();
-            let _ = task.await;
+        let timer = self
+            .timer
+            .lock()
+            .expect("repository scan timer lock")
+            .take();
+        if let Some(timer) = timer {
+            timer.abort();
+            let _ = timer.await;
+        }
+        if let Some(worker) = &self.worker {
+            worker.stop().await;
         }
     }
 }
@@ -248,3 +263,6 @@ async fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod service_tests;

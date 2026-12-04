@@ -17,3 +17,11 @@ pub(crate) fn error_kind(kind: std::io::ErrorKind) -> &'static str {
         _ => "read error",
     }
 }
+
+pub(crate) fn check_running(stopping: &std::sync::atomic::AtomicBool) -> std::io::Result<()> {
+    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+        Err(std::io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
+    }
+}

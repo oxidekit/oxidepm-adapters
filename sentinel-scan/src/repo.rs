@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use oxidepm_adapter_sentinel::config::Config as SentinelConfig;
 use oxidepm_adapter_sentinel::delta::{Key, Policy, Reading, Sample, Severity, Subject};
@@ -10,11 +11,11 @@ use oxidepm_adapter_sentinel::store::Store;
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 
-use crate::canary_files;
 use crate::config::{valid_label, CanaryFile, Config, Leak};
 use crate::confine::{Confined, Opener};
 use crate::diffscan::{self, Rules, Watermark};
 use crate::git::{digest, Cursor, Metadata, Remote};
+use crate::{canary_files, check_running};
 
 const STATE: &str = "repos.json";
 const SCANNED: &str = "scanned.json";
@@ -126,6 +127,12 @@ impl<O: Opener> Scanner<O> {
     }
 
     pub fn scan(&mut self, now: u64) -> io::Result<ScanReport> {
+        self.scan_until(now, &AtomicBool::new(false))
+    }
+
+    /// Stop at a scan boundary before publishing a new checkpoint.
+    pub fn scan_until(&mut self, now: u64, stopping: &AtomicBool) -> io::Result<ScanReport> {
+        check_running(stopping)?;
         let mut report = ScanReport::default();
         let mut baselines = self.baselines.clone();
         let mut scanned = self.scanned.clone();
@@ -137,6 +144,7 @@ impl<O: Opener> Scanner<O> {
         let mut checked = BTreeSet::new();
         let mut diff_complete = BTreeSet::new();
         for root in &self.roots {
+            check_running(stopping)?;
             let metadata = match self.metadata(root) {
                 Ok(metadata) => metadata,
                 Err(error) => {
@@ -160,14 +168,17 @@ impl<O: Opener> Scanner<O> {
                 &self.rules,
                 canaries,
                 &root.label,
+                stopping,
             );
+            check_running(stopping)?;
             if diff.report.commits_left == 0 && diff.report.not_checked.is_none() {
                 diff_complete.insert(root.label.clone());
             }
             changes.extend(diff.findings);
             report.diff.insert(root.label.clone(), diff.report);
 
-            let result = self.read_root(root, &metadata);
+            let result = self.read_root(root, &metadata, stopping);
+            check_running(stopping)?;
             let Ok((baseline, observations)) = result else {
                 report.refused.push(root.label.clone());
                 continue;
@@ -199,8 +210,11 @@ impl<O: Opener> Scanner<O> {
             .cloned()
             .collect();
 
+        check_running(stopping)?;
         let document = state_document(&baselines)?;
         let scanned_document = state_document(&scanned)?;
+        // Once publication begins, finish the completed pass before shutting down.
+        check_running(stopping)?;
         self.store.update(now, self.policy, |engine| {
             for key in clear {
                 engine.observe(key, None, now, self.policy);
@@ -234,6 +248,7 @@ impl<O: Opener> Scanner<O> {
         &self,
         root: &Root<O>,
         metadata: &Metadata<'_, O>,
+        stopping: &AtomicBool,
     ) -> io::Result<(Baseline, BTreeMap<Key, Sample>)> {
         let identity = metadata.identity();
         let previous = self
@@ -241,6 +256,7 @@ impl<O: Opener> Scanner<O> {
             .get(&root.label)
             .filter(|baseline| baseline.identity == identity);
         let mut remotes = metadata.remotes()?;
+        check_running(stopping)?;
         let logs = metadata.logs()?;
         let mut names: BTreeSet<String> = remotes.keys().cloned().collect();
         let refs = metadata.tracking_refs()?;
@@ -259,6 +275,7 @@ impl<O: Opener> Scanner<O> {
         let mut cursors = BTreeMap::new();
         let mut observations = BTreeMap::new();
         for path in logs {
+            check_running(stopping)?;
             let id = digest(path.as_os_str().as_encoded_bytes());
             let prior = previous.and_then(|baseline| baseline.logs.get(&id));
             let Some(log) = metadata.log(&path, prior, previous.is_none())? else {

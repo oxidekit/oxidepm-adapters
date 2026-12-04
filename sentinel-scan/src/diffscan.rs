@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::ops::ControlFlow;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use gix_diff::tree::{visit, Recorder, Visit};
@@ -126,10 +127,12 @@ pub(crate) fn scan(
     rules: &Rules,
     registry: &Registry,
     label: &str,
+    stopping: &AtomicBool,
 ) -> Scan {
     let budget = Budget::new(
         Duration::from_millis(settings.deadline_ms),
         settings.max_bytes_per_pass,
+        stopping,
     );
     let mut scan = Scan::default();
     let (tip, tips) = match metadata.diff_tips() {
@@ -296,7 +299,7 @@ struct Findings {
 
 struct DiffVisitor<'a, 'repo, O> {
     objects: &'a Objects<'a, 'repo, O>,
-    budget: &'a Budget,
+    budget: &'a Budget<'a>,
     max_blob_bytes: u64,
     rules: &'a Rules,
     registry: &'a Registry,
@@ -310,7 +313,7 @@ struct DiffVisitor<'a, 'repo, O> {
 #[allow(clippy::too_many_arguments)]
 fn scan_commit<O: Opener>(
     objects: &Objects<'_, '_, O>,
-    budget: &Budget,
+    budget: &Budget<'_>,
     settings: &Leak,
     rules: &Rules,
     registry: &Registry,
