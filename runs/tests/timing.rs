@@ -123,3 +123,42 @@ fn refuses_specs_and_arm_directories_outside_the_project() {
     let error = project.call(&["pair", "pair.toml"], true).unwrap_err();
     assert!(error.to_string().contains("outside"), "{error}");
 }
+
+#[test]
+fn times_shell_fixtures_in_alternating_order_and_records_logs() {
+    let project = Project::new();
+    let spec = SPEC
+        .replace(
+            "echo OK; touch started",
+            "sleep 0.04; echo OK; echo A >> order",
+        )
+        .replace("\"echo OK\"", "\"sleep 0.06; echo OK; echo B >> order\"");
+    fs::write(project.cwd.join("pair.toml"), spec).unwrap();
+    let reply = project.call(&["pair", "pair.toml"], false).unwrap();
+    let runs = reply.data["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 4);
+    assert_eq!(
+        fs::read_to_string(project.cwd.join("order")).unwrap(),
+        "A\nB\nA\nB\n"
+    );
+    for (i, run) in runs.iter().enumerate() {
+        assert_eq!(
+            run["arm"],
+            if i % 2 == 0 { "baseline" } else { "candidate" }
+        );
+        assert_eq!(run["round"], i / 2 + 1);
+        assert!(run["wall_ms"].as_f64().unwrap() >= 40.0, "{run}");
+        assert_eq!(run["bad"], false);
+        for metric in [
+            "load_start",
+            "load_end",
+            "mem_avail_kib",
+            "swap_free_kib",
+            "cpu_psi",
+        ] {
+            assert!(run.get(metric).unwrap().is_null(), "{metric}: {run}");
+        }
+        let log = project.state.join(run["log"].as_str().unwrap());
+        assert_eq!(fs::read_to_string(log).unwrap(), "OK\n");
+    }
+}

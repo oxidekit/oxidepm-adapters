@@ -1,7 +1,12 @@
 //! Compare commands by timing alternating baseline and candidate runs.
 
+pub mod load;
+mod local;
+mod measure;
 mod spec;
 
+pub use load::{LoadSource, Sample, SandboxLoad};
+pub use measure::{Clock, MonotonicClock, Run, RunOutcome, RunRequest, Runner};
 pub use spec::{CommandSpec, Spec};
 
 use std::fmt;
@@ -9,6 +14,7 @@ use std::io;
 use std::path::Path;
 
 use oxidepm_adapter_proto::messages::InvokeParams;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::verbs::{usage, Reply};
@@ -16,7 +22,8 @@ use crate::verbs::{usage, Reply};
 const USAGE: &str = "usage: runs-timing pair SPEC [--rounds N] | show NAME";
 
 /// The side of the comparison run in a round.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Arm {
     Baseline,
     Candidate,
@@ -31,7 +38,7 @@ impl fmt::Display for Arm {
     }
 }
 
-pub(crate) fn invoke(_state: &Path, call: &InvokeParams) -> io::Result<Reply> {
+pub(crate) fn invoke(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     let [sub, path, args @ ..] = call.argv.as_slice() else {
         return Err(usage(USAGE));
     };
@@ -49,7 +56,18 @@ pub(crate) fn invoke(_state: &Path, call: &InvokeParams) -> io::Result<Reply> {
         _ => return Err(usage(USAGE)),
     };
     if !call.dry_run {
-        return Err(usage("use --dry-run to see the timing plan"));
+        let mut runner = local::LocalRunner::new(state, &spec.name)?;
+        let runs = measure::measure(
+            &spec,
+            &mut MonotonicClock::default(),
+            &mut SandboxLoad,
+            &mut runner,
+        );
+        return Ok(Reply {
+            text: format!("timing {}: {} runs measured\n", spec.name, runs.len()),
+            exit_code: 0,
+            data: json!({"name": spec.name, "rounds": spec.rounds, "runs": runs}),
+        });
     }
     Ok(Reply {
         text: format!(
