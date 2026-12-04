@@ -419,15 +419,20 @@ fn a_very_small_terminal_does_not_stop_the_dashboard() {
     env.wait_running("web");
     // two rows are all the margin leaves nothing of: every pane is empty
     let mut monit = Monit::start_with(&env, 20, 2, &[]);
-    // keys typed before the dashboard sets the terminal to raw mode are lost; it switches to the
-    // alternate screen after that
+    // Wait for the first draw in raw mode before sending the key.
     assert!(
-        wait_for(30, || monit.screen.raw_text().contains("\x1b[?1049h")),
-        "no dashboard: {}",
-        monit.screen.raw_text()
+        monit.screen.wait_for_text("s stop", 30),
+        "the processes footer was not drawn:\n{}",
+        monit.screen.text()
     );
+    assert!(monit.screen.raw_text().contains("\x1b[?1049h"));
     monit.screen.type_keys("l");
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // With no room for a pane, the Logs tab is visible through its shorter footer.
+    assert!(
+        wait_for(15, || monit.screen.rows()[1].trim() == "q quit"),
+        "the Logs footer was not drawn:\n{}",
+        monit.screen.text()
+    );
     assert!(
         monit.child.try_wait().unwrap().is_none(),
         "still running:\n{}",

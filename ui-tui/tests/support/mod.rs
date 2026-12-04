@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -41,13 +41,17 @@ pub fn wait_for(secs: u64, mut f: impl FnMut() -> bool) -> bool {
 
 pub fn pid_alive(pid: i32) -> bool {
     // a zombie still answers signal 0 but has nothing left to do
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit(')')
-            .next()
-            .map(|rest| !rest.trim_start().starts_with('Z'))
-            .unwrap_or(false),
-        Err(_) => false,
+    let path = format!("/proc/{pid}/stat");
+    match std::fs::read_to_string(&path) {
+        Ok(stat) => {
+            let (_, rest) = stat.rsplit_once(')').expect("process state in procfs");
+            !rest.trim_start().starts_with('Z')
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            std::fs::read_to_string("/proc/self/stat").expect("observe process states in /proc");
+            false
+        }
+        Err(error) => panic!("could not read {path}: {error}"),
     }
 }
 
@@ -377,20 +381,7 @@ impl Env {
     /// The pids of the running adapter processes (by their executable).
     pub fn adapter_pids(&self) -> Vec<i32> {
         let exe = self.home.join("adapters").join("installed").join(ADAPTER);
-        let mut pids = Vec::new();
-        if let Ok(entries) = std::fs::read_dir("/proc") {
-            for e in entries.flatten() {
-                let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-                    continue;
-                };
-                if let Ok(target) = std::fs::read_link(e.path().join("exe")) {
-                    if target.starts_with(&exe) {
-                        pids.push(pid);
-                    }
-                }
-            }
-        }
-        pids
+        adapter_pids_in(Path::new("/proc"), &exe).expect("observe adapter processes in /proc")
     }
 
     /// Everything the audit log holds, as lines.
@@ -406,6 +397,41 @@ impl Env {
         }
         text
     }
+}
+
+fn adapter_pids_in(procfs: &Path, exe: &Path) -> std::io::Result<Vec<i32>> {
+    let entries = std::fs::read_dir(procfs)?;
+    std::fs::read_link(procfs.join("self/exe"))?;
+    let mut pids = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        match std::fs::read_link(entry.path().join("exe")) {
+            Ok(target) if target.starts_with(exe) => pids.push(pid),
+            Ok(_) => {}
+            // Processes may exit during the scan, and other users' executables may be hidden.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(pids)
+}
+
+#[test]
+fn process_observation_requires_procfs() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = adapter_pids_in(&dir.path().join("proc"), dir.path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
 }
 
 impl Drop for Env {
