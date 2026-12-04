@@ -325,3 +325,77 @@ async fn shutdown_preserves_the_last_completed_checkpoint() {
     assert!(matches!(&*scan.borrow(), Some(Err(ScanError::Stopping))));
     assert_eq!(paths.each_ref().map(|path| fs::read(path).ok()), checkpoint);
 }
+
+#[tokio::test]
+async fn a_rotated_reflog_reports_a_gap_until_coverage_resumes() {
+    use std::io::Write;
+
+    let Fixture { dir, runner, .. } = Fixture::new(0);
+    let git = dir.path().join("repo/.git");
+    fs::write(
+        git.join("config"),
+        "[remote \"origin\"]\nurl = https://example.invalid/repo\n",
+    )
+    .unwrap();
+    let path = git.join("logs/refs/remotes/origin/main");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let record = |message: &str| {
+        format!(
+            "{} {} Fixture <fixture@example.invalid> 1 +0000\t{message}",
+            "0".repeat(40),
+            "1".repeat(40)
+        )
+    };
+    fs::write(&path, format!("{}\n", record("fetch"))).unwrap();
+    let (mut peer, session, worker) = start_session(dir.path(), runner).await;
+    wait_for(|| worker.snapshot().report.is_some()).await;
+
+    let first = request(&mut peer, 2, "command.invoke", command("status", false)).await;
+
+    fs::write(&path, record("rotation")).unwrap();
+    let gap = json!({"fixture": "saved reflog position unavailable"});
+    for id in [3, 4] {
+        let partial = request(&mut peer, id, "command.invoke", command("scan-now", false)).await;
+        assert_eq!(partial["result"]["result"]["reflog_gaps"], gap);
+    }
+
+    fs::write(&path, format!("{}\n", record("rotation"))).unwrap();
+    let rebased = request(&mut peer, 5, "command.invoke", command("scan-now", false)).await;
+    assert_eq!(rebased["result"]["result"]["reflog_gaps"], gap);
+    let status = request(&mut peer, 6, "command.invoke", command("status", false)).await;
+    assert_eq!(status["result"]["result"]["reflog_gaps"], gap);
+    assert_eq!(first["result"]["result"]["reflog_gaps"], json!({}));
+    let items = request(&mut peer, 7, "command.invoke", command("items", false)).await;
+    assert!(items["result"]["result"].as_array().unwrap().is_empty());
+
+    let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(log, "{}", record("update by push")).unwrap();
+    let resumed = request(&mut peer, 8, "command.invoke", command("scan-now", false)).await;
+    assert_eq!(resumed["result"]["result"]["reflog_gaps"], json!({}));
+    let items = request(&mut peer, 9, "command.invoke", command("items", false)).await;
+    let items = items["result"]["result"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["kind"], "repo_push");
+    assert_eq!(items[0]["subject"], "fixture/origin");
+
+    assert_eq!(
+        request(&mut peer, 10, "shutdown", json!({})).await["id"],
+        10
+    );
+    assert!(matches!(session.await.unwrap(), Exit::Clean));
+
+    let config = Config::parse(&format!(
+        "[[repos]]\nlabel = 'fixture'\npath = {:?}\n",
+        dir.path().join("repo").to_str().unwrap()
+    ))
+    .unwrap();
+    let mut scanner = Scanner::open(&state_path(dir.path()), &config, now_ms()).unwrap();
+    let (prior, _) = scanner.store().engine().items().next().unwrap();
+    let time = prior.last_seen;
+    scanner.scan(now_ms() + 1000).unwrap();
+    assert_eq!(scanner.store().records().len(), 1);
+    let (item, _) = scanner.store().engine().items().next().unwrap();
+    assert_eq!(item.key.kind, "repo_push");
+    assert_eq!(item.sample.value.numeric(), Some(1));
+    assert_eq!(item.last_seen, time);
+}

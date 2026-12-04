@@ -297,3 +297,155 @@ fn the_item_clears_when_the_remote_list_matches_again() {
     assert!(items(&scanner).is_empty());
     assert_eq!(scanner.store().records().len(), 2);
 }
+
+#[test]
+fn a_busy_reflog_reports_its_gap_while_another_repository_reports_pushes() {
+    let busy = Fixture::new();
+    let healthy = Fixture::new();
+    for fixture in [&busy, &healthy] {
+        fixture.git(&["remote", "add", "origin", "https://example.invalid/project"]);
+        fixture.reflog("origin/main", "fetch");
+    }
+    let config = Config::parse(&format!(
+        "[[repos]]\nlabel = 'busy'\npath = {:?}\n[[repos]]\nlabel = 'healthy'\npath = {:?}\n",
+        busy.working.path().to_str().unwrap(),
+        healthy.working.path().to_str().unwrap()
+    ))
+    .unwrap();
+    let mut scanner = Scanner::open(busy.state.path(), &config, 1000).unwrap();
+    let baseline = serde_json::to_value(scanner.scan(1000).unwrap()).unwrap();
+    assert!(items(&scanner).is_empty());
+
+    let message = format!("update by push: {}", "x".repeat(1024));
+    for _ in 0..256 {
+        busy.reflog("origin/main", &message);
+    }
+    healthy.reflog("origin/main", "update by push");
+    let report = serde_json::to_value(scanner.scan(2000).unwrap()).unwrap();
+    assert_eq!(report["scanned"], 2);
+    assert_eq!(
+        report["reflog_gaps"],
+        serde_json::json!({"busy": "saved reflog position unavailable"})
+    );
+    assert_eq!(baseline["reflog_gaps"], serde_json::json!({}));
+    let item = only_item(&scanner, "repo_push");
+    assert_eq!(item.key.subject, Subject::Host("healthy/origin".into()));
+    assert_eq!(item.sample.value.numeric(), Some(1));
+}
+
+#[test]
+fn a_partial_push_is_counted_once_after_it_completes() {
+    let fixture = Fixture::new();
+    fixture.git(&["remote", "add", "origin", "https://example.invalid/project"]);
+    fixture.reflog("origin/main", "fetch");
+    let mut scanner = fixture.scanner();
+    let baseline = serde_json::to_value(scanner.scan(1000).unwrap()).unwrap();
+    assert_eq!(baseline["reflog_gaps"], serde_json::json!({}));
+
+    let path = fixture
+        .working
+        .path()
+        .join(".git/logs/refs/remotes/origin/main");
+    let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+    write!(
+        log,
+        "{} {} Fixture <fixture@example.invalid> 12345 +0000\tupdate by push",
+        "0".repeat(40),
+        "1".repeat(40)
+    )
+    .unwrap();
+    let incomplete = serde_json::to_value(scanner.scan(2000).unwrap()).unwrap();
+    assert_eq!(incomplete["reflog_gaps"], serde_json::json!({}));
+    assert!(items(&scanner).is_empty());
+
+    writeln!(log).unwrap();
+    drop(scanner);
+    let mut scanner = fixture.scanner();
+    let complete = serde_json::to_value(scanner.scan(3000).unwrap()).unwrap();
+    assert_eq!(complete["reflog_gaps"], serde_json::json!({}));
+    let item = only_item(&scanner, "repo_push");
+    assert_eq!(item.sample.value.numeric(), Some(1));
+    assert_eq!(item.sample.evidence_ids, ["scan:project:origin:2"]);
+    drop(scanner);
+
+    let mut scanner = fixture.scanner();
+    scanner.scan(4000).unwrap();
+    assert_eq!(scanner.store().records().len(), 1);
+    assert_eq!(only_item(&scanner, "repo_push").last_seen, 3000);
+}
+
+#[test]
+fn a_saved_record_at_the_tail_boundary_keeps_push_coverage() {
+    let fixture = Fixture::new();
+    fixture.git(&["remote", "add", "origin", "https://example.invalid/project"]);
+    fixture.reflog("origin/main", "fetch");
+    fixture.reflog("origin/main", "fetch after a branch changed");
+    let path = fixture
+        .working
+        .path()
+        .join(".git/logs/refs/remotes/origin/main");
+    let bytes = fs::read(&path).unwrap();
+    let anchor_len = bytes
+        .split_inclusive(|&byte| byte == b'\n')
+        .next_back()
+        .unwrap()
+        .len();
+    let mut scanner = fixture.scanner();
+    scanner.scan(1000).unwrap();
+
+    let prefix = format!(
+        "{} {} Fixture <fixture@example.invalid> 12345 +0000\tupdate by push: ",
+        "0".repeat(40),
+        "1".repeat(40)
+    );
+    let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+    let padding = "x".repeat(256 * 1024 - anchor_len - prefix.len() - 1);
+    writeln!(log, "{prefix}{padding}").unwrap();
+    let report = serde_json::to_value(scanner.scan(2000).unwrap()).unwrap();
+
+    let item = only_item(&scanner, "repo_push");
+    assert_eq!(item.sample.value.numeric(), Some(1));
+    assert_eq!(item.sample.evidence_ids, ["scan:project:origin:3"]);
+    assert_eq!(report["reflog_gaps"], serde_json::json!({}));
+}
+
+#[test]
+fn a_failed_scan_commit_keeps_the_saved_reflog_position() {
+    let fixture = Fixture::new();
+    fixture.git(&["remote", "add", "origin", "https://example.invalid/project"]);
+    fixture.reflog("origin/main", "fetch");
+    let mut scanner = fixture.scanner();
+    scanner.scan(1000).unwrap();
+
+    let state = fixture.state.path();
+    let before = fs::read(state.join("repos.json")).unwrap();
+    let log = fixture
+        .working
+        .path()
+        .join(".git/logs/refs/remotes/origin/main");
+    fs::write(
+        log,
+        format!(
+            "{} {} Fixture <fixture@example.invalid> 12346 +0000\tfetch after rotation\n",
+            "0".repeat(40),
+            "1".repeat(40)
+        ),
+    )
+    .unwrap();
+
+    let staging = state.join(".scanned.json.tmp");
+    fs::create_dir(&staging).unwrap();
+    assert!(scanner.scan(2000).is_err());
+    assert!(
+        fs::read(state.join("repos.json")).unwrap() == before,
+        "a failed scan changed the saved reflog position"
+    );
+    fs::remove_dir(staging).unwrap();
+
+    let recovered = serde_json::to_value(scanner.scan(3000).unwrap()).unwrap();
+    assert_eq!(
+        recovered["reflog_gaps"],
+        serde_json::json!({"project": "saved reflog position unavailable"})
+    );
+    assert!(items(&scanner).is_empty());
+}

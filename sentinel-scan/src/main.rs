@@ -72,6 +72,7 @@ fn status(interval: u32, snapshot: Snapshot) -> Reply {
         "poll_interval_secs": interval,
         "public_flip": "not_checked",
         "refused": [],
+        "reflog_gaps": {},
         "scanned": 0,
         "scan_active": snapshot.active,
         "diff": {},
@@ -80,6 +81,7 @@ fn status(interval: u32, snapshot: Snapshot) -> Reply {
     if let Some(report) = &snapshot.report {
         text.push_str(&report_text(report));
         data["refused"] = json!(report.refused);
+        data["reflog_gaps"] = json!(report.reflog_gaps);
         data["scanned"] = json!(report.scanned);
         data["diff"] = json!(report.diff);
         data["canary_files_not_checked"] = json!(report.canary_files_not_checked);
@@ -131,6 +133,9 @@ fn report_text(report: &ScanReport) -> String {
         if let Some(reason) = diff.not_checked {
             writeln!(text, "{label}: not checked: {reason}").expect("write to string");
         }
+    }
+    for (label, reason) in &report.reflog_gaps {
+        writeln!(text, "{label}: push history gap ({reason})").expect("write to string");
     }
     for (canary, reason) in &report.canary_files_not_checked {
         writeln!(text, "Canary {canary}: not checked: {reason}").expect("write to string");

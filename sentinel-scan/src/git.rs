@@ -474,6 +474,7 @@ pub struct Cursor {
 pub struct Log {
     pub cursor: Cursor,
     pub pushes: Vec<u64>,
+    pub gap: bool,
 }
 
 fn read_log(mut file: File, prior: Option<&Cursor>, first_scan: bool) -> io::Result<Log> {
@@ -489,12 +490,16 @@ fn read_log(mut file: File, prior: Option<&Cursor>, first_scan: bool) -> io::Res
     let mut continuing = prior.is_none_or(|old| old.offset == 0);
     for bytes in tail.split_inclusive(|&ch| ch == b'\n') {
         offset += bytes.len() as u64;
-        if !bytes.ends_with(b"\n") || (start != 0 && offset == start + bytes.len() as u64) {
+        if !bytes.ends_with(b"\n") {
+            continue;
+        }
+        let anchor = digest(bytes);
+        let previous = prior.is_some_and(|old| old.offset == offset && old.anchor == anchor);
+        // A matching saved record also proves that the tail started on its boundary.
+        if start != 0 && offset == start + bytes.len() as u64 && !previous {
             continue;
         }
         line = line.saturating_add(1);
-        let anchor = digest(bytes);
-        let previous = prior.is_some_and(|old| old.offset == offset && old.anchor == anchor);
         if previous {
             line = prior.expect("matching cursor").line;
         }
@@ -512,5 +517,14 @@ fn read_log(mut file: File, prior: Option<&Cursor>, first_scan: bool) -> io::Res
             anchor,
         };
     }
-    Ok(Log { cursor, pushes })
+    let gap = !continuing;
+    if gap && cursor.offset == 0 {
+        // Retain the old position until a complete record is available.
+        cursor = prior.cloned().unwrap_or_default();
+    }
+    Ok(Log {
+        cursor,
+        pushes,
+        gap,
+    })
 }

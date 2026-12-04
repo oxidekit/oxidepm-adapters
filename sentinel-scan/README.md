@@ -37,6 +37,11 @@ configuration clears the corresponding items. A new tracking reflog entry whose
 message starts with update by push raises an item. Resolve it after checking
 the push.
 
+If the saved reflog record falls outside the bounded tail or has been replaced,
+scan-now and status report a push history gap. The scanner resumes from the
+most recent complete record after saving the new position. The gap stays
+visible on later passes while the tail has no complete record.
+
     oxidepm sentinel-scan scan-now
     oxidepm sentinel-scan items
     oxidepm sentinel-scan sent

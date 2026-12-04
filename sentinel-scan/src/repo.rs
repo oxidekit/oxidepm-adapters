@@ -24,11 +24,13 @@ const ADDED: &str = "repo_remote_added";
 const CHANGED: &str = "repo_remote_changed";
 const REMOVED: &str = "repo_remote_removed";
 const PUSH: &str = "repo_push";
+const REFLOG_GAP: &str = "saved reflog position unavailable";
 
 #[derive(Debug, Default, Serialize)]
 pub struct ScanReport {
     pub scanned: usize,
     pub refused: Vec<String>,
+    pub reflog_gaps: BTreeMap<String, &'static str>,
     pub diff: BTreeMap<String, diffscan::Report>,
     pub canary_files_not_checked: BTreeMap<String, &'static str>,
 }
@@ -179,11 +181,14 @@ impl<O: Opener> Scanner<O> {
 
             let result = self.read_root(root, &metadata, stopping);
             check_running(stopping)?;
-            let Ok((baseline, observations)) = result else {
+            let Ok((baseline, observations, reflog_gap)) = result else {
                 report.refused.push(root.label.clone());
                 continue;
             };
             report.scanned += 1;
+            if reflog_gap {
+                report.reflog_gaps.insert(root.label.clone(), REFLOG_GAP);
+            }
             checked.insert(root.label.clone());
             baselines.insert(root.label.clone(), baseline);
             changes.extend(observations);
@@ -224,10 +229,11 @@ impl<O: Opener> Scanner<O> {
             }
         })?;
         // Keep the old cursors if publishing the observations failed.
-        atomic_write(&self.state, ".repos.json.tmp", STATE, &document)?;
-        self.baselines = baselines;
         atomic_write(&self.state, ".scanned.json.tmp", SCANNED, &scanned_document)?;
         self.scanned = scanned;
+        // Publish the reflog positions after the other scan state has been saved.
+        atomic_write(&self.state, ".repos.json.tmp", STATE, &document)?;
+        self.baselines = baselines;
         Ok(report)
     }
 
@@ -249,7 +255,7 @@ impl<O: Opener> Scanner<O> {
         root: &Root<O>,
         metadata: &Metadata<'_, O>,
         stopping: &AtomicBool,
-    ) -> io::Result<(Baseline, BTreeMap<Key, Sample>)> {
+    ) -> io::Result<(Baseline, BTreeMap<Key, Sample>, bool)> {
         let identity = metadata.identity();
         let previous = self
             .baselines
@@ -273,6 +279,7 @@ impl<O: Opener> Scanner<O> {
             remote.label = labels[name].clone();
         }
         let mut cursors = BTreeMap::new();
+        let mut reflog_gap = false;
         let mut observations = BTreeMap::new();
         for path in logs {
             check_running(stopping)?;
@@ -281,6 +288,7 @@ impl<O: Opener> Scanner<O> {
             let Some(log) = metadata.log(&path, prior, previous.is_none())? else {
                 continue;
             };
+            reflog_gap |= log.gap;
             cursors.insert(id, log.cursor);
             if let Ok(relative) = path.strip_prefix("logs/refs/remotes") {
                 if let Some(name) = remote_name(relative, remotes.keys()) {
@@ -346,6 +354,7 @@ impl<O: Opener> Scanner<O> {
                 logs: cursors,
             },
             observations,
+            reflog_gap,
         ))
     }
 }
