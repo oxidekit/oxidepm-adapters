@@ -183,6 +183,7 @@ pub(crate) fn run_row_with_stop(
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::symlink;
     use std::process::Command;
 
@@ -219,6 +220,54 @@ mod tests {
         }
     }
 
+    fn fixture_output<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        // A concurrent fork can briefly retain an inherited write descriptor.
+        let mut result = run();
+        for _ in 0..20 {
+            match &result {
+                Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    result = run();
+                }
+                _ => break,
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn fixture_execution_retries_only_busy_errors() {
+        let mut attempts = 0;
+        fixture_output(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::from_raw_os_error(libc::ETXTBSY))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let error = fixture_output(|| {
+            attempts += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(libc::ENOENT))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(attempts, 1);
+
+        let mut attempts = 0;
+        let error = fixture_output(|| {
+            attempts += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(libc::ETXTBSY))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ETXTBSY));
+        assert_eq!(attempts, 21);
+    }
+
     #[test]
     fn system_programs_keep_the_invoked_name_for_dispatch() {
         let root = tempfile::tempdir().unwrap();
@@ -226,8 +275,19 @@ mod tests {
         let target = root.path().join("usr/libexec/multicall");
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir(target.parent().unwrap()).unwrap();
-        fs::write(&target, "#!/bin/sh\nprintf '%s\\n' \"${0##*/}\"\n").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let staged = target.with_extension("new");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .unwrap();
+        file.write_all(b"#!/bin/sh\nprintf '%s\\n' \"${0##*/}\"\n")
+            .unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        fs::rename(staged, &target).unwrap();
         let alias = bin.join("fixture");
         symlink("../libexec/multicall", &alias).unwrap();
 
@@ -238,7 +298,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(program, alias);
-        let output = Command::new(program).output().unwrap();
+        let output = fixture_output(|| Command::new(&program).output()).unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"fixture\n");
     }
