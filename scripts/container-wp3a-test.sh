@@ -124,7 +124,8 @@ cargo_container() {
         --mount "type=bind,src=$target,dst=/targets/adapters" \
         --mount "type=bind,src=$core_target,dst=/targets/core" \
         --mount "type=bind,src=$scratch,dst=/scratch" \
-        --env HOME=/scratch --env TMPDIR=/scratch/tmp --env CARGO_HOME=/scratch/cargo \
+        --mount "type=bind,src=$work/$arch-work,dst=/proof-work" \
+        --env HOME=/proof-work/home --env TMPDIR=/proof-work/tmp --env CARGO_HOME=/scratch/cargo \
         --env "CARGO_NET_OFFLINE=$offline" --env CARGO_BUILD_JOBS=8 --env CARGO_INCREMENTAL=0 \
         --entrypoint bash "$image" -euc '
             if [ -f /sources/cargo/config.toml ]; then
@@ -179,7 +180,7 @@ run_browser() {
 run_arch() {
     local arch=$1 platform=$2 rc=0 toolchain_image=$3
     scratch="$context/$arch"
-    mkdir -p "$scratch"/{bin,cargo,tmp,state} "$scratch/browser-home" || return
+    mkdir -p "$scratch"/{bin,cargo} "$work/$arch-work"/{home,tmp,state} || return
     image=$toolchain_image
     printf 'Building release binaries for %s\n' "$arch"
     if ! compile_arch "$arch" > "$work/$arch-build.log" 2>&1; then
@@ -192,7 +193,7 @@ run_arch() {
     fi
     run_container 600 scenarios "$platform" none \
         --mount "type=bind,src=$scratch/bin,dst=/proof-bin,readonly" \
-        --mount "type=bind,src=$scratch/state,dst=/proof-work" \
+        --mount "type=bind,src=$work/$arch-work/state,dst=/proof-work" \
         "$image" "$arch" > "$work/$arch.log" 2>&1 || rc=$?
     if [[ $rc == 0 ]]; then
         run_browser "$arch" "$platform" > "$work/$arch-browser.log" 2>&1 || rc=$?

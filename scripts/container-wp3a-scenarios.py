@@ -277,6 +277,7 @@ sentinel_apps = ["worker"]
         script = write(f.project / "worker.sh", "exit 1\n")
         app = f.start_app("worker", "exec /bin/sh worker.sh", {"sentinel": {}}, crash=True)
         wait_for("worker to exhaust crash restarts", lambda: f.app(app)["state"] == "errored")
+        wait_for("the crash feed", lambda: (read_json(feed_path) or {}).get("unresolved") == 1)
         wait_for("the crash notification", lambda: hook.messages)
         feed = read_json(feed_path)
         records = f.adapter("sentinel", "sent")
@@ -641,6 +642,7 @@ def controls(f):
 def container_main(arch):
     os.umask(0o077)
     expect(os.getuid() != 0, "the scenarios must run as an unprivileged user")
+    expect(os.uname().machine == arch, "the container reported the wrong architecture")
     with TemporaryDirectory(prefix="sandbox.", dir="/proof-work") as root, Fixture(Path(root)) as f:
         f.start_daemon()
         sandbox = f.cli("status", "--daemon")["sandbox"]
