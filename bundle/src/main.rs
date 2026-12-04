@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use oxidepm_adapter_bundle::{build, Input, Options};
 
 const USAGE: &str = "usage: oxidepm-adapter-bundle --out DIR --target TRIPLE --url-base https://... --sequence N [--valid-days 90] ADAPTER_DIR:EXECUTABLE...";
+const MIN_VALID_DAYS: i64 = 1;
+const MAX_VALID_DAYS: i64 = 3650;
 
 fn main() {
     if let Err(why) = run(std::env::args().skip(1)) {
@@ -40,7 +42,13 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--valid-days" => {
                 days = value("--valid-days")?
                     .parse::<i64>()
-                    .map_err(|e| format!("--valid-days: {e}"))?
+                    .ok()
+                    .filter(|days| (MIN_VALID_DAYS..=MAX_VALID_DAYS).contains(days))
+                    .ok_or_else(|| {
+                        format!(
+                            "--valid-days must be an integer from {MIN_VALID_DAYS} to {MAX_VALID_DAYS}"
+                        )
+                    })?;
             }
             "-h" | "--help" => {
                 println!("{USAGE}");

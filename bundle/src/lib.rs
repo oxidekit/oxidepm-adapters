@@ -163,6 +163,10 @@ pub fn build(out: &Path, inputs: &[Input], opts: &Options) -> Result<Built, Stri
     if inputs.is_empty() {
         return Err("no adapter given".to_string());
     }
+    let expires = opts
+        .generated
+        .checked_add_signed(opts.valid_for)
+        .ok_or("the index expiry is outside the supported date range")?;
     let name = out
         .file_name()
         .ok_or_else(|| format!("{} must name a bundle directory", out.display()))?;
@@ -250,7 +254,7 @@ pub fn build(out: &Path, inputs: &[Input], opts: &Options) -> Result<Built, Stri
         "schema": 1,
         "sequence": opts.sequence,
         "generated": opts.generated.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        "expires": (opts.generated + opts.valid_for).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "expires": expires.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "revoked": [],
         "adapters": adapters.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
     });
