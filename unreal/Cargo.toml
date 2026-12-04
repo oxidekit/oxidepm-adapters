@@ -11,6 +11,7 @@ name = "oxidepm-unreal"
 path = "src/main.rs"
 
 [dependencies]
+oxidepm-adapter-runs = { path = "../runs" }
 oxidepm-adapter-sdk = { path = "../sdk" }
 oxidepm-adapter-runs-kit = { path = "../runs-kit" }
 oxidepm-adapter-proto = { workspace = true }

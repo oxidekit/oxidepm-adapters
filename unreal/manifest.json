@@ -34,6 +34,16 @@
         "dry_run": true,
         "max_runtime_secs": 3600,
         "args_summary": "build [OPTIONS] | validate ARCHIVE_DIR [OPTIONS] | verify ARCHIVE_DIR | status ID | recover | retain"
+      },
+      {
+        "name": "unreal-fixture",
+        "summary": "Run Unreal fixtures and check their proof markers.",
+        "tier": "caution",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 3600,
+        "args_summary": "run SPEC"
       }
     ]
   },

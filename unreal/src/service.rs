@@ -17,11 +17,17 @@ use crate::flags::Kind;
 use crate::gate::{self, FailKind, GateOpts, GatedResult};
 use crate::run::{self, Request};
 use crate::runtime::Unreal;
-use crate::{package, retention};
+use crate::{fixtures, package, retention};
 
 pub struct Adapter {
     state: PathBuf,
     host: Host,
+}
+
+enum Verb {
+    Unreal,
+    Package,
+    Fixture,
 }
 
 impl Adapter {
@@ -239,29 +245,37 @@ impl Service for Adapter {
     }
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
-        let package = call.verb == "unreal-package";
+        let verb = match call.verb.as_str() {
+            "unreal" => Verb::Unreal,
+            "unreal-package" => Verb::Package,
+            "unreal-fixture" => Verb::Fixture,
+            _ => return fail(&out, 2, format!("unknown verb {:?}", call.verb)),
+        };
+        let heartbeat_verb = match verb {
+            Verb::Unreal => None,
+            Verb::Package => Some("unreal-package"),
+            Verb::Fixture => Some("unreal-fixture"),
+        };
         let progress = out.clone();
-        let mut blocking = tokio::task::spawn_blocking(move || {
-            if package {
-                match call.argv.as_slice() {
-                    [verb, args @ ..] if verb == "retain" => {
-                        retention::invoke(args, &call, &self.state, &self.host, &out, &STOPPING)
-                    }
-                    _ => package::invoke(&call, &self.state, &out, &STOPPING),
+        let mut blocking = tokio::task::spawn_blocking(move || match verb {
+            Verb::Unreal => invoke_blocking(call, &self.state, &out),
+            Verb::Package => match call.argv.as_slice() {
+                [verb, args @ ..] if verb == "retain" => {
+                    retention::invoke(args, &call, &self.state, &self.host, &out, &STOPPING)
                 }
-            } else {
-                invoke_blocking(call, &self.state, &out)
-            }
+                _ => package::invoke(&call, &self.state, &out, &STOPPING),
+            },
+            Verb::Fixture => fixtures::invoke(&call, &out),
         });
-        let result = if package {
-            // A quiet UAT phase still has to keep the daemon's relay open.
+        let result = if let Some(name) = heartbeat_verb {
+            // Quiet package phases and fixtures still have to keep the daemon's relay open.
             let interval = Duration::from_secs(30);
             let mut heartbeat =
                 tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
             loop {
                 tokio::select! {
                     result = &mut blocking => break result,
-                    _ = heartbeat.tick() => progress.stderr("unreal-package: still working\n"),
+                    _ = heartbeat.tick() => progress.stderr(format!("{name}: still working\n")),
                 }
             }
         } else {
