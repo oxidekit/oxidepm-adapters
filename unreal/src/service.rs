@@ -91,6 +91,7 @@ fn parse(call: &InvokeParams, state: &Path) -> Result<(Request, GateOpts), Strin
         engine_version: None,
         extra: Vec::new(),
         dry_run: call.dry_run,
+        project_run: None,
     };
     let mut gate = GateOpts::default();
     while let Some(arg) = args.next() {
@@ -265,7 +266,7 @@ impl Service for Adapter {
                 }
                 _ => package::invoke(&call, &self.state, &out, &STOPPING),
             },
-            Verb::Fixture => fixtures::invoke(&call, &out),
+            Verb::Fixture => fixtures::invoke(&call, &self.state, &out, &STOPPING),
         });
         let result = if let Some(name) = heartbeat_verb {
             // Quiet package phases and fixtures still have to keep the daemon's relay open.

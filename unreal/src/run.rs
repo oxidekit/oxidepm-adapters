@@ -5,10 +5,11 @@
 //! a home and a temporary directory under the work directory, and no input. Everything it prints
 //! goes to a log in the work directory.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_unreal::parse::Parser;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::flags::{flags_for, Kind, Values};
 use crate::result::{RunResult, Scan};
@@ -44,6 +46,42 @@ pub struct Request {
     pub engine_version: Option<String>,
     pub extra: Vec<String>,
     pub dry_run: bool,
+    pub project_run: Option<ProjectRun>,
+}
+
+/// Additional settings for runs planned from a project-owned spec.
+#[derive(Debug, Clone)]
+pub struct ProjectRun {
+    pub dir: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub deadline: Option<Instant>,
+}
+
+impl Request {
+    pub fn project_run(kind: Kind, cwd: &Path, state: &Path, work: PathBuf) -> Self {
+        Self {
+            kind,
+            cwd: cwd.into(),
+            state: state.into(),
+            engine: None,
+            exe: None,
+            project: None,
+            work,
+            timeout: Duration::ZERO,
+            target: None,
+            platform: "Linux".into(),
+            config: "Development".into(),
+            commandlet: None,
+            engine_version: None,
+            extra: Vec::new(),
+            dry_run: true,
+            project_run: Some(ProjectRun {
+                dir: cwd.into(),
+                env: BTreeMap::new(),
+                deadline: None,
+            }),
+        }
+    }
 }
 
 /// A request that cannot be run, and why.
@@ -85,6 +123,21 @@ pub(crate) fn check_executable(path: &Path, what: &str) -> Result<(), Refused> {
     }
 }
 
+pub(crate) fn canonical_inside(cwd: &Path, path: &Path, what: &str) -> Result<PathBuf, Refused> {
+    let path = inside(cwd, path, what)?;
+    let real = path
+        .canonicalize()
+        .map_err(|e| Refused(format!("{what} {}: {e}", path.display())))?;
+    if !real.starts_with(cwd) {
+        return refuse(format!(
+            "{what} {} leads outside {}",
+            path.display(),
+            cwd.display()
+        ));
+    }
+    Ok(real)
+}
+
 /// The version in the engine's own `Build.version`, as `major.minor.patch`.
 pub fn read_engine_version(engine: &Path) -> Option<String> {
     let text = fs::read_to_string(engine.join("Engine/Build/Build.version")).ok()?;
@@ -112,6 +165,7 @@ pub fn engine_program(engine: &Path, kind: Kind) -> Option<PathBuf> {
 #[derive(Debug)]
 struct Prepared {
     program: PathBuf,
+    dir: PathBuf,
     args: Vec<String>,
     engine_version: Option<String>,
     warnings: Vec<String>,
@@ -123,6 +177,23 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
         .cwd
         .canonicalize()
         .map_err(|e| Refused(format!("project directory: {e}")))?;
+    let strict = req.project_run.is_some();
+    let confined = |path: &Path, what: &str| {
+        if strict {
+            canonical_inside(&cwd, path, what)
+        } else {
+            inside(&cwd, path, what)
+        }
+    };
+    let dir = if let Some(project_run) = &req.project_run {
+        let path = canonical_inside(&cwd, &project_run.dir, "run directory")?;
+        if !path.is_dir() {
+            return refuse("the run directory must be a directory");
+        }
+        path
+    } else {
+        req.cwd.clone()
+    };
     let work = inside(&cwd, &req.work, "work directory")?;
     let logs = work.join("logs");
     // A symbolic link on the way could lead outside the project: look before creating anything.
@@ -145,6 +216,11 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
         if !real.starts_with(&cwd) {
             return refuse("the work directory leads outside the project directory");
         }
+        if strict {
+            for path in [&logs, &work.join("home"), &work.join("tmp")] {
+                canonical_inside(&cwd, path, "work directory")?;
+            }
+        }
     }
     let log = logs.join(format!("{}-{stamp}.log", req.kind.name()));
     let engine_log = logs.join(format!("{}-{stamp}-engine.log", req.kind.name()));
@@ -154,7 +230,7 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
             let Some(exe) = &req.exe else {
                 return refuse("game needs --exe, the packaged game's executable");
             };
-            let exe = inside(&cwd, exe, "executable")?;
+            let exe = confined(exe, "executable")?;
             check_executable(&exe, "the packaged game")?;
             (exe, req.engine_version.clone())
         }
@@ -168,16 +244,28 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
             if !engine.is_absolute() {
                 return refuse("--engine must be an absolute path");
             }
-            let program = engine_program(engine, kind).expect("engine kinds have a program");
+            let engine = if strict {
+                engine
+                    .canonicalize()
+                    .map_err(|e| Refused(format!("engine directory: {e}")))?
+            } else {
+                engine.clone()
+            };
+            let program = engine_program(&engine, kind).expect("engine kinds have a program");
+            let program = if strict {
+                canonical_inside(&engine, &program, "engine program")?
+            } else {
+                program
+            };
             check_executable(&program, "the engine program")?;
-            let version = read_engine_version(engine).or_else(|| req.engine_version.clone());
+            let version = read_engine_version(&engine).or_else(|| req.engine_version.clone());
             (program, version)
         }
     };
 
     let project = match (&req.project, req.kind) {
         (Some(p), _) => {
-            let p = inside(&cwd, p, "project")?;
+            let p = confined(p, "project")?;
             if p.extension().and_then(|e| e.to_str()) != Some("uproject") {
                 return refuse(format!("{} is not a .uproject file", p.display()));
             }
@@ -227,6 +315,7 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
     args.extend(req.extra.iter().cloned());
     Ok(Prepared {
         program,
+        dir,
         args,
         engine_version,
         warnings: flags.warning.into_iter().collect(),
@@ -254,11 +343,14 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
     let prepared = prepare(req, &stamp)?;
     let mut argv = vec![prepared.program.display().to_string()];
     argv.extend(prepared.args.iter().cloned());
-    let base = RunResult {
+    let mut base = RunResult {
         ok: true,
         exit_code: None,
+        signal: None,
         wall_s: 0.0,
         log: prepared.log.display().to_string(),
+        log_complete: false,
+        log_sha256: None,
         key_lines: Vec::new(),
         parsed: Default::default(),
         engine_version: prepared.engine_version.clone(),
@@ -270,6 +362,16 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
         warnings: prepared.warnings.clone(),
     };
     if req.dry_run {
+        return Ok(base);
+    }
+
+    let call_deadline = req
+        .project_run
+        .as_ref()
+        .and_then(|options| options.deadline);
+    if call_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        base.ok = false;
+        base.timed_out = true;
         return Ok(base);
     }
 
@@ -285,7 +387,7 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
     let mut command = Command::new(&prepared.program);
     command
         .args(&prepared.args)
-        .current_dir(&req.cwd)
+        .current_dir(&prepared.dir)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", work.join("home"))
@@ -296,6 +398,9 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
         .stdout(writer)
         .stderr(writer2)
         .process_group(0);
+    if let Some(project_run) = &req.project_run {
+        command.envs(&project_run.env);
+    }
     let started = Instant::now();
     let mut child = command
         .spawn()
@@ -308,30 +413,63 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
         let _ = child.wait();
         Refused(format!("log {}: {e}", prepared.log.display()))
     })?;
+    let project_run = req.project_run.is_some();
     let reader_thread = std::thread::spawn(move || {
         let mut scan = Scan::default();
         let mut parser = Parser::default();
         let mut written = 0u64;
         let mut reader = BufReader::new(reader);
         let mut buf = Vec::new();
+        let mut complete = true;
+        let mut digest = project_run.then(Sha256::new);
         loop {
             buf.clear();
             match reader.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
                 Ok(n) => {
-                    if written < LOG_CAP_BYTES {
-                        let _ = log.write_all(&buf);
-                        written += n as u64;
+                    let saved = if project_run {
+                        n.min(LOG_CAP_BYTES.saturating_sub(written) as usize)
+                    } else if written < LOG_CAP_BYTES {
+                        n
+                    } else {
+                        0
+                    };
+                    if saved != n {
+                        complete = false;
+                    }
+                    if saved != 0 {
+                        match log.write_all(&buf[..saved]) {
+                            Ok(()) => {
+                                if let Some(digest) = &mut digest {
+                                    digest.update(&buf[..saved]);
+                                }
+                            }
+                            Err(_) => {
+                                complete = false;
+                                digest = None;
+                            }
+                        }
+                        written += saved as u64;
                     }
                     parser.line_bytes(&buf);
                     scan.line(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']));
                 }
             }
         }
-        (scan, parser.finish())
+        (
+            scan,
+            parser.finish(),
+            complete,
+            digest.map(|digest| format!("{:x}", digest.finalize())),
+        )
     });
 
-    let deadline = started + req.timeout;
+    let deadline =
+        call_deadline.map_or(started + req.timeout, |end| end.min(started + req.timeout));
     let mut timed_out = false;
     let mut stopped = false;
     let status = loop {
@@ -357,17 +495,20 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
     // Whatever the program left behind in its group goes with it, and closes the pipe.
     kill_group(pid);
     let wall_s = started.elapsed().as_secs_f64();
-    let (scan, parsed) = reader_thread.join().unwrap_or_default();
+    let (scan, parsed, log_complete, log_sha256) = reader_thread.join().unwrap_or_default();
 
     let exit_code = status.and_then(|s| s.code());
     let mut result = base;
     result.ok = !timed_out && !stopped && exit_code == Some(0);
     result.exit_code = exit_code;
+    result.signal = status.and_then(|s| s.signal());
     result.wall_s = (wall_s * 1000.0).round() / 1000.0;
     result.timed_out = timed_out;
     result.stopped = stopped;
     result.key_lines = scan.key_lines;
     result.parsed = parsed;
+    result.log_complete = log_complete;
+    result.log_sha256 = log_sha256;
     if result.engine_version.is_none() {
         result.engine_version = scan.engine_version;
     }
@@ -470,6 +611,7 @@ mod tests {
                 engine_version: None,
                 extra: Vec::new(),
                 dry_run: false,
+                project_run: None,
             }
         }
 

@@ -16,9 +16,15 @@ pub struct RunResult {
     pub ok: bool,
     /// `None` when the program was stopped (time limit) or ended by a signal.
     pub exit_code: Option<i32>,
+    #[serde(skip)]
+    pub signal: Option<i32>,
     pub wall_s: f64,
     /// The log of the run (everything the program printed).
     pub log: String,
+    #[serde(skip)]
+    pub log_complete: bool,
+    #[serde(skip)]
+    pub log_sha256: Option<String>,
     pub key_lines: Vec<String>,
     pub parsed: LogReport,
     /// `major.minor.patch` as the engine's own version file says, or the version the packaged
@@ -132,8 +138,11 @@ mod tests {
         let result = RunResult {
             ok: true,
             exit_code: Some(0),
+            signal: None,
             wall_s: 1.5,
             log: "/w/logs/a.log".into(),
+            log_complete: true,
+            log_sha256: None,
             key_lines: vec!["Result: Succeeded".into()],
             parsed: LogReport::default(),
             engine_version: Some("5.5.0".into()),

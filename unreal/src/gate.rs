@@ -552,6 +552,7 @@ mod tests {
             engine_version: Some("5.5".into()),
             extra: Vec::new(),
             dry_run: false,
+            project_run: None,
         }
     }
 

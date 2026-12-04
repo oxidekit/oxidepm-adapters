@@ -889,6 +889,7 @@ impl Runner<'_> {
             engine_version: recipe.engine_version.clone(),
             extra,
             dry_run,
+            project_run: None,
         }
     }
 }

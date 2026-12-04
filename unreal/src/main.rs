@@ -14,6 +14,7 @@ mod retention;
 mod run;
 mod runtime;
 mod service;
+mod spec;
 mod swap;
 mod validate;
 
