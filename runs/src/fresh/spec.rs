@@ -75,11 +75,7 @@ impl Spec {
         let mut names = BTreeSet::new();
         let mut steps = Vec::new();
         for raw in raw.steps {
-            if raw.id.len() > 32
-                || !valid_campaign(&raw.id)
-                || matches!(raw.id.as_str(), "clone" | "status" | "scan" | "cleanup")
-                || !names.insert(raw.id.clone())
-            {
+            if raw.id.len() > 32 || !valid_campaign(&raw.id) || !names.insert(raw.id.clone()) {
                 return Err(usage("step ids must be unique, plain names"));
             }
             steps.push(raw.compile(&cwd)?);

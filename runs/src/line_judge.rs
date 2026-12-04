@@ -81,6 +81,12 @@ pub enum FailureCode {
     ProofOrderMismatch,
     ProofLogMissing,
     ProofLogIncomplete,
+    CloneFailed,
+    TreeMismatch,
+    DirtyAfterSmoke,
+    ScanHits,
+    CheckFailed,
+    CleanupFailed,
 }
 
 impl FailureCode {
@@ -98,6 +104,12 @@ impl FailureCode {
             Self::ProofOrderMismatch => "proof_order_mismatch",
             Self::ProofLogMissing => "proof_log_missing",
             Self::ProofLogIncomplete => "proof_log_incomplete",
+            Self::CloneFailed => "clone_failed",
+            Self::TreeMismatch => "tree_mismatch",
+            Self::DirtyAfterSmoke => "dirty_after_smoke",
+            Self::ScanHits => "scan_hits",
+            Self::CheckFailed => "check_failed",
+            Self::CleanupFailed => "cleanup_failed",
         }
     }
 }

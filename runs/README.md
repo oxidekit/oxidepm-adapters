@@ -30,13 +30,15 @@ commands build on.
 | `oxidepm runs-flaky history NAME [--last N]` | List recent test scans. |
 | `oxidepm runs-timing pair SPEC [--rounds N]` | Compare baseline and candidate timing. |
 | `oxidepm runs-timing show NAME` | Read the last comparison. |
+| `oxidepm runs-fresh clone SPEC [--commit SHA] [--keep]` | Clone a local repository and check a detached commit. |
 | `oxidepm runs-proof run SPEC` | Run commands and check their log markers. |
 | `oxidepm runs-proof show RUN_ID` | Read the saved verdict and proof level. |
 | `oxidepm runs-proof ack RUN_ID [--note TEXT] [--approval ID]` | Request or record a human acknowledgement. |
 
 The global `--dry-run` flag shows what `noop`, `runs-exec`, `runs-campaign`,
 `runs-soak watch`, a write command in `runs-flaky`, `runs-timing pair` or
-`runs-proof run` would do. The preview starts no program, takes no lock and
+`runs-proof run` or `runs-fresh clone` would do. The preview starts no program,
+takes no lock and
 writes no record. Use `--json` for
 the full result.
 
@@ -446,6 +448,49 @@ end of a run makes the verdict `inconclusive`. Heavy background work can
 distort durations. The result identifies the run and peak load so you can
 repeat the comparison when the host is quieter. `max_load` defaults to half
 the available CPU count. CPU pressure data is optional.
+
+## Fresh-clone gate
+
+`oxidepm --dry-run runs-fresh clone SPEC` previews a local clone and its
+steps. `oxidepm runs-fresh clone SPEC` runs the gate and writes a
+checksummed summary with the source commit and tree.
+
+```toml
+name = "smoke"
+source = "../local-repository"
+scan_list = "release-patterns.txt"
+
+[[steps]]
+id = "build"
+argv = ["sh", "-c", "make smoke && echo 'SMOKE OK'"]
+timeout_secs = 120
+pass_line = "^SMOKE OK$"
+forbid = ["^ERROR"]
+```
+
+The spec and optional scan list must be in the invocation directory. Supply
+a local working tree as `source`. To check a remote revision, clone or update
+it outside Runs first. The adapter has no network access. By default the gate
+checks the source's HEAD. A `commit` in the spec or a `--commit SHA` argument
+selects another commit already present in the source.
+
+The gate checks out the exact commit in a private directory with hooks and
+templates disabled, and removes the clone's origin before running the steps.
+Steps run in order with a clean environment and a timeout. Each step must
+print its `pass_line` and can declare `forbid` patterns, a relative `dir` in
+the clone and `env` values. The first failing step stops execution. A pass
+requires that HEAD and its tree still match the selected source and that
+Git reports a clean worktree, including untracked files.
+
+The optional scan list accepts up to 200 regular expressions, one per line.
+Blank lines and lines beginning with `#` are skipped. The scan checks tracked
+regular text files up to 1 MiB and reports up to 100 `file:line:pattern-index`
+findings. A match fails the gate. The scan reports locations and leaves the
+files intact.
+
+Runs removes its private work directory after the gate finishes. Use
+`--keep` to retain it and print its path. Later live invocations clean up
+abandoned run directories older than one hour.
 
 ## Proof runs
 

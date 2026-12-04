@@ -36,7 +36,8 @@
           "enum": [
             null, "no_pass_line_declared", "pass_line_missing", "forbidden_line",
             "nonzero_exit", "signaled", "capped", "aborted", "protected_path_changed",
-            "proof_count_mismatch", "proof_order_mismatch", "proof_log_missing", "proof_log_incomplete"
+            "proof_count_mismatch", "proof_order_mismatch", "proof_log_missing", "proof_log_incomplete",
+            "clone_failed", "tree_mismatch", "dirty_after_smoke", "scan_hits", "check_failed", "cleanup_failed"
           ]
         },
         "text": { "type": "string", "maxLength": 200 },

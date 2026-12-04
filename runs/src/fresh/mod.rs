@@ -1,5 +1,8 @@
 //! Check a local repository in a private fresh clone.
 
+mod git;
+mod local;
+mod scan;
 mod spec;
 
 use std::io;
@@ -14,7 +17,7 @@ use spec::Spec;
 
 const USAGE: &str = "usage: runs-fresh clone SPEC [--commit SHA] [--keep]";
 
-pub(crate) fn invoke(_state: &Path, call: &InvokeParams) -> io::Result<Reply> {
+pub(crate) fn invoke(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     let [sub, path, args @ ..] = call.argv.as_slice() else {
         return Err(usage(USAGE));
     };
@@ -43,7 +46,7 @@ pub(crate) fn invoke(_state: &Path, call: &InvokeParams) -> io::Result<Reply> {
         ));
     }
     if !call.dry_run {
-        return Err(usage("fresh clone execution is unavailable"));
+        return local::run(state, cwd, spec, &git, keep);
     }
     let steps: Vec<_> = spec.steps.iter().map(|step| {
         json!({"id": step.judge.id, "program": step.argv[0], "dir": step.dir, "timeout_secs": step.timeout_secs})
