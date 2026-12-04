@@ -51,6 +51,7 @@ fn dispatch(state: &Path, call: &InvokeParams, host: Option<&Host>) -> io::Resul
         "runs-campaign" => crate::campaign::invoke(state, call),
         "runs-flaky" => crate::flaky::invoke(state, call),
         "runs-soak" => crate::soak::invoke(state, call, host),
+        "runs-timing" => crate::timing::invoke(state, call),
         _ => Err(usage("unknown verb")),
     }
 }

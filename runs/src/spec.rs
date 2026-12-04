@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 
 use crate::caps::{Caps, MoneyCap};
 use crate::exec::{inside, Env};
@@ -89,14 +89,7 @@ impl Spec {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(invalid("the spec can have at most 64 KiB"));
-        }
-        let text = std::str::from_utf8(bytes).map_err(|_| invalid("the spec must be UTF-8"))?;
-        toml::from_str(text).map_err(|error| {
-            // Use the parser message without printing a source excerpt.
-            invalid(format!("invalid spec: {}", error.message()))
-        })
+        decode_spec(bytes)
     }
 
     pub fn parse(bytes: &[u8], cwd: &Path) -> io::Result<Self> {
@@ -139,18 +132,7 @@ impl Row {
                 return Err(self.invalid("area is not listed in the spec"));
             }
         }
-        if self.argv.is_empty()
-            || self.argv.len() > 64
-            || self.argv[0].is_empty()
-            || self
-                .argv
-                .iter()
-                .any(|arg| arg.len() > 4096 || arg.contains('\0'))
-        {
-            return Err(self.invalid(
-                "argv must have 1 to 64 arguments of at most 4096 bytes and a program name",
-            ));
-        }
+        validate_argv(&self.argv).map_err(|error| self.invalid(error))?;
         if !(1..=MAX_ROW_SECS).contains(&self.timeout_secs) {
             return Err(self.invalid("timeout_secs must be 1 to 3300 seconds"));
         }
@@ -161,16 +143,7 @@ impl Row {
     }
 
     pub fn work_dir(&self, cwd: &Path) -> io::Result<PathBuf> {
-        match self.dir.as_deref() {
-            None => Ok(cwd.to_path_buf()),
-            Some(dir) => {
-                let path = inside(dir, cwd).map_err(|e| self.invalid(format!("dir: {e}")))?;
-                if !path.is_dir() {
-                    return Err(self.invalid("dir must be a directory"));
-                }
-                Ok(path)
-            }
-        }
+        work_dir(self.dir.as_deref(), cwd).map_err(|error| self.invalid(error))
     }
 
     pub fn rules(&self) -> io::Result<line_judge::Row> {
@@ -192,6 +165,42 @@ impl Row {
         invalid(format!("row {}: {message}", self.id))
     }
 }
+
+pub(crate) fn decode_spec<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(invalid("the spec can have at most 64 KiB"));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("the spec must be UTF-8"))?;
+    toml::from_str(text).map_err(|error| {
+        // Use the parser message without printing a source excerpt.
+        invalid(format!("invalid spec: {}", error.message()))
+    })
+}
+
+pub(crate) fn validate_argv(argv: &[String]) -> Result<(), &'static str> {
+    if argv.is_empty()
+        || argv.len() > 64
+        || argv[0].is_empty()
+        || argv
+            .iter()
+            .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+    {
+        return Err("argv must have 1 to 64 arguments of at most 4096 bytes and a program name");
+    }
+    Ok(())
+}
+
+pub(crate) fn work_dir(dir: Option<&str>, cwd: &Path) -> Result<PathBuf, String> {
+    let Some(dir) = dir else {
+        return Ok(cwd.to_path_buf());
+    };
+    let path = inside(dir, cwd).map_err(|error| format!("dir: {error}"))?;
+    if !path.is_dir() {
+        return Err("dir must be a directory".into());
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

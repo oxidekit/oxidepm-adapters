@@ -12,6 +12,7 @@ pub mod skeleton;
 mod soak;
 pub mod spec;
 pub mod summary;
+pub mod timing;
 pub mod verbs;
 
 use std::sync::atomic::AtomicBool;
