@@ -19,7 +19,7 @@
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 30,
-        "args_summary": "status | items [ID] | sent | resolve ID | wrong ID | scan-now | stats | canary new NAME | canary list | canary remove NAME"
+        "args_summary": "status | items [ID] | sent | resolve ID | wrong ID | scan-now | stats | canary (new NAME, list, remove NAME)"
       }
     ]
   },
