@@ -140,6 +140,18 @@ their target directory is `OXIDEPM_CORE_TARGET_DIR`, by default the target direc
 checkout), package and import adapters from release-style bundles or by their pinned hashes,
 enable them, and drive them with the daemon's own lifecycle events. Every test uses a private home.
 
+### Watch and view container proof
+
+Run `scripts/container-wp3a-test.sh <private-work-directory> <cargo-target-directory>` on
+x86_64 Linux with Docker, Rust, Python 3 and Landlock ABI 9 or later. Check out OxidePM
+alongside this repository as `../oxidepm` and commit the source you want to test.
+The runner builds locked release binaries and tests the pinned adapter packages as an
+unprivileged user in fresh Debian containers with loopback networking. It checks crash
+notifications and recovery, login breaker isolation, keyring approval, redaction, dashboard
+authentication and process controls. It also runs the dashboard smoke test when Chromium
+can be installed, and tests aarch64 when QEMU is registered. The runner prints the path
+to `wp3a-results.json` with the revisions, sandbox capabilities and scenario outcomes.
+
 ## The notifier
 
 <details>
