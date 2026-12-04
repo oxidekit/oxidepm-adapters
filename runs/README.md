@@ -28,10 +28,13 @@ commands build on.
 | `oxidepm runs-flaky known list NAME` | List known failures and expiry dates. |
 | `oxidepm runs-flaky known remove NAME TEST` | Remove a known failure. |
 | `oxidepm runs-flaky history NAME [--last N]` | List recent test scans. |
+| `oxidepm runs-timing pair SPEC [--rounds N]` | Compare baseline and candidate timing. |
+| `oxidepm runs-timing show NAME` | Read the last comparison. |
 
 The global `--dry-run` flag shows what `noop`, `runs-exec`, `runs-campaign`,
-`runs-soak watch`, or a write command in `runs-flaky` would do. It starts nothing, takes no lock and writes no record. Use `--json`
-for the full result.
+`runs-soak watch`, a write command in `runs-flaky` or `runs-timing pair` would
+do. It starts nothing, takes no lock and writes no record. Use `--json` for
+the full result.
 
 A campaign name is lower-case letters, digits, `-` and `_`, up to 64
 characters. `--source` and `--tree` are labels the caller chooses (a commit id
@@ -377,6 +380,69 @@ with a run count, per-run timeout and total budget, then pass it and the
 runner to `flaky::scan`. The returned result includes the full per-test
 counts and verdicts.
 
+## Reading a timing verdict
+
+Run both commands from the same project with `oxidepm runs-timing pair
+compare.toml`. Runs alternates baseline and candidate and runs each command
+three times by default. The optional `--rounds N` overrides the spec's round
+count, from 1 to 20. `oxidepm --dry-run runs-timing pair compare.toml` checks
+the spec and shows the plan. `oxidepm runs-timing show NAME --json` reads the
+last completed comparison. The result and its per-run logs are in
+`timing/NAME/` under the private adapter state directory.
+
+```toml
+name = "build"
+rounds = 3
+timeout_secs = 120
+noise_pct = 5
+settle_secs = 1
+
+[baseline]
+argv = ["./baseline.sh"]
+ok_line = "^BUILD OK$"
+
+[candidate]
+argv = ["./candidate.sh"]
+ok_line = "^BUILD OK$"
+```
+
+Each arm follows the campaign rules for program lookup, working directory
+and environment. An `ok_line` is optional. When set, the bounded log judge
+requires a matching line on a successful exit. Each command has a timeout
+from 1 to 1500 seconds. `settle_secs` optionally pauses from 0 to 60 seconds
+between runs. The invocation has a 3500-second work budget.
+
+The comparison uses the median of each arm. The threshold is the largest of
+`noise_pct` (5% by default) and the two relative spreads. An arm's spread
+is its longest duration minus its shortest duration, divided by its median.
+
+| Verdict | Meaning | Exit code |
+| --- | --- | --- |
+| `noise` | The median difference is within the threshold or the timing ranges overlap. | 0 |
+| `real-faster` | The candidate exceeds the threshold for improvement and every candidate run is faster than every baseline run. | 0 |
+| `real-slower` | The candidate exceeds the threshold for regression and every candidate run is slower than every baseline run. | 1 |
+| `inconclusive` | The comparison could not finish, a run failed or timed out, or host measurements could not support a verdict under the configured limits. | 3 |
+
+For example, baseline times of 100, 101 and 102 ms have a median of 101 ms.
+Candidate times of 128, 130 and 132 ms have a median of 130 ms. Both spreads
+are below 5%, and the ranges are separate. The candidate is 28.7% slower,
+so the verdict is `real-slower`. For `noise`, check the ranges before
+repeating with more rounds. For `inconclusive`, check the reported reason
+and any failing run's log before repeating.
+
+Host load is unavailable inside the sandbox. The result reports
+`host_metrics: "unavailable"` with null load, memory, swap and CPU pressure
+fields. The timing comparison still uses the interleaved runs and spreads,
+and the verdict says `host load not measured`. Set `require_host_metrics =
+true` when the evidence must include host measurements. A missing required
+measurement then makes the comparison `inconclusive`.
+
+With a source that supplies host metrics, load above `max_load` at either
+end of a run makes the verdict `inconclusive`. Heavy background work can
+distort durations. The result identifies the run and peak load so you can
+repeat the comparison when the host is quieter. `max_load` defaults to half
+the available CPU count. CPU pressure data is optional.
+
 ## Grant
 
 `oxidepm adapter enable runs` asks for the following, and nothing else:
@@ -387,7 +453,7 @@ counts and verdicts.
 | network | none | the sandbox must enforce this |
 | fs read | any | the program and its tools need the system files |
 | fs write | the adapter state directory and the directory the command was started in | the record, the logs and the program's own work |
-| spawn | any program | commands run by `runs-exec`, campaigns and local soak probes |
+| spawn | any program | commands run by `runs-exec`, campaigns, local soak probes and timing pairs |
 | environment | none passed | the adapter starts with the daemon's plain environment |
 
 `runs-exec` and `runs-campaign` are dangerous verbs because their programs can

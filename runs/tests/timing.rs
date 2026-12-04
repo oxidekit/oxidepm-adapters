@@ -371,3 +371,29 @@ mod library {
         );
     }
 }
+
+#[test]
+fn stores_and_shows_the_latest_private_result() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new();
+    project
+        .call(&["pair", "pair.toml", "--rounds", "1"], false)
+        .unwrap();
+    let reply = project.call(&["pair", "pair.toml"], false).unwrap();
+    let path = project.state.join("timing/build/last.json");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let returned: serde_json::Value =
+        serde_json::from_slice(&serde_json::to_vec(&reply.data).unwrap()).unwrap();
+    assert_eq!(returned, saved);
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let shown = project.call(&["show", "build"], false).unwrap();
+    let stored: oxidepm_adapter_runs::timing::PairResult = serde_json::from_value(saved).unwrap();
+    assert_eq!(shown.data, serde_json::to_value(stored).unwrap());
+    assert_eq!(shown.exit_code, reply.exit_code);
+    assert_eq!(shown.data["runs"].as_array().unwrap().len(), 4);
+    assert!(project.call(&["show", "../build"], false).is_err());
+}

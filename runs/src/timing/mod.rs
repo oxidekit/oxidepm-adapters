@@ -5,6 +5,7 @@ mod local;
 mod measure;
 mod spec;
 pub mod stats;
+mod store;
 mod verdict;
 
 pub use load::{LoadSource, Sample, SandboxLoad};
@@ -20,6 +21,7 @@ use oxidepm_adapter_proto::messages::InvokeParams;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::skeleton::valid_campaign;
 use crate::verbs::{usage, Reply};
 
 const USAGE: &str = "usage: runs-timing pair SPEC [--rounds N] | show NAME";
@@ -45,6 +47,12 @@ pub(crate) fn invoke(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     let [sub, path, args @ ..] = call.argv.as_slice() else {
         return Err(usage(USAGE));
     };
+    if sub == "show" && args.is_empty() {
+        if !valid_campaign(path) {
+            return Err(usage("invalid timing name"));
+        }
+        return reply(&store::show(state, path)?);
+    }
     if sub != "pair" {
         return Err(usage(USAGE));
     }
@@ -66,6 +74,7 @@ pub(crate) fn invoke(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
             &mut SandboxLoad,
             &mut runner,
         );
+        store::save(state, &result)?;
         return reply(&result);
     }
     Ok(Reply {
