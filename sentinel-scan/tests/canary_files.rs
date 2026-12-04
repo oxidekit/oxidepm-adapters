@@ -82,14 +82,15 @@ fn stat_only_never_opens_the_file() {
     let path = fixture.root.path().join("decoy");
     set_times(&path, 100, 200);
     let reads = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&reads);
     let mut scanner = Scanner::open_with(
         fixture.state.path(),
         &fixture.config(&settings),
         1_000,
-        |path| {
+        move |path| {
             Ok(Recording {
                 inner: Confined::open(path)?,
-                reads: Arc::clone(&reads),
+                reads: Arc::clone(&recorded),
             })
         },
     )

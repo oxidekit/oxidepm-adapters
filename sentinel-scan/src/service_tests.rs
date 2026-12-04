@@ -94,10 +94,11 @@ impl Fixture {
                 release: release_rx,
             })),
         });
-        let scanner = Scanner::open_with(&state, &config, now_ms(), |path| {
+        let reader_gate = Arc::clone(&gate);
+        let scanner = Scanner::open_with(&state, &config, now_ms(), move |path| {
             Ok(PausedReader {
                 inner: Confined::open(path)?,
-                gate: Arc::clone(&gate),
+                gate: Arc::clone(&reader_gate),
             })
         })
         .unwrap();

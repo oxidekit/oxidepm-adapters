@@ -66,13 +66,15 @@ fn only_listed_files_are_opened() {
     fs::write(dir.path().join(".git/private"), b"private").unwrap();
     fs::write(dir.path().join("private"), b"private").unwrap();
     let accesses = Arc::new(Mutex::new(Vec::new()));
-    let mut scanner = Scanner::open_with(state.path(), &settings(&[dir.path()]), 1000, |path| {
-        Ok(Recording {
-            inner: Confined::open(path)?,
-            accesses: accesses.clone(),
+    let recorded = Arc::clone(&accesses);
+    let mut scanner =
+        Scanner::open_with(state.path(), &settings(&[dir.path()]), 1000, move |path| {
+            Ok(Recording {
+                inner: Confined::open(path)?,
+                accesses: Arc::clone(&recorded),
+            })
         })
-    })
-    .unwrap();
+        .unwrap();
     assert_eq!(scanner.scan(1000).unwrap().scanned, 1);
     let accesses = accesses.lock().unwrap();
     assert!(accesses.contains(&dir.path().join(".git/config")));
@@ -173,14 +175,16 @@ fn a_repo_outside_the_configured_roots_is_never_opened() {
     )
     .unwrap();
     let accesses = Arc::new(Mutex::new(Vec::new()));
-    let mut scanner = Scanner::open_with(state.path(), &settings(&[dir.path()]), 1000, |path| {
-        accesses.lock().unwrap().push(path.to_owned());
-        Ok(Recording {
-            inner: Confined::open(path)?,
-            accesses: accesses.clone(),
+    let recorded = Arc::clone(&accesses);
+    let mut scanner =
+        Scanner::open_with(state.path(), &settings(&[dir.path()]), 1000, move |path| {
+            recorded.lock().unwrap().push(path.to_owned());
+            Ok(Recording {
+                inner: Confined::open(path)?,
+                accesses: Arc::clone(&recorded),
+            })
         })
-    })
-    .unwrap();
+        .unwrap();
     assert_eq!(scanner.scan(1000).unwrap().refused, ["repo-0"]);
     let accesses = accesses.lock().unwrap();
     assert!(accesses.contains(&dir.path().join(".git")));

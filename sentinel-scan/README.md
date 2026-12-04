@@ -23,7 +23,9 @@ repository. Labels can contain up to 48 ASCII letters, digits, dots, underscores
 and hyphens. The default label comes from the directory name. The service scans
 at startup, every 300 seconds by default, and on request. Status shows the last
 completed scan and whether a scan is in progress. A scan-now request made
-during a scan waits for that pass to complete.
+during a scan waits for that pass to complete. If a configured repository path
+is missing at startup, Sentinel Scan retries it on later passes and establishes
+a baseline when the repository becomes available.
 
     poll_interval_secs = 300
 

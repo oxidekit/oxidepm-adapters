@@ -449,3 +449,84 @@ fn a_failed_scan_commit_keeps_the_saved_reflog_position() {
     );
     assert!(items(&scanner).is_empty());
 }
+
+#[test]
+fn a_repository_missing_at_startup_can_be_baselined_in_the_same_scanner() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let healthy = Fixture::new();
+    let late = Fixture::new();
+    late.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://example.invalid/original",
+    ]);
+    let parent = tempfile::tempdir().unwrap();
+    let delayed = parent.path().join("late");
+    let config = Config::parse(&format!(
+        "[[repos]]\nlabel = 'healthy'\npath = {:?}\n[[repos]]\nlabel = 'late'\npath = {:?}\n",
+        healthy.working.path().to_str().unwrap(),
+        delayed.to_str().unwrap()
+    ))
+    .unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let watched = delayed.clone();
+    let mut scanner = Scanner::open_with(healthy.state.path(), &config, 1000, move |path| {
+        if path == watched {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        Confined::open(path)
+    })
+    .unwrap();
+
+    let first = scanner.scan(1000).unwrap();
+    assert_eq!(first.scanned, 1);
+    assert_eq!(first.refused, ["late"]);
+    assert_eq!(first.diff["late"].not_checked, Some("not found"));
+
+    fs::rename(late.working.path(), &delayed).unwrap();
+    let baseline = scanner.scan(2000).unwrap();
+    assert_eq!(baseline.scanned, 2);
+    assert!(baseline.refused.is_empty());
+    assert!(items(&scanner).is_empty());
+
+    fs::write(
+        delayed.join(".git/config"),
+        "[remote \"origin\"]\nurl = https://example.invalid/changed\n",
+    )
+    .unwrap();
+    assert_eq!(scanner.scan(3000).unwrap().scanned, 2);
+    let item = only_item(&scanner, "repo_remote_changed");
+    assert_eq!(item.key.subject, Subject::Host("late/origin".into()));
+    assert_eq!(item.sample.value.numeric(), Some(1));
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn an_initial_permission_denial_stays_explicit() {
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let fixture = Fixture::new();
+    let path = fixture.working.path().to_str().unwrap();
+    let config = Config::parse(&format!("[[repos]]\nlabel = 'denied'\npath = {path:?}\n")).unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let mut scanner =
+        Scanner::<Confined>::open_with(fixture.state.path(), &config, 1000, move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap();
+    for time in [1000, 2000] {
+        let report = scanner.scan(time).unwrap();
+        assert_eq!(report.scanned, 0);
+        assert_eq!(report.refused, ["denied"]);
+        assert_eq!(report.diff["denied"].not_checked, Some("permission denied"));
+    }
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+}

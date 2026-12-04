@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use oxidepm_adapter_sentinel::config::Config as SentinelConfig;
@@ -48,14 +48,18 @@ struct Scanned {
     canary_files: BTreeMap<String, canary_files::Baseline>,
 }
 
+type OpenRepository<O> = dyn FnMut(&Path) -> io::Result<O> + Send;
+
 struct Root<O> {
     label: String,
+    path: PathBuf,
     opener: Result<O, io::ErrorKind>,
 }
 
 pub struct Scanner<O> {
     state: File,
     roots: Vec<Root<O>>,
+    open_repository: Box<OpenRepository<O>>,
     baselines: BTreeMap<String, Baseline>,
     scanned: Scanned,
     leak: Leak,
@@ -76,7 +80,7 @@ impl<O: Opener> Scanner<O> {
         state: &Path,
         config: &Config,
         now: u64,
-        mut opener: impl FnMut(&Path) -> io::Result<O>,
+        mut opener: impl FnMut(&Path) -> io::Result<O> + Send + 'static,
     ) -> io::Result<Self> {
         let dir = File::open(state)?;
         dir.try_lock()
@@ -89,6 +93,7 @@ impl<O: Opener> Scanner<O> {
             .iter()
             .map(|repo| Root {
                 label: repo.label.clone(),
+                path: repo.path.clone(),
                 opener: opener(&repo.path).map_err(|error| error.kind()),
             })
             .collect();
@@ -106,6 +111,7 @@ impl<O: Opener> Scanner<O> {
         Ok(Self {
             state: dir,
             roots,
+            open_repository: Box::new(opener),
             baselines,
             scanned,
             leak: config.leak.clone(),
@@ -135,6 +141,12 @@ impl<O: Opener> Scanner<O> {
     /// Stop at a scan boundary before publishing a new checkpoint.
     pub fn scan_until(&mut self, now: u64, stopping: &AtomicBool) -> io::Result<ScanReport> {
         check_running(stopping)?;
+        for root in &mut self.roots {
+            check_running(stopping)?;
+            if matches!(root.opener, Err(io::ErrorKind::NotFound)) {
+                root.opener = (self.open_repository)(&root.path).map_err(|error| error.kind());
+            }
+        }
         let mut report = ScanReport::default();
         let mut baselines = self.baselines.clone();
         let mut scanned = self.scanned.clone();
