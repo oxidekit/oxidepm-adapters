@@ -94,7 +94,7 @@ fn invalid_inputs_are_refused_before_the_runner() {
         Err(Error::TooLarge)
     );
     assert_eq!(sanitize(&bytes, HARD_CAP + 1), Err(Error::InvalidLimit));
-    assert_eq!(sanitize(&[b'a'], 0), Err(Error::InvalidLimit));
+    assert_eq!(sanitize(b"a", 0), Err(Error::InvalidLimit));
     for (pane, peer) in [
         ("%01", "peer"),
         ("%x", "peer"),

@@ -296,7 +296,7 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(
                 Command::parse(&argv).unwrap().policy(),
-                (verb.tier.clone(), *writes)
+                (verb.tier, *writes)
             );
         }
     }
