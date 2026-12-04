@@ -62,6 +62,16 @@
         "args_summary": "scan NAME [OPTIONS] -- PROGRAM [ARGS...] | known add|list|remove NAME [ARGS...] | history NAME [--last N]"
       },
       {
+        "name": "runs-fresh",
+        "summary": "Check a local repository in a private fresh clone.",
+        "tier": "caution",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 3600,
+        "args_summary": "clone SPEC [--commit SHA] [--keep]"
+      },
+      {
         "name": "runs-proof",
         "summary": "Run commands and check their proof markers.",
         "tier": "caution",
