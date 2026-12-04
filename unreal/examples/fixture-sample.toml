@@ -1,0 +1,37 @@
+name = "input-smoke"
+source = "sample-build"
+
+[[rows]]
+id = "boot"
+unreal = "game"
+exe = "Game.sh"
+timeout_secs = 10
+argv = ["-nullrhi"]
+profile = ["keyboard", "controller"]
+
+[[profile]]
+name = "keyboard"
+env = { FAKE_MARKER = "FIXTURE_MARKER: keyboard ready" }
+extra_argv = ["-InputProfile=keyboard"]
+
+[[profile]]
+name = "controller"
+env = { FAKE_MARKER = "FIXTURE_MARKER: controller ready" }
+extra_argv = ["-InputProfile=controller"]
+
+[[expect]]
+id = "keyboard_ready"
+kind = "must"
+text = "FIXTURE_MARKER: keyboard ready"
+profile = "keyboard"
+
+[[expect]]
+id = "controller_ready"
+kind = "must"
+text = "FIXTURE_MARKER: controller ready"
+profile = "controller"
+
+[[expect]]
+id = "no_fatal"
+kind = "must_not"
+text = "LogGame: Error:"

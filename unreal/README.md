@@ -9,7 +9,8 @@ The adapter provides these interfaces.
   starts the program). The adapter itself reads no file and starts no process for this.
 - the `unreal` **command**: the adapter runs one engine program in its sandbox, keeps its log, stops it at
   the time limit and prints the result.
-- `unreal-package` builds, cooks and archives a project in resumable phases.
+- `unreal-package` builds, validates, compares and retains packages.
+- `unreal-fixture` checks proof markers from commandlets and packaged games.
 
 It has been tested against stand-in programs (`tests/fixtures`), not against a real engine install.
 
@@ -314,6 +315,83 @@ deleting each archive and records the outcome in the adapter's private state.
 Archive changes stay inside the archive root, and symbolic links are never
 followed during deletion. Keep the archive tree in place while apply is running.
 
+## Fixtures and package comparison
+
+Run these commands from the project directory. Each TOML spec must stay within
+that directory and can be up to 64 KiB. Use the global `--dry-run` flag to
+validate a spec and display a read-only plan.
+
+### Proof fixtures
+
+```sh
+oxidepm --dry-run unreal-fixture run fixture.toml
+oxidepm --json unreal-fixture run fixture.toml
+```
+
+Use [fixture-sample.toml](examples/fixture-sample.toml) as a starting point. It
+runs a packaged game once per input profile. The example uses the fake
+packaged game's marker variable. For your game, use the arguments and markers
+it emits for its own input profiles.
+
+| Row field | Meaning |
+| --- | --- |
+| `unreal = "game"` | Use `exe` to name a packaged game executable inside the project directory. |
+| `unreal = "editor-cmd"` | Supply an absolute `engine` directory, a `project` path to a `.uproject` within the project directory, and a `commandlet` name. The commandlet uses the shared heavy slot and engine lock. |
+| `timeout_secs` | Allow 1 to 3300 seconds per row invocation, including commandlet admission and retries. All invocations share a 3500-second execution budget. |
+| `dir`, `argv`, `env` | Optionally choose a run directory within the project, append arguments to the standard Unreal flags, and add child variables. Resolve relative paths from the project directory. |
+| `profile` | List the profiles to run. Each profile adds `extra_argv` and can override row variables allowed by the environment policy. |
+
+Each child starts with Unreal's small environment. Fixture variables are
+explicit additions. Shell startup, loader, and runtime variables such as
+`BASH_ENV`, `LD_PRELOAD`, and `DOTNET_NOLOGO` are reserved. Unreal manages
+the project, commandlet and log switches.
+
+Declare required markers with `must` and forbidden markers with `must_not`.
+Use `count` for matching-line counts and `order` for the order of first
+matches. Each invocation needs a `must` check. Expectations can apply to
+specific rows or a named profile. See “Proof runs” in the Runs
+README for the common expectation syntax.
+
+Read the `verdict` and each row's `failures` in the JSON result. A marker
+failure names its expectation. The `summary` path points to a versioned
+Runs summary with checksums and paths for the captured logs. Exit status
+`0` means the checks passed, `1` means a row failed, and `2` means the
+request or evidence write failed.
+
+**The highest proof level here is `bot-proven`.** It records what the
+headless runs and their logs showed. For a human acknowledgement on a Runs
+proof record, see `runs-proof ack` in the Runs README.
+
+### Paired package timing
+
+```sh
+oxidepm --dry-run unreal-package compare compare.toml
+oxidepm --json unreal-package compare compare.toml
+```
+
+See [compare-sample.toml](examples/compare-sample.toml). Both game
+executables must resolve inside the project directory. The comparison runs
+baseline then candidate in each round, with the same optional `args`. It
+defaults to three rounds and accepts 1 to 20. Set `timeout_secs` to 1 to
+1500 seconds per arm. An optional `ok_marker` requires literal text on a
+captured log line from every run.
+
+Read `runs` for elapsed milliseconds, logs, and host observations. The
+sandbox reports unavailable observations as `null`. Setting `max_load`
+requires host load, available memory, and free swap observations for each
+run. The sandbox's unavailable host readings therefore make a comparison
+with an explicit ceiling inconclusive.
+
+| Verdict | Exit status | Meaning |
+| --- | --- | --- |
+| `noise` | 0 | The difference falls within the noise threshold or the timing ranges overlap. |
+| `real-slower` | 1 | The candidate is slower beyond the threshold and the ranges are disjoint. |
+| `real-faster` | 0 | The candidate is faster beyond the threshold and the ranges are disjoint. |
+| `inconclusive` | 3 | An arm failed, runs were interrupted, host load exceeded the ceiling, or required observations were unavailable. Read `reason`. |
+
+The `noise_pct` floor defaults to 5 percent. See “Reading a timing verdict” in the
+Runs README for the median, spread, and overlap rules.
+
 ## Standard flags
 
 The flags are a table (`src/flags.json`), keyed by engine `major.minor`, with one list per kind. Each
@@ -349,7 +427,7 @@ The adapter asks for these permissions, and `oxidepm adapter` shows them before 
   directory, the home directory or anywhere outside the project. The standard flags keep builds from
   needing that (`-NoEngineChanges`, project-local cache and log); an engine step that still insists on
   writing elsewhere fails, and the log says where.
-- **network: none.** **Environment: nothing passed on.** **Daemon access: read.** Retention uses the daemon inbox to request and claim approvals.
+- **network: none.** **Environment: fixture additions come from the spec.** **Daemon access: read.** Retention uses the daemon inbox to request and claim approvals.
 - **memory: 512 MiB** for the adapter and what it starts.
 
 The runtime part needs none of this: the daemon runs the steps itself.

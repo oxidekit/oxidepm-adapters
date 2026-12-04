@@ -573,3 +573,25 @@ fn comparison_rejects_invalid_specs_before_starting_either_arm() {
     assert!(!project.cwd.join(".oxidepm").exists());
     assert_eq!(fs::read_dir(&project.state).unwrap().count(), 0);
 }
+
+#[test]
+fn checked_examples_run_with_packaged_game_fixtures() {
+    let project = Project::new();
+    project.game("");
+    project.packages("", "");
+
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let fixture = fs::read_to_string(examples.join("fixture-sample.toml")).unwrap();
+    let (code, result) = project.fixture(&fixture, false);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["verdict"], "PASS");
+    assert_eq!(result["rows"].as_array().unwrap().len(), 2);
+
+    let compare = fs::read_to_string(examples.join("compare-sample.toml")).unwrap();
+    let (code, result) = project.compare(&compare, false);
+    assert!(matches!(code, 0 | 1), "{result}");
+    assert_eq!(result["host_metrics"], "unavailable");
+    let runs = result["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 6);
+    assert!(runs.iter().all(|run| run["bad"] == false));
+}

@@ -1,0 +1,7 @@
+name = "package-startup"
+baseline_exe = "Baseline.sh"
+candidate_exe = "Candidate.sh"
+timeout_secs = 5
+noise_pct = 5
+ok_marker = "FIXTURE_MARKER: PASS"
+args = ["-nullrhi"]
