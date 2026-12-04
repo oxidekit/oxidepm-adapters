@@ -569,6 +569,21 @@ fn a_broken_configuration_binds_nothing_and_says_why() {
 }
 
 #[test]
+fn process_observation_requires_procfs() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = adapter_pids_in(&dir.path().join("proc"), dir.path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+}
+
+#[test]
+fn listener_observation_requires_both_tcp_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tcp"), "sl local_address rem_address st\n").unwrap();
+    let error = listen_addresses_in(dir.path(), 9615).unwrap_err();
+    assert!(error.contains("tcp6"), "{error}");
+}
+
+#[test]
 fn the_shipped_defaults_listen_on_loopback_only_and_make_their_own_key() {
     if listening(9615) {
         eprintln!("skipped: something already listens on 9615");
