@@ -162,3 +162,212 @@ fn times_shell_fixtures_in_alternating_order_and_records_logs() {
         assert_eq!(fs::read_to_string(log).unwrap(), "OK\n");
     }
 }
+
+#[test]
+fn missing_host_metrics_leave_a_note_or_make_the_verdict_inconclusive() {
+    let project = Project::new();
+    fs::write(
+        project.cwd.join("pair.toml"),
+        format!("max_load = 0.0\n{SPEC}"),
+    )
+    .unwrap();
+    let reply = project
+        .call(&["pair", "pair.toml", "--rounds", "1"], false)
+        .unwrap();
+    assert_eq!(reply.data["host_metrics"], "unavailable");
+    assert_eq!(
+        reply.data["host_metrics_reason"],
+        "sandboxed adapters cannot read host load"
+    );
+    assert_ne!(reply.data["verdict"], "inconclusive");
+    assert_eq!(reply.data["notes"][0], "host load not measured");
+    assert!(
+        reply.text.contains("host load not measured"),
+        "{}",
+        reply.text
+    );
+
+    let spec = format!("require_host_metrics = true\n{SPEC}");
+    fs::write(project.cwd.join("pair.toml"), spec).unwrap();
+    let reply = project.call(&["pair", "pair.toml"], false).unwrap();
+    assert_eq!(reply.exit_code, 3);
+    assert_eq!(reply.data["verdict"], "inconclusive");
+    for metric in ["load_start", "load_end", "mem_avail_kib", "swap_free_kib"] {
+        assert!(reply.text.contains(metric), "{}", reply.text);
+    }
+}
+
+#[test]
+fn missing_success_marker_makes_the_pair_inconclusive() {
+    let project = Project::new();
+    let spec = SPEC.replacen("^OK$", "^NOT PRESENT$", 1);
+    fs::write(project.cwd.join("pair.toml"), spec).unwrap();
+    let reply = project
+        .call(&["pair", "pair.toml", "--rounds", "1"], false)
+        .unwrap();
+    assert_eq!(reply.exit_code, 3);
+    assert_eq!(reply.data["verdict"], "inconclusive");
+    assert_eq!(reply.data["runs"][0]["bad"], true);
+    assert!(reply.text.contains("baseline round 1"), "{}", reply.text);
+    assert!(reply.text.contains("NOT PRESENT"), "{}", reply.text);
+}
+
+mod library {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    use oxidepm_adapter_runs::timing::{
+        pair, Arm, Clock, HostMetrics, LoadSource, PairResult, RunOutcome, RunRequest, Runner,
+        Sample, Spec, Verdict,
+    };
+
+    use super::{io, Project, SPEC};
+
+    #[derive(Default)]
+    struct FakeClock {
+        now: Duration,
+        sleeps: Vec<Duration>,
+    }
+
+    impl Clock for FakeClock {
+        fn now(&mut self) -> Duration {
+            self.now
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.sleeps.push(duration);
+            self.now += duration;
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeLoad {
+        samples: VecDeque<Sample>,
+        count: usize,
+    }
+
+    impl LoadSource for FakeLoad {
+        fn sample(&mut self) -> Sample {
+            self.count += 1;
+            self.samples.pop_front().unwrap_or_else(quiet)
+        }
+    }
+
+    fn quiet() -> Sample {
+        Sample {
+            load: Some(0.1),
+            mem_avail_kib: Some(4096),
+            swap_free_kib: Some(1024),
+            cpu_psi: None,
+        }
+    }
+
+    struct FakeRunner {
+        times: VecDeque<u64>,
+        order: Vec<(Arm, u32)>,
+        timeout_run: Option<usize>,
+    }
+
+    impl Runner for FakeRunner {
+        fn run(&mut self, request: RunRequest<'_>) -> io::Result<RunOutcome> {
+            self.order.push((request.arm, request.round));
+            assert_eq!(request.timeout, Duration::from_secs(4));
+            Ok(RunOutcome {
+                elapsed: Duration::from_millis(self.times.pop_front().unwrap()),
+                failure: (self.timeout_run == Some(self.order.len())).then(|| "timed out".into()),
+                log: None,
+            })
+        }
+    }
+
+    fn run(times: &[u64], load: &mut FakeLoad, timeout_run: Option<usize>) -> PairResult {
+        let project = Project::new();
+        let options = "max_load = 1.0\nsettle_secs = 1\nrequire_host_metrics = true\n";
+        let spec = Spec::parse(format!("{options}{SPEC}").as_bytes(), &project.cwd)
+            .unwrap()
+            .with_rounds((times.len() / 2) as u32)
+            .unwrap();
+        let mut clock = FakeClock::default();
+        let mut runner = FakeRunner {
+            times: times.iter().copied().collect(),
+            order: Vec::new(),
+            timeout_run,
+        };
+        let result = pair(&spec, &mut clock, load, &mut runner);
+        let expected: Vec<_> = (1..=(times.len() / 2) as u32)
+            .flat_map(|round| [(Arm::Baseline, round), (Arm::Candidate, round)])
+            .collect();
+        assert_eq!(runner.order, expected);
+        assert_eq!(load.count, times.len() * 2);
+        assert_eq!(clock.sleeps, vec![Duration::from_secs(1); times.len() - 1]);
+        result
+    }
+
+    #[test]
+    fn compares_equal_slower_and_faster_runs() {
+        for (times, expected, code) in [
+            ([100, 100, 100, 100], Verdict::Noise, 0),
+            ([100, 130, 100, 130], Verdict::RealSlower, 1),
+            ([100, 70, 100, 70], Verdict::RealFaster, 0),
+        ] {
+            let result = run(&times, &mut FakeLoad::default(), None);
+            assert_eq!(result.verdict, expected);
+            assert_eq!(result.verdict.exit_code(), code);
+            assert_eq!(result.host_metrics, HostMetrics::Available);
+        }
+    }
+
+    #[test]
+    fn treats_high_spread_and_overlapping_ranges_as_noise() {
+        let result = run(
+            &[70, 95, 100, 130, 145, 175],
+            &mut FakeLoad::default(),
+            None,
+        );
+        assert_eq!(result.verdict, Verdict::Noise);
+        assert_eq!(result.threshold, Some(0.75));
+        let result = run(
+            &[100, 135, 100, 170, 135, 170],
+            &mut FakeLoad::default(),
+            None,
+        );
+        assert_eq!(result.verdict, Verdict::Noise);
+        assert_eq!(result.notes, ["ranges overlap"]);
+    }
+
+    #[test]
+    fn identifies_the_highest_load_and_the_end_of_its_run() {
+        let mut load = FakeLoad {
+            samples: [
+                quiet(),
+                quiet(),
+                quiet(),
+                Sample {
+                    load: Some(3.0),
+                    cpu_psi: Some(0.5),
+                    ..quiet()
+                },
+            ]
+            .into(),
+            count: 0,
+        };
+        let result = run(&[100, 130], &mut load, None);
+        assert_eq!(result.verdict, Verdict::Inconclusive);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("candidate round 1 end load 3 exceeds max_load 1")
+        );
+        assert_eq!(result.runs[1].load_end, Some(3.0));
+        assert_eq!(result.runs[1].cpu_psi_end, Some(0.5));
+    }
+
+    #[test]
+    fn a_timeout_is_inconclusive() {
+        let result = run(&[100, 130], &mut FakeLoad::default(), Some(2));
+        assert_eq!(result.verdict, Verdict::Inconclusive);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("candidate round 1: timed out")
+        );
+    }
+}

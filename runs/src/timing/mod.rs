@@ -4,10 +4,13 @@ pub mod load;
 mod local;
 mod measure;
 mod spec;
+pub mod stats;
+mod verdict;
 
 pub use load::{LoadSource, Sample, SandboxLoad};
 pub use measure::{Clock, MonotonicClock, Run, RunOutcome, RunRequest, Runner};
 pub use spec::{CommandSpec, Spec};
+pub use verdict::{pair, HostMetrics, PairResult, Verdict};
 
 use std::fmt;
 use std::io;
@@ -57,17 +60,13 @@ pub(crate) fn invoke(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
     };
     if !call.dry_run {
         let mut runner = local::LocalRunner::new(state, &spec.name)?;
-        let runs = measure::measure(
+        let result = pair(
             &spec,
             &mut MonotonicClock::default(),
             &mut SandboxLoad,
             &mut runner,
         );
-        return Ok(Reply {
-            text: format!("timing {}: {} runs measured\n", spec.name, runs.len()),
-            exit_code: 0,
-            data: json!({"name": spec.name, "rounds": spec.rounds, "runs": runs}),
-        });
+        return reply(&result);
     }
     Ok(Reply {
         text: format!(
@@ -87,5 +86,18 @@ pub(crate) fn invoke(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
             "baseline": {"program": spec.baseline.argv()[0].to_string_lossy(), "dir": spec.baseline.dir().to_string_lossy()},
             "candidate": {"program": spec.candidate.argv()[0].to_string_lossy(), "dir": spec.candidate.dir().to_string_lossy()},
         }),
+    })
+}
+
+fn reply(result: &PairResult) -> io::Result<Reply> {
+    let mut text = format!("timing {} {}\n", result.name, result.verdict);
+    for line in result.reason.iter().chain(&result.notes) {
+        text.push_str(line);
+        text.push('\n');
+    }
+    Ok(Reply {
+        text,
+        exit_code: result.verdict.exit_code(),
+        data: serde_json::to_value(result)?,
     })
 }
