@@ -11,17 +11,16 @@ use oxidepm_adapter_bundle::{build, Input, Options};
 const USAGE: &str = "usage: oxidepm-adapter-bundle --out DIR --target TRIPLE --url-base https://... --sequence N [--valid-days 90] ADAPTER_DIR:EXECUTABLE...";
 
 fn main() {
-    if let Err(why) = run() {
+    if let Err(why) = run(std::env::args().skip(1)) {
         eprintln!("oxidepm-adapter-bundle: {why}");
         std::process::exit(2);
     }
 }
 
-fn run() -> Result<(), String> {
+fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let (mut out, mut target, mut url_base, mut sequence, mut days) =
         (None, None, None, None, 90i64);
     let mut inputs = Vec::new();
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
             args.next()
@@ -87,4 +86,37 @@ fn run() -> Result<(), String> {
         built.trusted_comment
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+
+    #[test]
+    fn valid_days_rejects_values_outside_the_range_and_non_integers() {
+        for days in [
+            "0",
+            "-1",
+            "3651",
+            "9223372036854775807",
+            "99999999999999999999",
+            "abc",
+        ] {
+            let error = run(["--valid-days", days].into_iter().map(str::to_owned)).unwrap_err();
+            assert_eq!(
+                error, "--valid-days must be an integer from 1 to 3650",
+                "input {days:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_days_accepts_both_endpoints() {
+        for days in ["1", "3650"] {
+            run(["--valid-days", days, "--help"]
+                .into_iter()
+                .map(str::to_owned))
+            .unwrap();
+        }
+    }
 }

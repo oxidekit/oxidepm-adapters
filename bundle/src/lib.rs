@@ -317,6 +317,21 @@ mod tests {
     }
 
     #[test]
+    fn expiry_outside_the_supported_date_range_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = adapter_dir(tmp.path(), "alpha", "0.1.0", "[]");
+        let out = tmp.path().join("out");
+        let mut opts = options();
+        opts.generated = DateTime::<Utc>::MAX_UTC;
+        let error = build(&out, &[input], &opts).unwrap_err();
+        assert!(
+            error.contains("expiry is outside the supported date range"),
+            "{error}"
+        );
+        assert!(!out.exists());
+    }
+
+    #[test]
     fn the_index_describes_the_archives_that_were_written() {
         let tmp = tempfile::tempdir().unwrap();
         let inputs = [
