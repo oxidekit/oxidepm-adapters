@@ -179,7 +179,7 @@ class Fixture:
                 member.mode = mode
                 tar.addfile(member, io.BytesIO(body))
         digest = hashlib.sha256(package.read_bytes()).hexdigest()
-        options = ("--allow-reserved-name",) if name == "notifier" else ()
+        options = ("--allow-reserved-name",) if name in ("notifier", "ui-web") else ()
         try:
             self.command("oxidepm", "adapter", "import", str(package), "--sha256", digest, *options)
             write(self.state(name) / "config.toml", config)
