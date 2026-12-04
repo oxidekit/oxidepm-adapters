@@ -358,13 +358,34 @@ fn the_dashboard_shows_live_lanes_and_records_one_confirmed_answer() {
     let mut tools = DevTools::attach(&endpoint);
     let origin = format!("http://127.0.0.1:{port}");
     tools.viewport(390);
+    // Hold the first lane response past the live-update budget. The two existing lanes
+    // still come from the real API, even when initial rendering takes longer.
+    tools.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({"source": format!(r"
+            (() => {{
+                const fetch = window.fetch.bind(window);
+                let first = true;
+                window.fetch = async (url, options) => {{
+                    const response = fetch(url, options);
+                    if (first && url === '/api/lanes') {{
+                        first = false;
+                        await new Promise(resolve => setTimeout(resolve, {}));
+                    }}
+                    return response;
+                }};
+            }})();
+        ", (LIVE_LIMIT + Duration::from_millis(500)).as_millis())}),
+    );
     let navigation = tools.call(
         "Page.navigate",
         json!({"url": format!("{origin}/#key={KEY}")}),
     );
     assert!(navigation.get("errorText").is_none(), "{navigation}");
-    tools.wait_until(Instant::now() + LIVE_LIMIT,
-        "document.body?.innerText.includes('browser-one') && document.body.innerText.includes('browser-two')");
+    tools.wait_for(
+        r"['browser-one', 'browser-two'].every(name =>
+            Array.from(document.querySelectorAll('#lanes .lane-name')).some(button => button.textContent === name))",
+    );
     tools.wait_for("document.getElementById('connection').textContent === 'Live'");
     // Let the hello refresh finish so the new lane must be picked up by its own event.
     tools.wait_for("performance.getEntriesByName(location.origin + '/api/lanes').length >= 2");
