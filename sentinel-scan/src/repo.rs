@@ -69,6 +69,13 @@ pub struct Scanner<O> {
     policy: Policy,
 }
 
+impl<O> Drop for Scanner<O> {
+    fn drop(&mut self) {
+        // Release the lock even if the open directory has another descriptor.
+        let _ = self.state.unlock();
+    }
+}
+
 impl Scanner<Confined> {
     pub fn open(state: &Path, config: &Config, now: u64) -> io::Result<Self> {
         Self::open_with(state, config, now, Confined::open)
@@ -450,4 +457,23 @@ fn sample(repo: &str, name: &str, value: u64, evidence_ids: Vec<String>) -> Samp
 
 fn remote_change(result: &mut BTreeMap<Key, Sample>, repo: &str, name: &str, kind: &str) {
     result.insert(key(repo, name, kind), sample(repo, name, 1, Vec::new()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_scanner_releases_its_state_lock() {
+        let state = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let scanner = Scanner::open(state.path(), &config, 1_000).unwrap();
+        let duplicate = scanner.state.try_clone().unwrap();
+        assert!(Scanner::open(state.path(), &config, 1_000).is_err());
+
+        drop(scanner);
+        let reopened = Scanner::open(state.path(), &config, 2_000).unwrap();
+        drop(duplicate);
+        drop(reopened);
+    }
 }
