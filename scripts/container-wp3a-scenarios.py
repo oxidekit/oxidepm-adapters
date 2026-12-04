@@ -9,8 +9,10 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import socket
+from socketserver import BaseRequestHandler, UnixStreamServer
 import subprocess
 import sys
 import tarfile
@@ -221,8 +223,11 @@ class Fixture:
 
     def start_sentinel(self, config=""):
         self.install("sentinel", SENTINEL_CONFIG + config)
-        wait_for("Sentinel's first status poll",
-                 lambda: (self.poll_adapter("sentinel", "status") or {}).get("source") == "ready")
+        try:
+            wait_for("Sentinel's first status poll",
+                     lambda: (self.poll_adapter("sentinel", "status") or {}).get("source") == "ready")
+        except RuntimeError as err:
+            raise AdapterStartError(str(err)) from err
 
 
 class Webhook:
@@ -357,13 +362,53 @@ wait "$child"
            "the breaker changed the second app or its process group")
 
 
+class SessionBus(UnixStreamServer):
+    """Keep the granted socket inode while switching between the two fake services."""
+
+    def __init__(self, path, backend):
+        self.backend = backend
+        super().__init__(str(path), BusConnection)
+        self.thread = Thread(target=self.serve_forever)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.shutdown()
+        self.thread.join()
+        self.server_close()
+
+
+class BusConnection(BaseRequestHandler):
+    def handle(self):
+        with socket.socket(socket.AF_UNIX) as backend:
+            backend.settimeout(5)
+            backend.connect(str(self.server.backend))
+            self.request.settimeout(5)
+            destinations = {backend: self.request, self.request: backend}
+            while readable := select.select(list(destinations), [], [], 5)[0]:
+                for source in readable:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    destinations[source].sendall(data)
+
+
 def keyring(f):
-    # Bind the same pathname again with the unlocked fixture to keep the daemon's grant.
     bus = f.root / "session.sock"
+    locked = f.root / "locked.sock"
+    unlocked = f.root / "unlocked.sock"
+    for path, state in ((locked, "--locked"), (unlocked, "--unlocked")):
+        f.spawn(f.root / "bus.stderr", str(BIN / "fake_secret_service"), str(path), state)
+        wait_for(f"the {state[2:]} fake session bus", path.is_socket)
     f.env["OXIDEPM_SESSION_BUS"] = str(bus)
     f.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
-    locked = f.spawn(f.root / "bus.stderr", str(BIN / "fake_secret_service"), str(bus), "--locked")
-    wait_for("the fake session bus", bus.is_socket)
+    with SessionBus(bus, locked) as session_bus:
+        exercise_keyring(f, session_bus, unlocked)
+
+
+def exercise_keyring(f, session_bus, unlocked):
     f.start_daemon()
     f.start_sentinel('''
 [rules.keyring]
@@ -410,10 +455,7 @@ ttl_secs = 120
     wait_for("the approved marker and removal of the ready file",
              lambda: marker.is_file() and not ready.exists())
 
-    stop(locked)
-    bus.unlink()
-    f.spawn(f.root / "bus.stderr", str(BIN / "fake_secret_service"), str(bus), "--unlocked")
-    wait_for("the unlocked fake bus", bus.is_socket)
+    session_bus.backend = unlocked
     wait_for("the keyring item to clear", lambda: not any(row["kind"] == "keyring"
                                                          for row in f.adapter("sentinel", "items")))
     expect(count.read_text().splitlines() == ["run"]

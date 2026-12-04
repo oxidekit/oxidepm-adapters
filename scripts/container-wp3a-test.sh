@@ -76,6 +76,10 @@ build_image() {
 run_container() {
     local timeout_secs=$1 phase=$2 platform=$3 network=$4 rc=0
     shift 4
+    if [[ -n $container_id ]]; then
+        echo 'The previous proof container has not been removed.' >&2
+        return 1
+    fi
     container_id=$(docker create --platform "linux/$platform" \
         --name "oxd-$lane-$suffix-$phase-$platform" --label "oxidepm.lane=$lane" \
         --init --network "$network" --user "$(id -u):$(id -g)" \
