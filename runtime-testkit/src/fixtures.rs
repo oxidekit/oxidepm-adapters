@@ -1,12 +1,15 @@
 //! Helpers for locating and driving the shell test fixtures under
 //! `runs/tests/fixtures/` and `unreal/tests/fixtures/`.
 
-use std::io::{BufRead, BufReader};
+use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use nix::errno::Errno;
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
 /// Exit code emitted by UnrealBuildTool when its single-instance mutex is already held.
 pub const CONFLICTING_INSTANCE_EXIT_CODE: i32 = 10;
@@ -123,7 +126,7 @@ fn read_lines(path: &Path) -> Vec<String> {
 }
 
 /// Spawn a fixture in `hang` mode, wait until it prints `FAKE_HANG_READY`, verify
-/// it is still running, kill only that child process, and reap it.
+/// it is still running, terminate only that child process, and reap it.
 pub fn run_hang_and_kill(mut cmd: Command, timeout: Duration) -> ExitStatus {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -133,43 +136,114 @@ pub fn run_hang_and_kill(mut cmd: Command, timeout: Duration) -> ExitStatus {
 }
 
 /// Wait for `HANG_READY_MARKER` on `child`'s piped stdout, assert the child is
-/// still alive, then terminate and reap only `child`.
+/// still alive, then terminate and reap only `child`. The marker must occupy a
+/// whole line after trimming trailing whitespace.
 pub fn wait_for_hang_ready_and_kill(child: &mut Child, timeout: Duration) -> ExitStatus {
-    let stdout = child.stdout.take().expect("piped stdout on hanging child");
-    let (tx, rx) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        let mut buf = BufReader::new(stdout);
-        let mut line = String::new();
-        while let Ok(n) = buf.read_line(&mut line) {
-            if n == 0 {
-                break;
-            }
-            if line.trim_end() == HANG_READY_MARKER {
-                let _ = tx.send(());
-                break;
-            }
-            line.clear();
+    let deadline = Instant::now() + timeout;
+    let readiness = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("expected piped stdout"))
+        .and_then(|stdout| read_hang_marker(stdout, deadline));
+    let reason = match readiness {
+        Ok(MarkerRead::Found) => return terminate_ready_fixture(child),
+        Ok(MarkerRead::Missing) => format!("stdout ended without the {HANG_READY_MARKER} marker"),
+        Ok(MarkerRead::EarlyEof) => format!("early EOF while waiting for {HANG_READY_MARKER}"),
+        Ok(MarkerRead::TimedOut) => {
+            format!("timed out waiting for {HANG_READY_MARKER} after {timeout:?}")
         }
-    });
+        Err(err) => format!("could not read stdout while waiting for {HANG_READY_MARKER}: {err}"),
+    };
+    kill_and_reap(child);
+    panic!("hanging fixture: {reason}");
+}
 
-    let ready = rx.recv_timeout(timeout);
-    if ready.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = reader.join();
-        panic!("hanging fixture did not emit {HANG_READY_MARKER} within {timeout:?}");
+enum MarkerRead {
+    Found,
+    Missing,
+    EarlyEof,
+    TimedOut,
+}
+
+fn read_hang_marker(mut stdout: ChildStdout, deadline: Instant) -> io::Result<MarkerRead> {
+    let mut buffer = [0; 4096];
+    let mut line = Vec::new();
+    let mut saw_complete_line = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(MarkerRead::TimedOut);
+        }
+        let timeout =
+            PollTimeout::try_from(remaining.as_millis().max(1)).unwrap_or(PollTimeout::MAX);
+        match poll(
+            &mut [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)],
+            timeout,
+        ) {
+            Ok(0) | Err(Errno::EINTR) => continue,
+            Ok(_) => {}
+            Err(err) => return Err(err.into()),
+        }
+        let read = match stdout.read(&mut buffer) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if read == 0 {
+            // A final unterminated line can also contain the marker.
+            if is_hang_marker(&line)? {
+                return Ok(MarkerRead::Found);
+            }
+            return Ok(if saw_complete_line && line.is_empty() {
+                MarkerRead::Missing
+            } else {
+                MarkerRead::EarlyEof
+            });
+        }
+        for fragment in buffer[..read].split_inclusive(|byte| *byte == b'\n') {
+            line.extend_from_slice(fragment);
+            if fragment.ends_with(b"\n") {
+                if is_hang_marker(&line)? {
+                    return Ok(MarkerRead::Found);
+                }
+                saw_complete_line = true;
+                line.clear();
+            }
+        }
     }
+}
 
-    assert!(
-        matches!(child.try_wait(), Ok(None)),
-        "hanging fixture exited before being killed"
-    );
+fn is_hang_marker(line: &[u8]) -> io::Result<bool> {
+    let line =
+        std::str::from_utf8(line).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok(line.trim_end() == HANG_READY_MARKER)
+}
 
+fn terminate_ready_fixture(child: &mut Child) -> ExitStatus {
+    match child.try_wait() {
+        Ok(None) => {}
+        Ok(Some(status)) => panic!("hanging fixture exited before being killed: {status}"),
+        Err(err) => {
+            kill_and_reap(child);
+            panic!("could not check whether the hanging fixture was still running: {err}");
+        }
+    }
     let _ = nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(child.id() as i32),
         nix::sys::signal::Signal::SIGTERM,
     );
-    let status = child.wait().expect("reap killed hanging fixture");
-    let _ = reader.join();
-    status
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => return kill_and_reap(child),
+        }
+    }
+}
+
+fn kill_and_reap(child: &mut Child) -> ExitStatus {
+    let _ = child.kill();
+    child.wait().expect("reap killed hanging fixture")
 }

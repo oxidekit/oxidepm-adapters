@@ -1,12 +1,22 @@
 use std::fs;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::process::ExitStatusExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use nix::poll::{poll, PollFd, PollFlags};
+use nix::sys::signal::Signal;
+use nix::sys::wait::{waitpid, WaitStatus};
+use nix::unistd::Pid;
 use oxidepm_runtime_testkit::fixtures::{
-    run_hang_and_kill, runs_fixture, unreal_fixture, unreal_samples_dir, FakeHost,
-    CONFLICTING_INSTANCE_EXIT_CODE, CONFLICTING_INSTANCE_PREFIX,
+    run_hang_and_kill, runs_fixture, unreal_fixture, unreal_samples_dir,
+    wait_for_hang_ready_and_kill, FakeHost, CONFLICTING_INSTANCE_EXIT_CODE,
+    CONFLICTING_INSTANCE_PREFIX,
 };
+use oxidepm_runtime_testkit::wait_for;
 
 struct FixtureCase {
     name: &'static str,
@@ -142,6 +152,188 @@ fn every_fixture_supports_success_nonzero_conflict_hang_and_missing_marker() {
             fixture.name
         );
     }
+}
+
+struct ReapChild(Child);
+
+impl Drop for ReapChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn readiness_timeout_is_bounded_with_inherited_stdout() {
+    const WORKER_DIR: &str = "OXIDEPM_FIXTURE_TIMEOUT_WORKER_DIR";
+    if let Some(dir) = std::env::var_os(WORKER_DIR) {
+        check_timeout_in_worker(Path::new(&dir));
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("worker.log");
+    let log = fs::File::create(&log_path).unwrap();
+    let mut worker = ReapChild(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "readiness_timeout_is_bounded_with_inherited_stdout",
+                "--nocapture",
+            ])
+            .env(WORKER_DIR, dir.path())
+            .stdin(Stdio::piped())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    let release = worker.0.stdin.take().unwrap();
+    let returned = wait_for(10, || dir.path().join("returned").is_file());
+    // Release the descendant even if the readiness helper is still blocked.
+    drop(release);
+    let mut status = None;
+    let exited = wait_for(10, || {
+        status = worker.0.try_wait().unwrap();
+        status.is_some()
+    });
+    let log = fs::read_to_string(log_path).unwrap();
+    assert!(exited, "worker did not exit after stdin closed:\n{log}");
+    assert!(
+        returned,
+        "readiness wait stayed blocked while a descendant held stdout:\n{log}"
+    );
+    assert!(status.unwrap().success(), "{log}");
+}
+
+fn check_timeout_in_worker(dir: &Path) {
+    // Adopt the fixture's descendant so this worker can reap it after the fixture dies.
+    nix::sys::prctl::set_child_subreaper(true).unwrap();
+    let pid_path = dir.join("descendant");
+    let mut fixture = ReapChild(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "exec 3<&0; cat <&3 & printf '%s\\n' \"$!\" > \"$1\"; wait",
+                "fixture",
+            ])
+            .arg(&pid_path)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut descendant = None;
+    assert!(
+        wait_for(5, || {
+            descendant = fs::read_to_string(&pid_path)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<i32>().ok());
+            descendant.is_some()
+        }),
+        "fixture did not start the descendant"
+    );
+
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        wait_for_hang_ready_and_kill(&mut fixture.0, Duration::from_millis(100))
+    }));
+    let reaped = fixture.0.try_wait().unwrap().is_some();
+    drop(fixture);
+    fs::write(dir.join("returned"), b"").unwrap();
+    let descendant = Pid::from_raw(descendant.unwrap());
+    assert_eq!(
+        waitpid(descendant, None).unwrap(),
+        WaitStatus::Exited(descendant, 0)
+    );
+
+    assert!(
+        reaped,
+        "the fixture child was still running after the timeout"
+    );
+    let panic = outcome.expect_err("fixture was reported ready without writing a marker");
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(
+        message.contains("timed out waiting for FAKE_HANG_READY"),
+        "{message}"
+    );
+}
+
+#[test]
+fn readiness_accepts_a_marker_split_across_reads() {
+    let mut fixture = ReapChild(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf FAKE_; read -r release || exit 1; printf 'HANG_READY \\r\\n'; read -r hold",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = fixture
+        .0
+        .stdout
+        .as_ref()
+        .unwrap()
+        .as_fd()
+        .try_clone_to_owned()
+        .unwrap();
+    let readable =
+        || poll(&mut [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)], 0u8).unwrap() != 0;
+    assert!(
+        wait_for(5, &readable),
+        "the fixture did not write the first marker fragment"
+    );
+    let mut stdin = fixture.0.stdin.take().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(
+                wait_for(5, || !readable()),
+                "the first fragment was not read"
+            );
+            stdin.write_all(b"continue\n").unwrap();
+        });
+        let status = wait_for_hang_ready_and_kill(&mut fixture.0, Duration::from_secs(10));
+        assert!(!status.success());
+    });
+}
+
+#[test]
+#[should_panic(expected = "stdout ended without the FAKE_HANG_READY marker")]
+fn readiness_reports_a_missing_marker() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "printf 'fixture output\\n'"]);
+    run_hang_and_kill(cmd, Duration::from_secs(5));
+}
+
+#[test]
+#[should_panic(expected = "early EOF while waiting for FAKE_HANG_READY")]
+fn readiness_reports_early_eof_in_a_partial_line() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "printf FAKE_HANG_"]);
+    run_hang_and_kill(cmd, Duration::from_secs(5));
+}
+
+#[test]
+fn cleanup_reaps_a_fixture_that_ignores_sigterm() {
+    let mut fixture = ReapChild(
+        Command::new("/bin/bash")
+            .args([
+                "-c",
+                "trap '' TERM; printf 'FAKE_HANG_READY\\n'; read -r -t 10 hold",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let _stdin = fixture.0.stdin.take().unwrap();
+    let status = wait_for_hang_ready_and_kill(&mut fixture.0, Duration::from_secs(5));
+    assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+    assert_eq!(fixture.0.try_wait().unwrap(), Some(status));
 }
 
 #[test]
