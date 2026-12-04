@@ -1,0 +1,6 @@
+# OxidePM privilege rule draft (unvalidated)
+# Active rules: 2
+Cmnd_Alias OXPM_EMPTY = /opt/fixture/idle ""
+operator ALL=(root) NOEXEC: OXPM_EMPTY
+Cmnd_Alias OXPM_REPORT = /opt/fixture/report status daily
+operator ALL=(service_user) NOEXEC: OXPM_REPORT

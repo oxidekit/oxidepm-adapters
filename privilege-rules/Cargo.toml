@@ -1,0 +1,26 @@
+[package]
+name = "oxidepm-adapter-privilege-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Private privilege rule drafts for OxidePM"
+
+[[bin]]
+name = "oxidepm-privilege-rules"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+oxidepm-adapter-kit = { path = "../kit" }
+oxidepm-adapter-proto.workspace = true
+oxidepm-adapter-sdk = { path = "../sdk" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+oxidepm-adapter-kit = { path = "../kit", features = ["testing"] }
+oxidepm-runtime-testkit = { path = "../runtime-testkit" }
+tempfile = "3"

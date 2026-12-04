@@ -1,0 +1,230 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use chrono::{DateTime, Utc};
+use oxidepm_adapter_kit::scrub::clean_line;
+use oxidepm_adapter_kit::state::StateDir;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::{
+    deny, is_missing, Fault, CONFIG, CONFIG_ERROR, MAX_RULES, MAX_STATE_BYTES, STATE, STORE,
+};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Entry {
+    pub id: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub run_as: String,
+}
+
+fn valid_identity(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || *byte == b'_')
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
+
+fn valid_token(token: &str, max: usize, extra: &[u8]) -> bool {
+    !token.is_empty()
+        && token.len() <= max
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
+}
+
+pub(crate) fn valid_note(text: &str, max: usize) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= max
+        && text
+            .bytes()
+            .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+}
+
+impl Entry {
+    fn validate(&self) -> Result<(), Fault> {
+        if self.id.is_empty()
+            || self.id.len() > 32
+            || !self
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            || !valid_identity(&self.run_as)
+            || !valid_token(&self.program, 1024, b"/._-")
+            || !self
+                .program
+                .strip_prefix('/')
+                .is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")))
+            || self.args.len() > 16
+            || self
+                .args
+                .iter()
+                .any(|arg| !valid_token(arg, 200, b"._/@+-"))
+        {
+            return Err(CONFIG_ERROR);
+        }
+
+        if let Some(family) = deny::family(&self.program) {
+            let message = match family {
+                "editor" => "The draft policy refuses editors.",
+                "pager" => "The draft policy refuses pagers.",
+                "interpreter" => "The draft policy refuses interpreters.",
+                "package manager" => "The draft policy refuses package managers.",
+                "command runner" => "The draft policy refuses command runners.",
+                "archive or transfer tool" => {
+                    "The draft policy refuses archive and transfer tools."
+                }
+                "tracing or debugging tool" => {
+                    "The draft policy refuses tracing and debugging tools."
+                }
+                "system administration tool" => {
+                    "The draft policy refuses system administration tools."
+                }
+                "filesystem modification tool" => {
+                    "The draft policy refuses filesystem modification tools."
+                }
+                _ => "The draft policy refuses this command.",
+            };
+            return Err(("denied_program", message));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Config {
+    pub grantee: String,
+    commands: Vec<Entry>,
+}
+
+impl Config {
+    pub(crate) fn load(state: &StateDir) -> Result<Self, Fault> {
+        let bytes = state
+            .read_private(CONFIG, MAX_STATE_BYTES)
+            .map_err(|_| CONFIG_ERROR)?;
+        let config: Self = serde_json::from_slice(&bytes).map_err(|_| CONFIG_ERROR)?;
+        if !valid_identity(&config.grantee)
+            || config.commands.is_empty()
+            || config.commands.len() > MAX_RULES
+        {
+            return Err(CONFIG_ERROR);
+        }
+        let mut ids = BTreeSet::new();
+        let mut actions = BTreeSet::new();
+        for command in &config.commands {
+            command.validate()?;
+            if !ids.insert(&command.id)
+                || !actions.insert((&command.program, &command.args, &command.run_as))
+            {
+                return Err(CONFIG_ERROR);
+            }
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn find(&self, id: &str) -> Option<&Entry> {
+        self.commands.iter().find(|entry| entry.id == id)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rule {
+    pub grantee: String,
+    pub command: Entry,
+    pub tag: String,
+    pub reason: String,
+    pub expires: DateTime<Utc>,
+}
+
+impl Rule {
+    pub(crate) fn metadata(&self, now: DateTime<Utc>) -> Value {
+        json!({
+            "id": self.command.id,
+            "tag": clean_line(&self.tag, 64),
+            "expires": self.expires,
+            "expired": self.expires <= now,
+            "validation": "unvalidated"
+        })
+    }
+
+    fn validate(&self) -> Result<(), Fault> {
+        self.command.validate()?;
+        if !valid_identity(&self.grantee)
+            || !valid_note(&self.tag, 64)
+            || !valid_note(&self.reason, 200)
+        {
+            return Err(STATE);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Rules(pub BTreeMap<String, Rule>);
+
+impl Rules {
+    pub(crate) fn load(state: &StateDir) -> Result<Self, Fault> {
+        let bytes = match state.read_private(STORE, MAX_STATE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) if is_missing(&error) => return Ok(Self::default()),
+            Err(_) => return Err(STATE),
+        };
+        let list: Vec<Rule> = serde_json::from_slice(&bytes).map_err(|_| STATE)?;
+        if list.len() > MAX_RULES {
+            return Err(STATE);
+        }
+        let mut rules = BTreeMap::new();
+        for rule in list {
+            rule.validate()?;
+            if rules.insert(rule.command.id.clone(), rule).is_some() {
+                return Err(STATE);
+            }
+        }
+        Ok(Self(rules))
+    }
+
+    pub(crate) fn save(&self, state: &StateDir) -> Result<(), Fault> {
+        let bytes = serde_json::to_vec(&self.0.values().collect::<Vec<_>>()).map_err(|_| STATE)?;
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(STATE);
+        }
+        state.write_private(STORE, &bytes).map_err(|_| STATE)
+    }
+}
+
+pub(crate) fn render(rules: &[&Rule]) -> String {
+    let mut draft = format!(
+        "# OxidePM privilege rule draft (unvalidated)\n# Active rules: {}\n",
+        rules.len()
+    );
+    for rule in rules {
+        let entry = &rule.command;
+        let args = if entry.args.is_empty() {
+            "\"\"".into()
+        } else {
+            entry.args.join(" ")
+        };
+        writeln!(
+            draft,
+            "Cmnd_Alias OXPM_{} = {} {args}",
+            entry.id, entry.program
+        )
+        .expect("write to string");
+        writeln!(
+            draft,
+            "{} ALL=({}) NOEXEC: OXPM_{}",
+            rule.grantee, entry.run_as, entry.id
+        )
+        .expect("write to string");
+    }
+    draft
+}

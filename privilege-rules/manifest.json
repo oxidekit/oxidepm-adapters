@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "name": "privilege-rules",
+  "version": "0.5.0-rc.4",
+  "kind": "service",
+  "summary": "Drafts private rules for operator-selected commands.",
+  "protocol": [1],
+  "min_daemon": "0.5.0-rc.4",
+  "exec": "oxidepm-privilege-rules",
+  "ai_driven": false,
+  "provides": {
+    "verbs": [
+      {
+        "name": "privilege-rules",
+        "summary": "List, add, remove, generate, or explain private drafts.",
+        "tier": "caution",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "args_summary": "list | add ID --tag LABEL --reason REASON --expires RFC3339 | remove ID | generate | explain ID"
+      }
+    ]
+  },
+  "permissions": {
+    "host": {"level": "read", "scope": "opted-in", "admission": false},
+    "events": [],
+    "env_pass": [],
+    "network": {"mode": "none"},
+    "fs": {"read": ["$STATE"], "write": ["$STATE"]},
+    "spawn": {"mode": "none"},
+    "memory_mb": 64,
+    "requires_enforcement": ["fs_read", "fs_write", "network", "spawn"]
+  }
+}

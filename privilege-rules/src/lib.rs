@@ -1,0 +1,303 @@
+//! Private, unvalidated privilege rule drafts.
+#![forbid(unsafe_code)]
+
+mod deny;
+mod rule;
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_adapter_kit::actor::{require_human, require_live};
+use oxidepm_adapter_kit::scrub::{clean_line, digest_hex};
+use oxidepm_adapter_kit::state::StateDir;
+use oxidepm_adapter_proto::manifest::VerbTier;
+use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult};
+use rule::{render, Config, Rule, Rules};
+use serde_json::{json, Value};
+
+const CONFIG: &str = "commands.json";
+const STORE: &str = "rules.json";
+const MAX_STATE_BYTES: usize = 256 * 1024;
+const MAX_RULES: usize = 32;
+
+type Fault = (&'static str, &'static str);
+const COMMAND: Fault = (
+    "invalid_command",
+    "Expected list, add, remove, generate, or explain.",
+);
+const STATE: Fault = (
+    "state_unavailable",
+    "Private draft state is unavailable or invalid.",
+);
+const CONFIG_ERROR: Fault = (
+    "invalid_config",
+    "The private command configuration is unavailable or invalid.",
+);
+const UNKNOWN: Fault = (
+    "unknown_entry",
+    "The exact command entry or draft does not exist.",
+);
+const CHANGED: Fault = (
+    "changed_entry",
+    "An active draft no longer matches the command configuration.",
+);
+const INVALID_NOTE: Fault = (
+    "invalid_note",
+    "The label or reason is empty, too long, or contains unsupported text.",
+);
+const EXPIRY: Fault = (
+    "invalid_expiry",
+    "Use an RFC 3339 expiry within the next 30 days.",
+);
+
+#[derive(Clone, Copy)]
+enum Command<'a> {
+    List,
+    Add {
+        id: &'a str,
+        tag: &'a str,
+        reason: &'a str,
+        expires: &'a str,
+    },
+    Remove(&'a str),
+    Generate,
+    Explain(&'a str),
+}
+
+impl<'a> Command<'a> {
+    fn parse(argv: &'a [String]) -> Result<Self, Fault> {
+        let args: Vec<_> = argv.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            ["list"] => Ok(Self::List),
+            ["add", id, "--tag", tag, "--reason", reason, "--expires", expires] => Ok(Self::Add {
+                id,
+                tag,
+                reason,
+                expires,
+            }),
+            ["remove", id] => Ok(Self::Remove(id)),
+            ["generate"] => Ok(Self::Generate),
+            ["explain", id] => Ok(Self::Explain(id)),
+            _ => Err(COMMAND),
+        }
+    }
+
+    const fn policy(self) -> (VerbTier, bool) {
+        match self {
+            Self::List | Self::Explain(_) => (VerbTier::Caution, false),
+            Self::Add { .. } | Self::Remove(_) | Self::Generate => (VerbTier::Caution, true),
+        }
+    }
+}
+
+pub struct DraftService {
+    state_path: PathBuf,
+    state: Result<StateDir, Fault>,
+    lock: Mutex<()>,
+}
+
+impl DraftService {
+    pub fn new(state_path: PathBuf) -> Self {
+        let state = StateDir::open(&state_path).map_err(|_| STATE);
+        Self {
+            state_path,
+            state,
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn handle(&self, call: &InvokeParams, now: DateTime<Utc>) -> InvokeResult {
+        match self.handle_result(call, now) {
+            Ok(value) => InvokeResult {
+                exit_code: 0,
+                result: Some(value),
+            },
+            Err((code, message)) => InvokeResult {
+                exit_code: 1,
+                result: Some(json!({ "code": code, "message": message })),
+            },
+        }
+    }
+
+    fn handle_result(&self, call: &InvokeParams, now: DateTime<Utc>) -> Result<Value, Fault> {
+        require_human(&call.actor)
+            .map_err(|_| ("human_required", "Only a human actor may run this command."))?;
+        if call.verb != "privilege-rules" {
+            return Err(COMMAND);
+        }
+        let command = Command::parse(&call.argv)?;
+        let (tier, writes) = command.policy();
+        debug_assert_eq!(tier, VerbTier::Caution);
+        if writes {
+            require_live(call).map_err(|_| {
+                (
+                    "live_required",
+                    "This command cannot change state during a dry run.",
+                )
+            })?;
+        }
+
+        let _lock = self.lock.lock().map_err(|_| STATE)?;
+        let state = self.state.as_ref().map_err(|error| *error)?;
+        let mut rules = Rules::load(state)?;
+        match command {
+            Command::List => Ok(
+                json!({ "rules": rules.0.values().map(|rule| rule.metadata(now)).collect::<Vec<_>>() }),
+            ),
+            Command::Add {
+                id,
+                tag,
+                reason,
+                expires,
+            } => {
+                let expires = DateTime::parse_from_rfc3339(expires)
+                    .map_err(|_| EXPIRY)?
+                    .with_timezone(&Utc);
+                if expires <= now || expires - now > TimeDelta::days(30) {
+                    return Err(EXPIRY);
+                }
+                if !rule::valid_note(tag, 64) || !rule::valid_note(reason, 200) {
+                    return Err(INVALID_NOTE);
+                }
+                let config = Config::load(state)?;
+                let command = config.find(id).ok_or(UNKNOWN)?;
+                if rules.0.len() == MAX_RULES || rules.0.contains_key(id) {
+                    return Err((
+                        "existing_entry",
+                        "The draft already exists or the draft limit was reached.",
+                    ));
+                }
+                let rule = Rule {
+                    grantee: config.grantee.clone(),
+                    command: command.clone(),
+                    tag: tag.into(),
+                    reason: reason.into(),
+                    expires,
+                };
+                let result = rule.metadata(now);
+                rules.0.insert(id.to_string(), rule);
+                rules.save(state)?;
+                Ok(result)
+            }
+            Command::Remove(id) => {
+                let removed = rules.0.remove(id).ok_or(UNKNOWN)?;
+                rules.save(state)?;
+                Ok(removed.metadata(now))
+            }
+            Command::Generate => {
+                let config = Config::load(state)?;
+                self.generate(&config, &rules, now)
+            }
+            Command::Explain(id) => {
+                let rule = rules.0.get(id).ok_or(UNKNOWN)?;
+                Ok(json!({
+                    "id": rule.command.id,
+                    "grantee": rule.grantee,
+                    "run_as": rule.command.run_as,
+                    "program": rule.command.program,
+                    "args": rule.command.args,
+                    "expires": rule.expires,
+                    "reason": clean_line(&rule.reason, 200),
+                    "expired": rule.expires <= now,
+                    "validation": "unvalidated",
+                    "scope": "The draft names one grantee, one run-as user and the listed command arguments."
+                }))
+            }
+        }
+    }
+
+    fn generate(&self, config: &Config, rules: &Rules, now: DateTime<Utc>) -> Result<Value, Fault> {
+        let active: Vec<_> = rules.0.values().filter(|rule| rule.expires > now).collect();
+        for rule in &active {
+            if rule.expires - now > TimeDelta::days(30) {
+                return Err(STATE);
+            }
+            if rule.grantee != config.grantee
+                || config.find(&rule.command.id) != Some(&rule.command)
+            {
+                return Err(CHANGED);
+            }
+        }
+        let bytes = render(&active);
+        let digest = digest_hex(bytes.as_bytes());
+        let path = self.state_path.join("generated");
+        let dir = StateDir::open(&path).map_err(|_| STATE)?;
+        let name = format!("50-oxidepm-{}", config.grantee);
+        dir.write_private(&name, bytes.as_bytes())
+            .map_err(|_| STATE)?;
+        Ok(json!({
+            "path": Path::new("generated").join(name),
+            "sha256": digest,
+            "rules": active.len(),
+            "validation": "unvalidated"
+        }))
+    }
+}
+
+fn is_missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+}
+
+#[cfg(test)]
+mod tests {
+    use oxidepm_adapter_kit::manifest_check::{assert_guarded_manifest, Allowances};
+    use oxidepm_adapter_proto::manifest::{Manifest, VerbMode};
+    use oxidepm_adapter_proto::permissions::{HostScope, NetworkMode, SpawnMode};
+
+    use super::*;
+
+    #[test]
+    fn complete_command_policy_matches_manifest() {
+        let manifest = Manifest::parse(include_bytes!("../manifest.json")).unwrap();
+        assert_guarded_manifest(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/manifest.json"),
+            Allowances::default(),
+        );
+        let [verb] = manifest.provides.verbs.as_slice() else {
+            panic!("expected one verb")
+        };
+        assert_eq!(verb.name, "privilege-rules");
+        assert_eq!(verb.tier, VerbTier::Caution);
+        assert_eq!(verb.mode, VerbMode::Relayed);
+        assert!(verb.writes && verb.dry_run);
+        let permissions = manifest.permissions;
+        assert_eq!(permissions.host.scope, HostScope::OptedIn);
+        assert_eq!(permissions.fs.read, ["$STATE"]);
+        assert_eq!(permissions.fs.write, ["$STATE"]);
+        assert_eq!(permissions.network.mode, NetworkMode::None);
+        assert_eq!(permissions.spawn.mode, SpawnMode::None);
+        assert!(permissions.events.is_empty());
+        assert!(permissions.connect_env_socket.is_empty());
+        let cases: &[(&[&str], bool)] = &[
+            (&["list"], false),
+            (
+                &[
+                    "add",
+                    "ID",
+                    "--tag",
+                    "tag",
+                    "--reason",
+                    "reason",
+                    "--expires",
+                    "expiry",
+                ],
+                true,
+            ),
+            (&["remove", "ID"], true),
+            (&["generate"], true),
+            (&["explain", "ID"], false),
+        ];
+        for (argv, writes) in cases {
+            let argv = argv
+                .iter()
+                .map(|arg| (*arg).to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                Command::parse(&argv).unwrap().policy(),
+                (verb.tier.clone(), *writes)
+            );
+        }
+    }
+}
