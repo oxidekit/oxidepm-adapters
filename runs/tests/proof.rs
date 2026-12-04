@@ -127,3 +127,131 @@ fn expands_profiles_in_declared_row_order() {
     assert_eq!(reply.data["rows"][1]["profile"], "pad");
     assert_ne!(reply.data["rows"][0]["profile"], Value::Null);
 }
+
+#[test]
+fn matches_must_forbidden_order_and_count_by_line() {
+    use oxidepm_adapter_runs::caps::Ended;
+    use oxidepm_adapter_runs::proof::{evaluate, RowLog, Spec};
+
+    let project = Project::new();
+    let spec = Spec::parse(
+        format!(
+            "{SPEC}
+[[expect]]
+id = 'unsafe'
+kind = 'must_not'
+text = 'HIDDEN OUTPUT'
+[[expect]]
+id = 'entered'
+kind = 'order'
+pattern = '^ENTER'
+after = 'ready'
+[[expect]]
+id = 'frames'
+kind = 'count'
+text = 'FRAME'
+min = 2
+max = 3
+"
+        )
+        .as_bytes(),
+        &project.cwd,
+    )
+    .unwrap();
+    let path = project.cwd.join("log");
+    let logs = [RowLog {
+        id: "game".into(),
+        profile: None,
+        exit: Ended::Exited(0),
+        log_path: path.clone(),
+    }];
+    for (contents, expected) in [
+        ("READY\nENTER\nFRAME\nFRAME\n", vec![]),
+        ("READY\nENTER\nFRAME FRAME\n", vec![("frames", 4)]),
+        (
+            "ENTER\nREADY\nHIDDEN OUTPUT\nFRAME\nFRAME\nFRAME\nFRAME\n",
+            vec![("unsafe", 2), ("entered", 3), ("frames", 4)],
+        ),
+        ("ENTER\nFRAME\nFRAME\n", vec![("ready", 1), ("entered", 3)]),
+        ("ENTER READY\nFRAME\nFRAME\n", vec![("entered", 3)]),
+    ] {
+        fs::write(&path, contents).unwrap();
+        let result = evaluate(&spec, &logs);
+        assert_eq!(result.proof_level, "bot-proven");
+        assert_eq!(result.passed, expected.is_empty());
+        assert_eq!(
+            result.rows[0]
+                .failures
+                .iter()
+                .map(|failure| (
+                    failure.expect_id.as_deref().unwrap(),
+                    failure.pattern_index.unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            expected,
+        );
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("HIDDEN OUTPUT"));
+    }
+}
+
+#[test]
+fn long_lines_cannot_hide_incomplete_marker_evidence() {
+    use oxidepm_adapter_runs::caps::Ended;
+    use oxidepm_adapter_runs::line_judge::FailureCode;
+    use oxidepm_adapter_runs::proof::{evaluate, RowLog, Spec};
+
+    let project = Project::new();
+    let spec = Spec::parse(SPEC.as_bytes(), &project.cwd).unwrap();
+    let path = project.cwd.join("log");
+    fs::write(&path, format!("READY\n{}\n", "x".repeat(2 * 1024 * 1024))).unwrap();
+    let result = evaluate(
+        &spec,
+        &[RowLog {
+            id: "game".into(),
+            profile: None,
+            exit: Ended::Exited(0),
+            log_path: path,
+        }],
+    );
+    assert!(!result.passed);
+    assert_eq!(
+        result.rows[0].failures[0].code,
+        FailureCode::ProofLogIncomplete
+    );
+}
+
+#[test]
+fn requires_a_must_expect_for_each_row_and_reports_exit_status() {
+    use oxidepm_adapter_runs::caps::{CapKind, Ended};
+    use oxidepm_adapter_runs::line_judge::FailureCode;
+    use oxidepm_adapter_runs::proof::{evaluate, RowLog, Spec};
+
+    let project = Project::new();
+    let spec = Spec::parse(
+        SPEC.split("[[expect]]").next().unwrap().as_bytes(),
+        &project.cwd,
+    )
+    .unwrap();
+    let path = project.cwd.join("log");
+    fs::write(&path, "READY\n").unwrap();
+    for (exit, code) in [
+        (Ended::Exited(0), FailureCode::NoPassLineDeclared),
+        (Ended::Exited(1), FailureCode::NonzeroExit),
+        (Ended::Signaled(15), FailureCode::Signaled),
+        (Ended::Capped(CapKind::Wall), FailureCode::Capped),
+    ] {
+        let result = evaluate(
+            &spec,
+            &[RowLog {
+                id: "game".into(),
+                profile: None,
+                exit,
+                log_path: path.clone(),
+            }],
+        );
+        assert!(!result.passed);
+        assert_eq!(result.rows[0].failures[0].code, code);
+    }
+}

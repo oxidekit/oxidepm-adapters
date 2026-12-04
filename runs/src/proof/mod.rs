@@ -1,7 +1,9 @@
 //! Run commands and evaluate their proof markers.
 
+mod evaluate;
 mod spec;
 
+pub use evaluate::{evaluate, Failure, ProofResult, RowLog, RowResult};
 pub use spec::Spec;
 
 use std::io;

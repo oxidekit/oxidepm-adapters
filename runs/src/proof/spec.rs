@@ -215,13 +215,11 @@ impl Spec {
             let (expect, scope) = raw_expect.compile(&indexes, &row_ids, &profiles)?;
             let mut used = false;
             for row in runs.iter_mut().filter(|row| scope.applies(row)) {
-                if let Rule::Order { after } = expect.rule {
-                    if !row.expects.contains(&after) {
-                        return Err(usage(&format!(
-                            "expect {} needs its earlier expect on every matching row and profile",
-                            expect.id
-                        )));
-                    }
+                if matches!(expect.rule, Rule::Order { after } if !row.expects.contains(&after)) {
+                    return Err(usage(&format!(
+                        "expect {} needs its earlier expect on every matching row and profile",
+                        expect.id
+                    )));
                 }
                 row.expects.push(index);
                 used = true;

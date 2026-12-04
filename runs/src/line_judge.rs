@@ -3,7 +3,7 @@
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,10 @@ pub enum FailureCode {
     Capped,
     Aborted,
     ProtectedPathChanged,
+    ProofCountMismatch,
+    ProofOrderMismatch,
+    ProofLogMissing,
+    ProofLogIncomplete,
 }
 
 impl FailureCode {
@@ -90,6 +94,10 @@ impl FailureCode {
             Self::Capped => "capped",
             Self::Aborted => "aborted",
             Self::ProtectedPathChanged => "protected_path_changed",
+            Self::ProofCountMismatch => "proof_count_mismatch",
+            Self::ProofOrderMismatch => "proof_order_mismatch",
+            Self::ProofLogMissing => "proof_log_missing",
+            Self::ProofLogIncomplete => "proof_log_incomplete",
         }
     }
 }
@@ -116,15 +124,25 @@ fn fail(code: FailureCode, text: impl Into<String>) -> RowVerdict {
     }
 }
 
-pub fn judge_row(row: &Row, input: &RowInput) -> RowVerdict {
-    match input.exit {
+pub(crate) fn judge_exit(exit: Ended) -> Option<RowVerdict> {
+    Some(match exit {
         Ended::Capped(kind) => fail(FailureCode::Capped, format!("{} cap reached", kind.name())),
         Ended::Aborted => fail(FailureCode::Aborted, "the adapter was stopping"),
         Ended::Signaled(signal) => fail(
             FailureCode::Signaled,
             format!("the program was ended by signal {signal}"),
         ),
-        Ended::Exited(0) => judge_log(row, input).unwrap_or_else(|_| {
+        Ended::Exited(0) => return None,
+        Ended::Exited(code) => fail(
+            FailureCode::NonzeroExit,
+            format!("the program exited with code {code}"),
+        ),
+    })
+}
+
+pub fn judge_row(row: &Row, input: &RowInput) -> RowVerdict {
+    judge_exit(input.exit).unwrap_or_else(|| {
+        judge_log(row, input).unwrap_or_else(|_| {
             if row.pass.is_none() {
                 no_pass_rule()
             } else {
@@ -133,55 +151,72 @@ pub fn judge_row(row: &Row, input: &RowInput) -> RowVerdict {
                     "the log could not be read to judge the pass line",
                 )
             }
-        }),
-        Ended::Exited(code) => fail(
-            FailureCode::NonzeroExit,
-            format!("the program exited with code {code}"),
-        ),
+        })
+    })
+}
+
+/// Scan bounded line prefixes. Return whether every line was read in full.
+pub(crate) fn scan_log(
+    path: &Path,
+    mut visit: impl FnMut(usize, &str) -> bool,
+) -> io::Result<bool> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("the log is not a regular file"));
     }
+    let mut complete = metadata.len() <= MAX_SCAN_BYTES;
+    let mut reader = BufReader::new(file.take(MAX_SCAN_BYTES));
+    let mut line = Vec::new();
+    let mut line_no = 0;
+    while (&mut reader)
+        .take(MAX_LINE_BYTES + 1)
+        .read_until(b'\n', &mut line)?
+        != 0
+    {
+        line_no += 1;
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        } else if line.len() as u64 > MAX_LINE_BYTES {
+            complete = false;
+            reader.skip_until(b'\n')?;
+        }
+        line.truncate(MAX_LINE_BYTES as usize);
+        if !visit(line_no, &String::from_utf8_lossy(&line)) {
+            return Ok(false);
+        }
+        line.clear();
+    }
+    Ok(complete)
 }
 
 fn judge_log(row: &Row, input: &RowInput) -> io::Result<RowVerdict> {
     let mut matches = 0;
     let needs = row.min_pass_count.max(1);
+    let mut forbidden = None;
     if row.pass.is_some() || !row.forbid.is_empty() {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&input.log_path)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("the log is not a regular file"));
-        }
-        let mut reader = BufReader::new(file.take(MAX_SCAN_BYTES));
-        let mut line = Vec::new();
-        let mut line_no = 0;
-        while (&mut reader)
-            .take(MAX_LINE_BYTES + 1)
-            .read_until(b'\n', &mut line)?
-            != 0
-        {
-            line_no += 1;
-            if line.last() == Some(&b'\n') {
-                line.pop();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-            } else if line.len() as u64 > MAX_LINE_BYTES {
-                reader.skip_until(b'\n')?;
+        scan_log(&input.log_path, |line_no, text| {
+            if row.forbid.iter().any(|rule| rule.0.is_match(text)) {
+                forbidden = Some(line_no);
+                return false;
             }
-            line.truncate(MAX_LINE_BYTES as usize);
-            let text = String::from_utf8_lossy(&line);
-            if row.forbid.iter().any(|rule| rule.0.is_match(&text)) {
-                return Ok(fail(
-                    FailureCode::ForbiddenLine,
-                    format!("a forbidden pattern matched log line {line_no}"),
-                ));
-            }
-            if matches < needs && row.pass.as_ref().is_some_and(|rule| rule.0.is_match(&text)) {
+            if matches < needs && row.pass.as_ref().is_some_and(|rule| rule.0.is_match(text)) {
                 matches += 1;
             }
-            line.clear();
-        }
+            true
+        })?;
+    }
+    if let Some(line_no) = forbidden {
+        return Ok(fail(
+            FailureCode::ForbiddenLine,
+            format!("a forbidden pattern matched log line {line_no}"),
+        ));
     }
 
     Ok(if row.pass.is_none() {
