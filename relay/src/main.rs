@@ -72,7 +72,7 @@ fn request_args<'a>(args: &[&'a str]) -> Result<(&'a str, &'a str, Source<'a>), 
         return Err(USAGE);
     }
     let (mut pane, mut peer, mut source) = (None, None, None);
-    for pair in args.chunks_exact(2) {
+    for pair in args.as_chunks::<2>().0 {
         match pair {
             ["--target", value] if pane.is_none() => pane = Some(*value),
             ["--peer", value] if peer.is_none() => peer = Some(*value),
