@@ -1,3 +1,4 @@
+use std::fs::{File, TryLockError};
 use std::io;
 use std::sync::Mutex;
 
@@ -392,7 +393,7 @@ fn a_concurrent_deploy_leaves_its_approval_unclaimed() {
     let args = plan_args();
     rig.approve(&args);
     let previous_reads = rig.ssh.commands();
-    let lock = std::fs::File::open(rig.state.path()).unwrap();
+    let lock = File::open(rig.state.path()).unwrap();
     lock.try_lock().unwrap();
 
     let approved = [&args[..], &["--approval", ID]].concat();
@@ -406,7 +407,24 @@ fn a_concurrent_deploy_leaves_its_approval_unclaimed() {
     assert_eq!(rig.inbox.row.lock().unwrap()["state"], "approved");
     rig.no_records();
 
+    // A child spawned by another test can inherit the lock until it execs.
     drop(lock);
+    assert!(
+        oxidepm_runtime_testkit::wait_for(5, || {
+            let probe = File::open(rig.state.path()).unwrap();
+            match probe.try_lock() {
+                Ok(()) => {
+                    probe.unlock().unwrap();
+                    true
+                }
+                Err(TryLockError::WouldBlock) => false,
+                Err(TryLockError::Error(error)) => {
+                    panic!("could not check deployment lock: {error}")
+                }
+            }
+        }),
+        "deployment lock stayed busy after release"
+    );
     let (passed, _) = rig.run(&approved);
     assert_eq!(passed.exit_code, 0, "{passed:?}");
 }
