@@ -43,6 +43,10 @@ impl Project {
     }
 
     fn call(&self, argv: &[&str], dry_run: bool) -> io::Result<Reply> {
+        self.call_as(argv, dry_run, "human")
+    }
+
+    fn call_as(&self, argv: &[&str], dry_run: bool, class: &str) -> io::Result<Reply> {
         execute(
             &self.state,
             &InvokeParams {
@@ -51,7 +55,7 @@ impl Project {
                 argv: argv.iter().map(|arg| (*arg).into()).collect(),
                 dry_run,
                 actor: ActorView {
-                    class: "human".into(),
+                    class: class.into(),
                     label: "cli".into(),
                 },
                 tty: false,
@@ -356,4 +360,165 @@ profile = "pad"
         fs::read_to_string(project.cwd.join("started")).unwrap(),
         "keyboard\ncontroller\n"
     );
+}
+
+#[test]
+fn terminal_approval_acknowledges_the_original_summary_once() {
+    use std::io::Write;
+
+    use oxidepm_runtime_testkit::{Adapter, Env};
+    use serde_json::json;
+
+    let env = Env::bare(&[]);
+    let package = Adapter::new(
+        env!("CARGO_MANIFEST_DIR"),
+        env!("CARGO_BIN_EXE_oxidepm-runs"),
+    )
+    .package();
+    let archive = env.dir.path().join("runs.tar.gz");
+    fs::write(&archive, &package.archive).unwrap();
+    let imported = env.cli_raw(&[
+        "adapter",
+        "import",
+        archive.to_str().unwrap(),
+        "--sha256",
+        &package.archive_sha,
+    ]);
+    assert_eq!(imported.code, 0, "{}", imported.all());
+    let enabled = env.cli_raw(&[
+        "adapter",
+        "enable",
+        "runs",
+        "--accept",
+        &package.fingerprint,
+    ]);
+    if enabled.code != 0
+        && enabled.stderr.contains("pass --allow-unenforced")
+        && (enabled.stderr.contains("requires the sandbox to enforce")
+            || enabled.stderr.contains("the sandbox self-test of 'runs' failed: oxidepm-sandbox: this system cannot enforce"))
+    {
+        writeln!(io::stderr().lock(), "Skipping terminal approval: {}", enabled.all().trim()).unwrap();
+        return;
+    }
+    assert_eq!(
+        enabled.code,
+        0,
+        "{}\n{}",
+        enabled.all(),
+        env.daemon_stderr()
+    );
+
+    let invoke = |args: &[&str]| env.cli_raw(&[&["--json", "runs-proof"], args].concat());
+    let result = |run: oxidepm_runtime_testkit::Run| {
+        assert_eq!(run.code, 0, "{}", run.all());
+        serde_json::from_str::<Value>(&run.stdout).unwrap()["result"].clone()
+    };
+    fs::write(env.project().join("proof.toml"), SPEC).unwrap();
+    let proof = result(invoke(&["run", "proof.toml"]));
+    let id = proof["run_id"].as_str().unwrap();
+    let file = env.adapter_state_dir("runs").join("runs/records.jsonl");
+    let history = fs::read(&file).unwrap();
+    let plan = result(invoke(&["ack", id, "--note", "Controllers checked"]));
+    let approval_id = plan["approval"]["id"].as_str().unwrap();
+    assert_eq!(plan["approval"]["kind"], "runs.proof.ack");
+    let inbox = env.rpc(json!({"type": "approval.list", "state": "pending"}));
+    assert_eq!(inbox["approvals"], json!([plan["approval"]]));
+    assert_eq!(fs::read(&file).unwrap(), history);
+    assert_eq!(result(invoke(&["show", id]))["proof_level"], "bot-proven");
+    let premature = invoke(&["ack", id, "--approval", approval_id]);
+    assert_ne!(premature.code, 0, "{}", premature.all());
+
+    approve_in_terminal(&env, approval_id);
+    let finished = result(invoke(&["ack", id, "--approval", approval_id]));
+    assert_eq!(finished["record"]["state"], "acknowledged");
+    assert_eq!(finished["record"]["detail"]["decider"], "human:cli");
+    assert_eq!(finished["record"]["detail"]["note"], "Controllers checked");
+    assert_eq!(finished["record"]["detail"]["approval_id"], approval_id);
+    assert_eq!(result(invoke(&["show", id]))["proof_level"], "player-seen");
+    let consumed = invoke(&["ack", id, "--approval", approval_id]);
+    assert_ne!(consumed.code, 0, "{}", consumed.all());
+    assert!(consumed.all().contains("consumed"), "{}", consumed.all());
+
+    let path = env
+        .adapter_state_dir("runs")
+        .join(proof["summary"].as_str().unwrap());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend(b"\n");
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(result(invoke(&["show", id]))["proof_level"], "bot-proven");
+}
+
+fn approve_in_terminal(env: &oxidepm_runtime_testkit::Env, id: &str) {
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: the two output pointers are live; the optional inputs are null.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    // SAFETY: openpty returned two new owned descriptors.
+    let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    let mut command = Command::new(&oxidepm_runtime_testkit::core_bins().cli);
+    command
+        .args(["approvals", "approve", id])
+        .env("HOME", &env.home)
+        .env("OXIDEPM_HOME", &env.home)
+        .env_remove("OXIDEPM_ACTOR")
+        .current_dir(env.project())
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave))
+        .stderr(Stdio::piped());
+    // SAFETY: setsid and ioctl run before exec, on the child's configured stdin.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    master.write_all(b"approve\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn acknowledgement_refuses_nonhuman_and_dry_run_calls() {
+    let project = Project::new();
+    let args = ["ack", "run-1"];
+    let error = project.call_as(&args, false, "ai").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    let error = project.call(&args, true).unwrap_err();
+    assert!(error.to_string().contains("requires a live invocation"));
+    assert_eq!(fs::read_dir(&project.state).unwrap().count(), 0);
+}
+
+#[test]
+fn the_documented_input_smoke_spec_runs() {
+    const SAMPLE: &str = include_str!("../examples/proof-sample.toml");
+    assert!(include_str!("../README.md").contains(SAMPLE));
+    let project = Project::new();
+    project.spec(SAMPLE);
+    let reply = project.call(&["run", "proof.toml"], false).unwrap();
+    assert_eq!(reply.exit_code, 0, "{}", reply.text);
+    assert_eq!(reply.data["proof_level"], "bot-proven");
+    assert_eq!(reply.data["rows"].as_array().unwrap().len(), 2);
 }

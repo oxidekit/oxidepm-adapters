@@ -33,6 +33,7 @@ pub enum State {
     Aborted,
     RolledBack,
     Refused,
+    Acknowledged,
 }
 
 impl State {

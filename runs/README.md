@@ -30,10 +30,14 @@ commands build on.
 | `oxidepm runs-flaky history NAME [--last N]` | List recent test scans. |
 | `oxidepm runs-timing pair SPEC [--rounds N]` | Compare baseline and candidate timing. |
 | `oxidepm runs-timing show NAME` | Read the last comparison. |
+| `oxidepm runs-proof run SPEC` | Run commands and check their log markers. |
+| `oxidepm runs-proof show RUN_ID` | Read the saved verdict and proof level. |
+| `oxidepm runs-proof ack RUN_ID [--note TEXT] [--approval ID]` | Request or record a human acknowledgement. |
 
 The global `--dry-run` flag shows what `noop`, `runs-exec`, `runs-campaign`,
-`runs-soak watch`, a write command in `runs-flaky` or `runs-timing pair` would
-do. It starts nothing, takes no lock and writes no record. Use `--json` for
+`runs-soak watch`, a write command in `runs-flaky`, `runs-timing pair` or
+`runs-proof run` would do. The preview starts no program, takes no lock and
+writes no record. Use `--json` for
 the full result.
 
 A campaign name is lower-case letters, digits, `-` and `_`, up to 64
@@ -442,6 +446,103 @@ end of a run makes the verdict `inconclusive`. Heavy background work can
 distort durations. The result identifies the run and peak load so you can
 repeat the comparison when the host is quieter. `max_load` defaults to half
 the available CPU count. CPU pressure data is optional.
+
+## Proof runs
+
+Preview and run a proof spec with `oxidepm --dry-run runs-proof run SPEC` and
+`oxidepm runs-proof run SPEC`. The spec file and all row working directories must be
+inside the invocation directory. Each row runs an argument array with a clean
+environment, its declared timeout, and a private combined stdout and stderr log.
+
+This complete spec runs an input smoke command with keyboard and controller profiles.
+Rows run once for each listed profile. A profile's environment overrides the
+row's declared values, and its extra arguments follow the row's arguments.
+
+```toml
+name = "input-smoke"
+source = "sample-build"
+tree = "sample-tree"
+
+[[rows]]
+id = "input"
+argv = ["sh", "-c", 'printf "%s\n" READY "glyph=$1" FRAME FRAME', "fixture"]
+timeout_secs = 10
+profile = ["keyboard", "controller"]
+
+[[profile]]
+name = "keyboard"
+env = { DEVICE = "keyboard" }
+extra_argv = ["keys"]
+
+[[profile]]
+name = "controller"
+env = { DEVICE = "controller" }
+extra_argv = ["pad"]
+
+[[expect]]
+id = "ready"
+kind = "must"
+text = "READY"
+
+[[expect]]
+id = "no_fatal"
+kind = "must_not"
+pattern = "^FATAL"
+
+[[expect]]
+id = "frames"
+kind = "count"
+text = "FRAME"
+count = 2
+
+[[expect]]
+id = "keys_glyph"
+kind = "must"
+text = "glyph=keys"
+profile = "keyboard"
+
+[[expect]]
+id = "pad_glyph"
+kind = "order"
+pattern = "^glyph=pad$"
+after = "ready"
+rows = ["input"]
+profile = "controller"
+```
+
+`name` identifies the proof. `source` and `tree` are optional labels.
+Each row needs an `id`, `argv` and a `timeout_secs` from 1 to 3300. A row can
+also specify `dir`, `env` and a list of `profile` names. Each expectation
+has a unique `id` and either literal `text` or a regular expression in
+`pattern`. Add `rows` to restrict it to listed IDs or `profile` to restrict
+it to one profile. Each row invocation needs at least one applicable `must`.
+
+- `must` requires a matching line.
+- `must_not` fails on any matching line.
+- `count` counts matching lines. Use an exact `count` or inclusive `min`
+  and `max` bounds. Either bound may be omitted.
+- `order` compares the first match with the first match of the earlier
+  expectation named by `after`. They must match on distinct lines in order.
+
+Failures name the expectation ID and its one-based position in the spec.
+A nonzero exit, a signal, a timeout or an incomplete log also fails the row.
+A spec can run up to 200 rows and 800 expectation checks including profiles.
+Proof checks use a 64 KiB line limit and a 64 MiB scan limit for each row log.
+
+A proof run records `bot-proven` with its PASS or FAIL verdict. A person can
+record that they saw the proof using the approval inbox.
+
+```sh
+oxidepm runs-proof ack RUN_ID --note "Checked input on both controllers"
+oxidepm approvals approve APPROVAL_ID
+oxidepm runs-proof ack RUN_ID --approval APPROVAL_ID
+oxidepm runs-proof show RUN_ID
+```
+
+The `runs.proof.ack` approval binds the run ID, summary checksum and note.
+The final acknowledgement consumes the approval and records its human
+decider. `show` reports `player-seen` while the acknowledgement matches
+the saved summary and the daemon confirms the consumed approval.
 
 ## Grant
 

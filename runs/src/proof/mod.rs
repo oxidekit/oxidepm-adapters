@@ -1,5 +1,6 @@
 //! Run commands and evaluate their proof markers.
 
+mod ack;
 mod evaluate;
 mod local;
 mod spec;
@@ -11,6 +12,7 @@ use std::io;
 use std::path::Path;
 
 use oxidepm_adapter_proto::messages::InvokeParams;
+use oxidepm_adapter_runs_kit::approval::HostCall;
 use serde_json::json;
 
 use crate::verbs::{usage, Reply};
@@ -18,12 +20,19 @@ use crate::verbs::{usage, Reply};
 const USAGE: &str =
     "usage: runs-proof run SPEC | show RUN_ID | ack RUN_ID [--note TEXT] [--approval ID]";
 
-pub(crate) fn invoke(state: &Path, call: &InvokeParams) -> io::Result<Reply> {
-    let [sub, path] = call.argv.as_slice() else {
+pub(crate) fn invoke(
+    state: &Path,
+    call: &InvokeParams,
+    host: Option<&dyn HostCall>,
+) -> io::Result<Reply> {
+    let [sub, path, args @ ..] = call.argv.as_slice() else {
         return Err(usage(USAGE));
     };
-    if sub != "run" {
-        return Err(usage(USAGE));
+    match sub.as_str() {
+        "show" if args.is_empty() => return ack::show(state, host, path),
+        "ack" => return ack::ack(state, call, host, path, args),
+        "run" if args.is_empty() => {}
+        _ => return Err(usage(USAGE)),
     }
     let cwd = Path::new(&call.cwd);
     if !call.dry_run {

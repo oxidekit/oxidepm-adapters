@@ -1,0 +1,49 @@
+name = "input-smoke"
+source = "sample-build"
+tree = "sample-tree"
+
+[[rows]]
+id = "input"
+argv = ["sh", "-c", 'printf "%s\n" READY "glyph=$1" FRAME FRAME', "fixture"]
+timeout_secs = 10
+profile = ["keyboard", "controller"]
+
+[[profile]]
+name = "keyboard"
+env = { DEVICE = "keyboard" }
+extra_argv = ["keys"]
+
+[[profile]]
+name = "controller"
+env = { DEVICE = "controller" }
+extra_argv = ["pad"]
+
+[[expect]]
+id = "ready"
+kind = "must"
+text = "READY"
+
+[[expect]]
+id = "no_fatal"
+kind = "must_not"
+pattern = "^FATAL"
+
+[[expect]]
+id = "frames"
+kind = "count"
+text = "FRAME"
+count = 2
+
+[[expect]]
+id = "keys_glyph"
+kind = "must"
+text = "glyph=keys"
+profile = "keyboard"
+
+[[expect]]
+id = "pad_glyph"
+kind = "order"
+pattern = "^glyph=pad$"
+after = "ready"
+rows = ["input"]
+profile = "controller"
