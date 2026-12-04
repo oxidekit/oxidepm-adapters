@@ -109,12 +109,33 @@ fn go(dir: &Path) -> Result<GeneratedApp, String> {
             if words.next()? != "module" {
                 return None;
             }
-            words.next()?.trim_matches('"').rsplit('/').next()
+            Some(go_module_name(words.next()?.trim_matches('"')))
         })
         .unwrap_or("app");
     let mut app = GeneratedApp::new(name, "go");
     app.script = Some(".");
     Ok(app)
+}
+
+fn go_module_name(path: &str) -> &str {
+    let (prefix, basename) = path.rsplit_once('/').unwrap_or(("", path));
+    match prefix.rsplit_once('/') {
+        Some((parent, project))
+            if !parent.is_empty() && !project.is_empty() && is_go_major_suffix(basename) =>
+        {
+            project
+        }
+        _ => basename,
+    }
+}
+
+fn is_go_major_suffix(component: &str) -> bool {
+    component.strip_prefix('v').is_some_and(|digits| {
+        !digits.is_empty()
+            && !digits.starts_with('0')
+            && digits != "1"
+            && digits.bytes().all(|digit| digit.is_ascii_digit())
+    })
 }
 
 fn unique_name(raw: &str, taken: &mut HashSet<String>) -> String {

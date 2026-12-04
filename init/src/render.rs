@@ -103,6 +103,53 @@ mod tests {
     }
 
     #[test]
+    fn go_module_names_distinguish_major_versions_from_basenames() {
+        let dir = tempfile::tempdir().unwrap();
+        for (module, name) in [
+            ("example.com/team/httpd", "httpd"),
+            ("\"example.com/team/httpd/v10\"", "httpd"),
+            ("example.com/team/httpd/v999999999999999999999", "httpd"),
+            ("gopkg.in/yaml.v3", "yaml-v3"),
+            ("example.com/team/httpd/tools", "tools"),
+            ("example.com/team/httpd/v1", "v1"),
+            ("example.com/team/httpd/v02", "v02"),
+            ("example.com/v2", "v2"),
+            ("v2", "v2"),
+        ] {
+            fs::write(dir.path().join("go.mod"), format!("module {module}\n")).unwrap();
+            let generated = render(dir.path()).unwrap();
+            let specs = ConfigFile::from_toml(&generated)
+                .unwrap()
+                .into_specs(dir.path())
+                .unwrap();
+            assert_eq!(specs[0].name, name, "{module}");
+            assert_eq!(specs[0].mode.as_str(), "go");
+            assert_eq!(specs[0].command, ".");
+        }
+    }
+
+    #[test]
+    fn a_versioned_go_module_uses_the_existing_name_collision_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("package.json"), r#"{"name":"httpd"}"#).unwrap();
+        fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/team/httpd/v2\n",
+        )
+        .unwrap();
+        let generated = render(dir.path()).unwrap();
+        let specs = ConfigFile::from_toml(&generated)
+            .unwrap()
+            .into_specs(dir.path())
+            .unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "httpd");
+        assert_eq!(specs[0].mode.as_str(), "npm");
+        assert_eq!(specs[1].name, "httpd-2");
+        assert_eq!(specs[1].mode.as_str(), "go");
+    }
+
+    #[test]
     fn cargo_and_node_in_same_dir_deduplicates_names() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("Cargo.toml"), "[package]\nname = 'app'").unwrap();
