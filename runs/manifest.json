@@ -62,6 +62,16 @@
         "args_summary": "scan NAME [OPTIONS] -- PROGRAM [ARGS...] | known add|list|remove NAME [ARGS...] | history NAME [--last N]"
       },
       {
+        "name": "runs-proof",
+        "summary": "Run commands and check their proof markers.",
+        "tier": "caution",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 3600,
+        "args_summary": "run SPEC | show RUN_ID | ack RUN_ID [--note TEXT] [--approval ID]"
+      },
+      {
         "name": "runs-timing",
         "summary": "Compare baseline and candidate command timing.",
         "tier": "caution",

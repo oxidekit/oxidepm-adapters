@@ -6,6 +6,7 @@ pub mod exec;
 mod files;
 pub mod flaky;
 pub mod line_judge;
+pub mod proof;
 pub mod record;
 mod result_json;
 pub mod skeleton;
