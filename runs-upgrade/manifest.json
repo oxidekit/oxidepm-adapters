@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "name": "runs-upgrade",
+  "version": "0.5.0",
+  "kind": "tool",
+  "summary": "Upgrade opted-in apps one at a time with a health gate.",
+  "tags": ["runs-upgrade"],
+  "protocol": [1],
+  "min_daemon": "0.5.0",
+  "exec": "oxidepm-runs-upgrade",
+  "provides": {
+    "verbs": [
+      {
+        "name": "runs-upgrade",
+        "summary": "Plan or perform an approved rolling upgrade.",
+        "tier": "dangerous",
+        "mode": "relayed",
+        "writes": true,
+        "dry_run": true,
+        "max_runtime_secs": 3600,
+        "args_summary": "rolling SPEC [--request | --approval ID] | status NAME"
+      }
+    ]
+  },
+  "permissions": {
+    "host": {"level": "lifecycle", "scope": "opted-in"},
+    "events": [],
+    "env_pass": [],
+    "network": {"mode": "none"},
+    "fs": {"read": ["any"], "write": ["$STATE", "$CWD"]},
+    "spawn": {"mode": "none"},
+    "memory_mb": 64,
+    "requires_enforcement": ["network", "fs_write"]
+  }
+}

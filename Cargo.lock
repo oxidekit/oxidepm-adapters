@@ -2188,6 +2188,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidepm-adapter-runs-upgrade"
+version = "0.5.0"
+dependencies = [
+ "oxidepm-adapter-proto",
+]
+
+[[package]]
 name = "oxidepm-adapter-runtime-go"
 version = "0.5.0"
 dependencies = [
