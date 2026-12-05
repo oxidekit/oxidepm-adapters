@@ -25,10 +25,11 @@ pub(crate) fn restart(
     host: &dyn HostCall,
     instance: &Instance,
     deadline: Instant,
-    mut sleep: impl FnMut(Duration),
+    mut sleep: impl FnMut(Duration) -> io::Result<()>,
 ) -> Result<(), RestartFailure> {
     const RETRY: Duration = Duration::from_secs(15);
     loop {
+        crate::check_stop()?;
         let response = host
             .request(restart_request(instance.id))
             .map_err(|error| RestartFailure {
@@ -37,7 +38,7 @@ pub(crate) fn restart(
             })?;
         if response["type"] == "error" {
             if response["code"] == "E_RATE_LIMITED" && Instant::now() + RETRY < deadline {
-                sleep(RETRY);
+                sleep(RETRY)?;
                 if Instant::now() < deadline {
                     continue;
                 }
@@ -131,16 +132,27 @@ pub(crate) fn wait(
     };
     let mut snapshot = first;
     loop {
+        crate::check_stop()?;
         if gate.observe(&snapshot, Instant::now())? {
             return Ok(());
         }
-        std::thread::sleep(
-            Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())),
-        );
+        pause(Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())))?;
         if Instant::now() >= deadline {
             return Err(timeout());
         }
         snapshot = sample(host, instance)?;
+    }
+}
+
+pub(crate) fn pause(duration: Duration) -> io::Result<()> {
+    let until = Instant::now() + duration;
+    loop {
+        crate::check_stop()?;
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
     }
 }
 
@@ -223,7 +235,8 @@ mod tests {
         ]);
         let mut waits = Vec::new();
         restart(&host, &instance(), Instant::now() + RETRY * 3, |wait| {
-            waits.push(wait)
+            waits.push(wait);
+            Ok(())
         })
         .unwrap();
         assert_eq!(waits, [RETRY, RETRY]);

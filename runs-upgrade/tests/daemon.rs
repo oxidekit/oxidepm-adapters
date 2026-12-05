@@ -520,6 +520,32 @@ fn interrupted_resume_refuses_a_target_that_matches_neither_hash() {
 }
 
 #[test]
+fn interrupted_stop_signal_records_the_interruption_and_reports_partial_progress() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let (_, output) = fixture.signal_during_second_start(libc::SIGTERM);
+    let run = Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    };
+    let states = ["upgraded", "pending", "untouched"];
+    let headline = "PARTIAL: 1 upgraded, 0 rolled back, 1 untouched";
+    report(run, 1, headline, &states);
+    assert_eq!(fixture.journal().last().unwrap()["step"], "interrupted");
+    report(
+        fixture
+            .env
+            .cli_raw(&["--json", "runs-upgrade", "status", "release"]),
+        1,
+        headline,
+        &states,
+    );
+    refused(fixture.rolling(&["--request"]), "resume");
+}
+
+#[test]
 fn good_version_passes_and_keeps_the_previous_file() {
     let Some(fixture) = Fixture::new() else {
         return;

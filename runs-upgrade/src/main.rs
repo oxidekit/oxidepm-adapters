@@ -1,12 +1,15 @@
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult, OutputStream};
+use oxidepm_adapter_runs::STOPPING;
 use oxidepm_adapter_runs_upgrade::{invoke, NAME};
 use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
 use serde_json::json;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::{interval_at, Instant};
 
 struct Upgrade {
@@ -17,7 +20,9 @@ struct Upgrade {
 #[async_trait]
 impl Service for Upgrade {
     async fn event(self: Arc<Self>, _: EventParams) {}
-    async fn shutdown(self: Arc<Self>) {}
+    async fn shutdown(self: Arc<Self>) {
+        STOPPING.store(true, Ordering::Relaxed);
+    }
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
         let relay = out.clone();
@@ -49,6 +54,21 @@ impl Service for Upgrade {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let mut terminate = signal(SignalKind::terminate()).unwrap_or_else(|error| {
+        eprintln!("{NAME}: could not listen for SIGTERM: {error}");
+        std::process::exit(1);
+    });
+    let mut interrupt = signal(SignalKind::interrupt()).unwrap_or_else(|error| {
+        eprintln!("{NAME}: could not listen for SIGINT: {error}");
+        std::process::exit(1);
+    });
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {},
+            _ = interrupt.recv() => {},
+        }
+        STOPPING.store(true, Ordering::Relaxed);
+    });
     let exit = run_with_host(NAME, env!("CARGO_PKG_VERSION"), |init, host| Upgrade {
         host,
         state: PathBuf::from(&init.paths.state),

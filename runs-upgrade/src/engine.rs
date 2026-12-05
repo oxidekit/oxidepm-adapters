@@ -14,7 +14,7 @@ use crate::plan::{Continuation, Instance, Plan};
 use crate::project::Project;
 use crate::recovery::{files_error, Files, Next};
 use crate::swap::{self, previous_path, Swapped};
-use crate::{report, Emit, NAME};
+use crate::{check_stop, report, Emit, NAME};
 
 pub(crate) struct Engine<'a> {
     pub host: &'a dyn HostCall,
@@ -54,6 +54,14 @@ impl Failure {
             reason: reason.to_string(),
             manual: Vec::new(),
         }
+    }
+
+    fn operation(error: io::Error) -> Self {
+        let mut failure = Self::failed(&error);
+        if error.kind() == io::ErrorKind::Interrupted {
+            failure.state = State::Aborted;
+        }
+        failure
     }
 }
 
@@ -106,10 +114,12 @@ impl Engine<'_> {
                 index,
                 instance,
             };
-            let outcome = match self.plan.continuation.get(index) {
-                Some(step) => self.continue_instance(&mut progress, step),
-                None => self.upgrade(&mut progress),
-            };
+            let outcome = check_stop().map_err(Failure::operation).and_then(|()| {
+                match self.plan.continuation.get(index) {
+                    Some(step) => self.continue_instance(&mut progress, step),
+                    None => self.upgrade(&mut progress),
+                }
+            });
             if let Err(failure) = outcome {
                 final_state = failure.state;
                 detail["app"] = json!(instance.app);
@@ -128,6 +138,14 @@ impl Engine<'_> {
                     json!({"app": instance.app, "previous": previous, "remove_command": remove, "gate": instance.gate}),
                 );
             }
+        }
+        if final_state == State::Aborted {
+            journal.append(json!({
+                "step": "interrupted",
+                "run_id": run.run_id,
+                "app": detail["app"],
+                "reason": detail["reason"],
+            }))?;
         }
         let (code, mut result) = report::build(self.host, state, &self.plan.name)?;
         if code != 0 && final_state == State::Passed {
@@ -290,7 +308,10 @@ impl Engine<'_> {
                     )
                     .map_err(Failure::failed);
             }
-            Err(failure) => (failure.error.to_string(), !failure.refused),
+            Err(failure) => {
+                check_stop().map_err(Failure::operation)?;
+                (failure.error.to_string(), !failure.refused)
+            }
         };
         progress
             .append(
@@ -325,6 +346,7 @@ impl Engine<'_> {
         } else {
             ("restarting", "restarted", Phase::Restarted)
         };
+        check_stop()?;
         let first = health::sample(self.host, instance)?;
         let recovering_restart =
             matches!(saved.phase, Phase::Restarting | Phase::RollbackRestarting);
@@ -336,7 +358,7 @@ impl Engine<'_> {
             // A restart may have reached the daemon before the adapter could journal
             // its reply. If the app changed since the intent, gate the current process.
             if !recovering_restart || saved.restart == Some(current) {
-                health::restart(self.host, instance, deadline, std::thread::sleep)?;
+                health::restart(self.host, instance, deadline, health::pause)?;
             }
             progress.append(restarted, json!({}))?;
             let first = health::sample(self.host, instance)?;
@@ -365,6 +387,7 @@ impl Engine<'_> {
         reason: &str,
     ) -> Failure {
         let restored = (|| -> io::Result<()> {
+            check_stop()?;
             if let Some(swapped) = swapped {
                 swapped.restore(progress.instance)?;
             }
@@ -386,6 +409,9 @@ impl Engine<'_> {
                     "reason": reason, "gate": progress.instance.gate, "restarted": saved.restart_after_restore,
                 });
                 with_journal_result(progress.append("rolled_back", event), failure)
+            }
+            Err(error) if check_stop().is_err() && error.kind() == io::ErrorKind::Interrupted => {
+                Failure::operation(error)
             }
             Err(error) => {
                 self.rollback_failed(progress, &format!("{reason}; rollback failed: {error}"))

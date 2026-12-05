@@ -13,10 +13,11 @@ mod swap;
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult, OutputStream};
-use oxidepm_adapter_runs::{caps::MAX_WALL_SECS, skeleton::valid_campaign};
+use oxidepm_adapter_runs::{caps::MAX_WALL_SECS, skeleton::valid_campaign, STOPPING};
 use oxidepm_adapter_runs_kit::{
     actor::require_human,
     approval::{Gate, HostCall},
@@ -167,6 +168,7 @@ fn dispatch(
                 plan: &plan,
                 deadline,
             };
+            check_stop()?;
             let approval = gate.consume(&plan.approval, id)?;
             engine.run(state, &approval, emit)
         }
@@ -204,6 +206,17 @@ fn print_plan(plan: &Plan, emit: &mut Emit<'_>) {
         OutputStream::Stdout,
         &format!("Plan digest: {}", plan.approval.digest()),
     );
+}
+
+fn check_stop() -> io::Result<()> {
+    if STOPPING.load(Ordering::Relaxed) {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "upgrade interrupted",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn usage(message: &str, emit: &mut Emit<'_>) -> io::Result<(i32, Value)> {
