@@ -2122,6 +2122,18 @@ dependencies = [
 [[package]]
 name = "oxidepm-adapter-repo"
 version = "0.5.0"
+dependencies = [
+ "async-trait",
+ "oxidepm-adapter-proto",
+ "oxidepm-adapter-sdk",
+ "oxidepm-runtime-testkit",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+]
 
 [[package]]
 name = "oxidepm-adapter-runs"

@@ -5,3 +5,21 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Read-only repository observations for OxidePM"
+
+[[bin]]
+name = "oxidepm-repo"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+oxidepm-adapter-proto.workspace = true
+oxidepm-adapter-sdk = { path = "../sdk" }
+rustix = { version = "1", features = ["event", "fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+oxidepm-runtime-testkit = { path = "../runtime-testkit" }
+tempfile = "3"
