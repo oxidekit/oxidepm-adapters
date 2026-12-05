@@ -1,6 +1,7 @@
 //! Private privilege rule drafts and operator approval.
 #![forbid(unsafe_code)]
 
+mod audit;
 mod deny;
 mod generated;
 mod proposal;
@@ -11,6 +12,7 @@ mod shape;
 
 use std::io;
 use std::path::{self, PathBuf};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use generated::Generated;
@@ -33,7 +35,7 @@ const PASSWORD_WARNING: &str = "This feature is worthless while an agent can rea
 type Fault = (&'static str, &'static str);
 const COMMAND: Fault = (
     "invalid_command",
-    "Expected list, add, remove, generate, explain, proposals, adopt, request, or check.",
+    "Expected list, add, remove, generate, explain, proposals, adopt, request, check, attest, audit, or status.",
 );
 const STATE: Fault = (
     "state_unavailable",
@@ -79,6 +81,14 @@ enum Command<'a> {
     },
     Request(&'a str),
     Check(&'a str),
+    Attest {
+        digest: &'a str,
+        note: &'a str,
+    },
+    Audit {
+        json: bool,
+    },
+    Status,
 }
 
 impl<'a> Command<'a> {
@@ -100,19 +110,28 @@ impl<'a> Command<'a> {
             ["request"] => Ok(Self::Request("install generated rules")),
             ["request", "--purpose", purpose] => Ok(Self::Request(purpose)),
             ["check", id] => Ok(Self::Check(id)),
+            ["attest", digest] => Ok(Self::Attest { digest, note: "" }),
+            ["attest", digest, "--note", note] => Ok(Self::Attest { digest, note }),
+            ["audit"] => Ok(Self::Audit { json: false }),
+            ["audit", "--json"] => Ok(Self::Audit { json: true }),
+            ["status"] => Ok(Self::Status),
             _ => Err(COMMAND),
         }
     }
 
     const fn policy(self) -> (VerbTier, bool) {
         match self {
-            Self::List | Self::Explain(_) | Self::Proposals => (VerbTier::Caution, false),
+            Self::List | Self::Explain(_) | Self::Proposals | Self::Status => {
+                (VerbTier::Caution, false)
+            }
             Self::Add { .. }
             | Self::Remove(_)
             | Self::Generate
             | Self::Adopt { .. }
             | Self::Request(_)
-            | Self::Check(_) => (VerbTier::Caution, true),
+            | Self::Check(_)
+            | Self::Attest { .. }
+            | Self::Audit { .. } => (VerbTier::Caution, true),
         }
     }
 }
@@ -122,6 +141,7 @@ pub struct DraftService {
     state: Result<StateDir, Fault>,
     lock: Mutex<()>,
     host: Option<Host>,
+    audit_settings: Result<audit::Settings, Fault>,
 }
 
 impl DraftService {
@@ -131,11 +151,16 @@ impl DraftService {
         if state.is_ok() {
             let _ = StateDir::open(state_path.join("proposals"));
         }
+        let audit_settings = state
+            .as_ref()
+            .map_err(|error| *error)
+            .and_then(audit::Settings::load);
         Self {
             state_path,
             state,
             lock: Mutex::new(()),
             host: None,
+            audit_settings,
         }
     }
 
@@ -143,6 +168,17 @@ impl DraftService {
         let mut service = Self::new(state_path);
         service.host = Some(host);
         service
+    }
+
+    pub fn audit_interval(&self) -> Option<Duration> {
+        self.audit_settings.ok().map(audit::Settings::interval)
+    }
+
+    pub async fn audit_tick(&self, now: DateTime<Utc>) {
+        let _lock = self.lock.lock().await;
+        if let (Ok(state), Ok(settings)) = (&self.state, self.audit_settings) {
+            let _ = audit::run(state, settings, now);
+        }
     }
 
     pub async fn handle(&self, call: &InvokeParams, now: DateTime<Utc>) -> InvokeResult {
@@ -183,6 +219,21 @@ impl DraftService {
             Command::Check(id) => {
                 return request::check(self.approval_host()?, state, &self.state_path, id, now)
                     .await;
+            }
+            Command::Attest { digest, note } => {
+                return receipt::attest(state, &self.state_path, digest, note, now);
+            }
+            Command::Audit { json } => {
+                let report = audit::run(state, self.audit_settings?, now)?;
+                return Ok(if json {
+                    report
+                } else {
+                    audit::display(report, true)
+                });
+            }
+            Command::Status => {
+                self.audit_settings?;
+                return audit::status(state, now).map(|report| audit::display(report, false));
             }
             _ => {}
         }
@@ -238,10 +289,14 @@ impl DraftService {
             Command::Generate => {
                 let config = Config::load(state)?;
                 let generated = Generated::new(&config, &rules, now, false)?;
-                let path = generated.save(&self.state_path)?;
+                let path = generated.save(state, &self.state_path)?;
                 Ok(generated.metadata(&path))
             }
-            Command::Proposals | Command::Check(_) => unreachable!("handled before loading rules"),
+            Command::Proposals
+            | Command::Check(_)
+            | Command::Attest { .. }
+            | Command::Audit { .. }
+            | Command::Status => unreachable!("handled before loading rules"),
             Command::Adopt { name, tag } => {
                 let (metadata, digest) = proposal::adopt(
                     state,
@@ -260,7 +315,7 @@ impl DraftService {
                 let host = self.approval_host()?;
                 let config = Config::load(state)?;
                 let generated = Generated::new(&config, &rules, now, true)?;
-                request::request(host, &self.state_path, generated, purpose).await
+                request::request(host, state, &self.state_path, generated, purpose).await
             }
             Command::Explain(id) => {
                 let rule = rules.0.get(id).ok_or(UNKNOWN)?;
@@ -344,6 +399,11 @@ mod tests {
             (&["request"], true),
             (&["request", "--purpose", "purpose"], true),
             (&["check", "id"], true),
+            (&["attest", "digest"], true),
+            (&["attest", "digest", "--note", "note"], true),
+            (&["audit"], true),
+            (&["audit", "--json"], true),
+            (&["status"], false),
         ];
         for (argv, writes) in cases {
             let argv = argv

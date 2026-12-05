@@ -75,6 +75,10 @@ impl Fixture {
         fixture
     }
 
+    fn receipt(&self) -> Vec<u8> {
+        fs::read(self.state.path().join("receipt.json")).unwrap()
+    }
+
     fn send(&mut self, frame: &Value) {
         writeln!(self.input, "{frame}").unwrap();
         self.input.flush().unwrap();
@@ -188,12 +192,13 @@ fn request_binds_the_generated_digest() {
 fn check_requires_an_approved_unchanged_request() {
     let mut fixture = Fixture::new();
     fixture.ok(&["request"]);
+    let before = fixture.receipt();
     fixture.refuses(&["check", APPROVAL_ID], "approval_required");
     assert_eq!(fixture.approval["state"], "pending");
     fixture.approval["state"] = json!("approved");
     fixture.approval["requester"] = json!("adapter:other");
     fixture.refuses(&["check", APPROVAL_ID], "approval_unavailable");
-    assert!(!fixture.state.path().join("receipt.json").exists());
+    assert_eq!(fixture.receipt(), before);
     fixture.approval["requester"] = json!("adapter:privilege-rules");
     assert_eq!(fixture.ok(&["check", APPROVAL_ID])["validation"], "checked");
 }
@@ -203,6 +208,7 @@ fn changing_rules_after_request_voids_it() {
     for state in ["pending", "approved"] {
         let mut fixture = Fixture::new();
         fixture.ok(&["request"]);
+        let before = fixture.receipt();
         fixture.approval["state"] = json!(state);
         fixture.ok(&["remove", "REPORT"]);
         fixture.refuses(&["check", APPROVAL_ID], "changed_rules");
@@ -214,7 +220,7 @@ fn changing_rules_after_request_voids_it() {
                 "consumed"
             }
         );
-        assert!(!fixture.state.path().join("receipt.json").exists());
+        assert_eq!(fixture.receipt(), before);
     }
 }
 
@@ -222,11 +228,12 @@ fn changing_rules_after_request_voids_it() {
 fn broken_generated_file_is_flagged_by_the_shape_guard() {
     let mut fixture = Fixture::new();
     let requested = fixture.ok(&["request"]);
+    let before = fixture.receipt();
     fs::write(requested["path"].as_str().unwrap(), b"not a rule\n").unwrap();
     fixture.approval["state"] = json!("approved");
     fixture.refuses(&["check", APPROVAL_ID], "invalid_rule_file");
     assert_eq!(fixture.approval["state"], "consumed");
-    assert!(!fixture.state.path().join("receipt.json").exists());
+    assert_eq!(fixture.receipt(), before);
 }
 
 #[test]
@@ -281,12 +288,13 @@ fn approval_is_single_use() {
 fn expired_approval_is_refused() {
     let mut fixture = Fixture::new();
     fixture.ok(&["request"]);
+    let before = fixture.receipt();
     fixture.approval["state"] = json!("expired");
     fixture.refuses(&["check", APPROVAL_ID], "approval_required");
     fixture.approval["state"] = json!("approved");
     fixture.approval["expires_at"] = json!(Utc::now() - TimeDelta::seconds(1));
     fixture.refuses(&["check", APPROVAL_ID], "approval_required");
-    assert!(!fixture.state.path().join("receipt.json").exists());
+    assert_eq!(fixture.receipt(), before);
 }
 
 #[test]

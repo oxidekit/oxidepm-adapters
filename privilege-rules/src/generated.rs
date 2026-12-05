@@ -1,13 +1,11 @@
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use oxidepm_adapter_kit::{scrub::digest_hex, state::StateDir};
 use serde_json::{json, Value};
 
 use crate::{
+    receipt::{Receipt, RuleExpiries, Snapshot},
     rule::{self, Config, Rules},
     shape, Fault, CHANGED, MAX_STATE_BYTES, STATE,
 };
@@ -15,8 +13,9 @@ use crate::{
 pub(crate) struct Generated {
     grantee: String,
     text: String,
+    installable: bool,
     pub digest: String,
-    pub rule_expiries: BTreeMap<String, DateTime<Utc>>,
+    pub rule_expiries: RuleExpiries,
 }
 
 impl Generated {
@@ -37,15 +36,16 @@ impl Generated {
                 return Err(CHANGED);
             }
         }
-        let text = match shape::render(&config.grantee, &active) {
-            Ok(text) => text,
-            Err(_) if !strict => rule::render(&active),
+        let (text, installable) = match shape::render(&config.grantee, &active) {
+            Ok(text) => (text, true),
+            Err(_) if !strict => (rule::render(&active), false),
             Err(error) => return Err(error),
         };
         Ok(Self {
             grantee: config.grantee.clone(),
             digest: digest_hex(text.as_bytes()),
             text,
+            installable,
             rule_expiries: active
                 .iter()
                 .map(|rule| (rule.command.id.clone(), rule.expires))
@@ -61,12 +61,24 @@ impl Generated {
         format!("{} rules for {}", self.rule_expiries.len(), self.grantee)
     }
 
-    pub(crate) fn save(&self, state_path: &Path) -> Result<PathBuf, Fault> {
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            digest: self.digest.clone(),
+            rule_expiries: self.rule_expiries.clone(),
+        }
+    }
+
+    pub(crate) fn save(&self, state: &StateDir, state_path: &Path) -> Result<PathBuf, Fault> {
+        let receipt = self.installable.then(|| Receipt::load(state)).transpose()?;
         let name = self.name();
         let path = Path::new("generated").join(&name);
         let dir = StateDir::open(state_path.join("generated")).map_err(|_| STATE)?;
         dir.write_private(&name, self.text.as_bytes())
             .map_err(|_| STATE)?;
+        if let Some(mut receipt) = receipt {
+            receipt.generated = Some(self.snapshot());
+            receipt.save(state)?;
+        }
         Ok(path)
     }
 

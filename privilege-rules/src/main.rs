@@ -8,18 +8,51 @@ use oxidepm_adapter_privilege_rules::DraftService;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{run_with_host, Exit, Output, Service};
 
-struct Adapter(DraftService);
+use tokio::{
+    sync::Mutex,
+    task::JoinHandle,
+    time::{interval, MissedTickBehavior},
+};
+
+struct Adapter {
+    service: Arc<DraftService>,
+    audit_timer: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Adapter {
+    fn new(service: DraftService) -> Self {
+        let service = Arc::new(service);
+        let audit_timer = service.audit_interval().map(|period| {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                let mut ticks = interval(period);
+                ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    ticks.tick().await;
+                    service.audit_tick(Utc::now()).await;
+                }
+            })
+        });
+        Self {
+            service,
+            audit_timer: Mutex::new(audit_timer),
+        }
+    }
+}
 
 #[async_trait]
 impl Service for Adapter {
     async fn event(self: Arc<Self>, _event: EventParams) {}
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
-        let response = self.0.handle(&call, Utc::now()).await;
+        let response = self.service.handle(&call, Utc::now()).await;
         if let Some(value) = &response.result {
             if response.exit_code == 0 {
-                if let Some(instructions) = value["instructions"].as_str() {
-                    out.stdout(format!("{instructions}\n"));
+                if let Some(text) = value["instructions"]
+                    .as_str()
+                    .or_else(|| value["display"].as_str())
+                {
+                    out.stdout(format!("{text}\n"));
                 } else {
                     out.stdout(format!("{value}\n"));
                 }
@@ -30,7 +63,12 @@ impl Service for Adapter {
         response
     }
 
-    async fn shutdown(self: Arc<Self>) {}
+    async fn shutdown(self: Arc<Self>) {
+        if let Some(timer) = self.audit_timer.lock().await.take() {
+            timer.abort();
+            let _ = timer.await;
+        }
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -39,7 +77,7 @@ async fn main() {
         "privilege-rules",
         env!("CARGO_PKG_VERSION"),
         |init, host| {
-            Adapter(DraftService::with_host(
+            Adapter::new(DraftService::with_host(
                 init.paths.state.clone().into(),
                 host,
             ))

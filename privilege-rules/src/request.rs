@@ -38,6 +38,7 @@ pub(crate) async fn note(host: &Host, event: &str, count: usize, digest: Option<
 
 pub(crate) async fn request(
     host: &Host,
+    state: &StateDir,
     state_path: &Path,
     generated: Generated,
     purpose: &str,
@@ -45,7 +46,7 @@ pub(crate) async fn request(
     if purpose.trim().is_empty() || clean_line(purpose, 256) != purpose {
         return Err(INVALID_NOTE);
     }
-    let path = state_path.join(generated.save(state_path)?);
+    let path = state_path.join(generated.save(state, state_path)?);
     let approval = ApprovalClient::new(host, "privilege-rules")
         .request(
             KIND,
@@ -151,11 +152,9 @@ pub(crate) async fn check(
         let mut result = generated.metadata(&path);
         result["validation"] = json!("checked");
         result["instructions"] = json!(instructions);
-        receipt.checked = Some(Checked {
-            digest: generated.digest,
-            at: now,
-            rule_expiries: generated.rule_expiries,
-        });
+        let snapshot = generated.snapshot();
+        receipt.generated = Some(snapshot.clone());
+        receipt.checked = Some(Checked { snapshot, at: now });
         receipt.save(state)?;
         Ok(result)
     }
