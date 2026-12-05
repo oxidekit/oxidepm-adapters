@@ -1,5 +1,6 @@
 //! Plan and perform approved rolling upgrades.
 
+mod health;
 mod plan;
 mod project;
 pub mod spec;
@@ -8,7 +9,10 @@ use std::io;
 use std::path::Path;
 
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult, OutputStream};
-use oxidepm_adapter_runs_kit::{actor::require_human, approval::HostCall};
+use oxidepm_adapter_runs_kit::{
+    actor::require_human,
+    approval::{Gate, HostCall},
+};
 use serde_json::{json, Value};
 
 use crate::plan::{GateMode, Plan};
@@ -74,7 +78,29 @@ fn dispatch(host: &dyn HostCall, call: &InvokeParams, emit: &mut Emit<'_>) -> io
             print_plan(&plan, emit);
             Ok(plan.preview())
         }
-        Action::Request | Action::Apply(_) => Err(io::Error::other("approval action unavailable")),
+        Action::Request => {
+            let gate = Gate {
+                host,
+                adapter: NAME,
+                actor: &call.actor,
+                dry_run: call.dry_run,
+            };
+            let approval = gate.request(&plan.approval, "Approve the rolling replacement of the listed files and restart of the opted-in apps.")?;
+            let id = approval["id"]
+                .as_str()
+                .expect("Gate validates the approval ID");
+            print_plan(&plan, emit);
+            let approve_command = format!("oxidepm approvals approve {id}");
+            emit(OutputStream::Stdout, &format!("Approval ID: {id}"));
+            emit(OutputStream::Stdout, &approve_command);
+            let mut preview = plan.preview();
+            preview["approval_id"] = json!(id);
+            preview["approve_command"] = json!(approve_command);
+            Ok(preview)
+        }
+        Action::Apply(id) => Err(io::Error::other(format!(
+            "approval {id:?} cannot be applied yet"
+        ))),
     }
 }
 
