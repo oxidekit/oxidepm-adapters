@@ -27,7 +27,7 @@ pub(super) struct Commands {
 }
 
 impl Commands {
-    pub fn new(spec: &Spec, package: &Package, dest: &str, stop: bool) -> io::Result<Self> {
+    pub fn new(spec: &Spec, package: &Package, dest: &str) -> Self {
         let source = format!(
             "{}/",
             package.path.display().to_string().trim_end_matches('/')
@@ -72,17 +72,11 @@ impl Commands {
             quote_argv(&spec.launcher),
             shell_quote(&LOG_BYTES.to_string()),
         );
-        let commands = Self {
+        Self {
             dry_run,
             transfer,
             guard: ssh("path_guard", format!("realpath -m -- {qdest}")),
-            stop: stop.then(|| {
-                let record = shell_quote(&format!("{dest}/{}", spec.pid_file));
-                ssh(
-                    "stop_previous",
-                    format!("record={record}\n{}", include_str!("stop.sh")),
-                )
-            }),
+            stop: None,
             chown: spec.owner.as_ref().map(|owner| {
                 ssh(
                     "chown",
@@ -95,11 +89,16 @@ impl Commands {
                 .display_restart
                 .as_ref()
                 .map(|argv| ssh("display_restart", quote_argv(argv))),
-        };
-        if commands.plan_commands().to_string().len() > Limits::PROTOCOL_1.invoke_output_frame {
-            return Err(invalid("device commands are too long to print"));
         }
-        Ok(commands)
+    }
+
+    pub fn stop_at(&mut self, spec: &Spec, resolved: &str) {
+        let record = shell_quote(&format!("{resolved}/{}", spec.pid_file));
+        self.stop = Some(Step::strict(
+            "stop_previous",
+            &spec.host,
+            format!("record={record}\n{}", include_str!("stop.sh")),
+        ));
     }
 
     fn plan_commands(&self) -> Value {
@@ -202,7 +201,11 @@ impl Listing {
         fields["dest"] = json!(dest);
         fields["resolved_dest"] = json!(resolved);
         fields["package"] = json!(package);
-        fields["commands"] = commands.plan_commands();
+        let commands_json = commands.plan_commands();
+        if commands_json.to_string().len() > Limits::PROTOCOL_1.invoke_output_frame {
+            return Err(invalid("device commands are too long to print"));
+        }
+        fields["commands"] = commands_json;
         fields["pid_file"] = json!(spec.pid_file);
         fields["stop_previous"] = json!(commands.stop.is_some());
         fields["log_seconds"] = json!(spec.log_seconds);

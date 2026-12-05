@@ -73,10 +73,14 @@ case "$p" in
     "$FAKE_HOST_ROOT"/*) exec /usr/bin/realpath -m -- "$p" ;;
 esac
 if [ -f escape ]; then printf '/device-other/game\n'; exit 0; fi
+if [ -f escape_before_transfer ] && [ "$(grep -c 'realpath -m --' "$FAKE_SSH_LOG")" -ge 3 ]; then
+    printf '/device-other/game\n'; exit 0
+fi
 if [ -f escape_after_transfer ] && [ -f device/game/created.txt ]; then
     printf '/device-other/game\n'; exit 0
 fi
-printf '%s\n' "$p"
+resolved=$(/usr/bin/realpath -m -- "$FAKE_HOST_ROOT$p")
+printf '%s\n' "${resolved#"$FAKE_HOST_ROOT"}"
 "#,
         );
         rig.script("launch-fixture", r#"printf '%s\n' "$@" > launched"#);
@@ -234,10 +238,9 @@ impl SshRunner for Rig {
         let mut argv = argv.to_vec();
         let command = argv.last_mut().unwrap();
         // File reads use the fixture root. The kill and proc tools are local stand-ins.
-        let record = self.file("device/game/.oxidepm/run.pid");
         *command = command.replace(
-            "'/device/game/.oxidepm/run.pid'",
-            &format!("'{}'", record.display()),
+            "record='/device/",
+            &format!("record='{}/device/", self.host.root.display()),
         );
         self.tool("ssh", &argv)
     }
@@ -477,6 +480,35 @@ fn path_resolution_is_checked_again_after_the_transfer() {
     assert!(rig.file("device/game/created.txt").exists());
     assert!(!rig.file("ownership").exists());
     assert!(!rig.file("launched").exists());
+}
+
+#[test]
+fn path_resolution_is_checked_again_before_the_transfer() {
+    let rig = Rig::new();
+    rig.approve(false);
+    rig.mark("escape_before_transfer");
+    refused(rig.run(&["--approval", ID]), "destination resolves outside");
+    assert!(rig
+        .host
+        .rsync_calls()
+        .iter()
+        .all(|line| line.contains("--dry-run")));
+    assert!(!rig.file("device/game/created.txt").exists());
+    assert!(!rig.file("launched").exists());
+}
+
+#[test]
+fn stop_uses_the_record_in_the_resolved_destination() {
+    let rig = Rig::new();
+    rig.pid_record(123456, 4180);
+    fs::rename(rig.file("device/game"), rig.file("device/alternate")).unwrap();
+    symlink("alternate", rig.file("device/game")).unwrap();
+    rig.approve(true);
+    let result = success(rig.run(&["--approval", ID, "--stop-previous"]));
+    assert_eq!(result["resolved_dest"], "/device/alternate");
+    assert_eq!(result["previous"], "stopped");
+    assert!(rig.read("signals").starts_with("-TERM -- -4180\n"));
+    assert!(rig.file("device/alternate/created.txt").exists());
 }
 
 #[test]

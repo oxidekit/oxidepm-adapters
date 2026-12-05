@@ -39,7 +39,7 @@ pub(super) fn run(
     let spec = Spec::load(&cwd, args.path)?;
     let dest = spec.destination()?;
     let package = Package::read(&cwd, &spec)?;
-    let commands = Commands::new(&spec, &package, &dest, args.stop)?;
+    let mut commands = Commands::new(&spec, &package, &dest);
 
     // Share the lock with other remote deployments, from the fresh preview to the final record.
     let _lock = if matches!(args.action, Action::Apply(_)) {
@@ -61,6 +61,9 @@ pub(super) fn run(
         let output = tools.rsync_listing(&commands.dry_run, &mut item).await?;
         process::require_success("rsync dry run", &output)?;
         let resolved = process::resolve_dest(ssh, &spec.base, &commands.guard.argv).await?;
+        if args.stop {
+            commands.stop_at(&spec, &resolved);
+        }
         listing.plan(&spec, &dest, &resolved, &package, &commands)
     }))?;
     let mut fields = plan::fields(&plan);
