@@ -34,7 +34,9 @@ target = "west/worker"
 artifact = "dist/worker"
 ```
 
-List up to 32 instances in rollout order. Use the exact file each app runs.
+List up to 32 instances in rollout order in a spec of at most 128 KiB. Use the
+exact file each app runs. An upgrade name starts with a lowercase letter or
+digit and uses up to 64 lowercase letters, digits, hyphens, or underscores.
 `gate_secs` defaults to 60 and accepts 5–600 seconds. `stable_secs` defaults to
 10 and accepts 1–120 seconds. The failure limit is fixed at one.
 
@@ -89,7 +91,7 @@ commands. After success the previous file stays on disk until you remove it.
 The result prints the command for removing each retained file once you no
 longer need it.
 
-Read the latest journal entry and its file path with:
+The status command shows the latest journal entry and its file path.
 
 ```sh
 oxidepm runs-upgrade status workers
