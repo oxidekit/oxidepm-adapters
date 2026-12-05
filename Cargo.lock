@@ -2191,7 +2191,21 @@ dependencies = [
 name = "oxidepm-adapter-runs-upgrade"
 version = "0.5.0"
 dependencies = [
+ "async-trait",
+ "libc",
  "oxidepm-adapter-proto",
+ "oxidepm-adapter-runs",
+ "oxidepm-adapter-runs-kit",
+ "oxidepm-adapter-sdk",
+ "oxidepm-core",
+ "oxidepm-runtime-testkit",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
 ]
 
 [[package]]
