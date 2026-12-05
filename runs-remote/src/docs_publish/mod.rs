@@ -1,4 +1,7 @@
+mod execute;
+mod live;
 mod plan;
+pub(crate) mod process;
 mod site;
 mod spec;
 
@@ -13,12 +16,17 @@ use serde_json::json;
 use crate::legacy::service::{answer, Emit};
 use crate::legacy::shell::shell_quote;
 use crate::remote::{invalid, NAME};
+use crate::SshRunner;
 
+use self::execute::Publish;
 use self::plan::Prepared;
+use self::process::PublishRunner;
 use self::site::Site;
 use self::spec::Spec;
 
 pub fn run(
+    ssh: &impl SshRunner,
+    tools: &impl PublishRunner,
     host: &dyn HostCall,
     state: &Path,
     call: &InvokeParams,
@@ -27,7 +35,7 @@ pub fn run(
     let (path, action) = match call.argv.as_slice() {
         [path] => (path, Action::Plan),
         [path, flag] if flag == "--request" => (path, Action::Request),
-        [path, flag, _] if flag == "--approval" => (path, Action::Apply),
+        [path, flag, id] if flag == "--approval" => (path, Action::Apply(id)),
         _ => {
             return Err(invalid(
                 "Expected docs-publish SPEC [--request | --approval ID]",
@@ -42,22 +50,35 @@ pub fn run(
     let tree = spec.check_gates(&cwd, state)?;
     let site = Site::read(&cwd, &spec.site_dir)?;
     let prepared = Prepared::new(&spec, &site, &tree)?;
+    let gate = Gate {
+        host,
+        adapter: NAME,
+        actor: &call.actor,
+        dry_run: call.dry_run,
+    };
 
     match action {
         Action::Plan => {
             prepared.print(emit);
             Ok(answer(0, prepared.fields(true)))
         }
-        Action::Request => request(host, call, path, &prepared, emit),
-        Action::Apply => Err(io::Error::other("Approved deployment is unavailable")),
+        Action::Request => request(&gate, path, &prepared, emit),
+        Action::Apply(id) => Publish {
+            ssh,
+            tools,
+            spec: &spec,
+            source: &site,
+            cwd: &cwd,
+            prepared: &prepared,
+        }
+        .apply(&gate, id, state, emit),
     }
 }
 
 fn request(
-    host: &dyn HostCall,
-    call: &InvokeParams,
+    gate: &Gate<'_>,
     path: &str,
-    prepared: &Prepared,
+    prepared: &Prepared<'_>,
     emit: &mut Emit<'_>,
 ) -> io::Result<InvokeResult> {
     let command = format!(
@@ -67,12 +88,6 @@ fn request(
     if command.len() + 36 > Limits::PROTOCOL_1.invoke_output_frame {
         return Err(invalid("The approval command is too long to print"));
     }
-    let gate = Gate {
-        host,
-        adapter: NAME,
-        actor: &call.actor,
-        dry_run: call.dry_run,
-    };
     let approval = gate.request(
         &prepared.plan,
         "Publish the built documentation site and check it live",
@@ -93,8 +108,8 @@ fn request(
     Ok(answer(0, fields))
 }
 
-enum Action {
+enum Action<'a> {
     Plan,
     Request,
-    Apply,
+    Apply(&'a str),
 }

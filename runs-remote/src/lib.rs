@@ -5,8 +5,9 @@ pub mod legacy;
 mod remote;
 mod remote_deploy;
 
+pub use docs_publish::process::{run_curl, CurlOutput, PublishRunner};
 pub use legacy::{Emit, SshOutput, SshRunner};
-pub use remote::{invoke, Tools, NAME};
+pub use remote::{invoke, invoke_with_publish, Tools, NAME};
 
 #[cfg(test)]
 mod manifest_tests {

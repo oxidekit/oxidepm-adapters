@@ -7,6 +7,7 @@ use oxidepm_adapter_runs_kit::{actor::require_human, approval::HostCall};
 use serde_json::json;
 use tokio::runtime::Handle;
 
+use crate::docs_publish::process::{PublishRunner, SystemPublish};
 use crate::legacy::diff;
 use crate::legacy::service::{answer, Emit};
 use crate::legacy::ssh::run_program;
@@ -37,6 +38,17 @@ pub fn invoke(
     runner: &impl SshRunner,
     host: &dyn HostCall,
     state: &Path,
+    call: InvokeParams,
+    emit: &mut Emit<'_>,
+) -> InvokeResult {
+    invoke_with_publish(runner, &SystemPublish, host, state, call, emit)
+}
+
+pub fn invoke_with_publish(
+    runner: &impl SshRunner,
+    publish: &impl PublishRunner,
+    host: &dyn HostCall,
+    state: &Path,
     mut call: InvokeParams,
     emit: &mut Emit<'_>,
 ) -> InvokeResult {
@@ -65,7 +77,7 @@ pub fn invoke(
         }
         Some("docs-publish") => {
             call.argv.remove(0);
-            docs_publish::run(host, state, &call, emit)
+            docs_publish::run(runner, publish, host, state, &call, emit)
         }
         _ => Err(invalid(
             "Expected a deploy, diff or docs-publish subcommand",

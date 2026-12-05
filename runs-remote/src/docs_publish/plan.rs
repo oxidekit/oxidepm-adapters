@@ -19,13 +19,15 @@ const SSH_TRANSPORT: &str =
 const ROLLBACK_NOTE: &str =
     "On a failed live check the previous folder is swapped back once when one was present.";
 
-pub(super) struct Prepared {
+pub(super) struct Prepared<'a> {
     pub plan: Plan,
     pub digest: String,
+    pub commands: Commands,
+    pub live: Vec<LivePlan<'a>>,
 }
 
-impl Prepared {
-    pub fn new(spec: &Spec, site: &Site, tree: &str) -> io::Result<Self> {
+impl<'a> Prepared<'a> {
+    pub fn new(spec: &'a Spec, site: &Site, tree: &str) -> io::Result<Self> {
         let live = spec.live.iter().map(LivePlan::new).collect::<Vec<_>>();
         let commands = Commands::new(spec, site)?;
         let plan = Plan::new(
@@ -57,7 +59,12 @@ impl Prepared {
             ));
         }
         let digest = plan.digest();
-        Ok(Self { plan, digest })
+        Ok(Self {
+            plan,
+            digest,
+            commands,
+            live,
+        })
     }
 
     pub fn fields(&self, dry_run: bool) -> Value {
@@ -85,6 +92,7 @@ impl Prepared {
         ] {
             print(emit, key, &commands[key]);
         }
+        print(emit, "Live wait (seconds)", &fields["live_wait_secs"]);
         for check in fields["live"].as_array().expect("planned live checks") {
             emit(OutputStream::Stdout, &check.to_string());
         }
