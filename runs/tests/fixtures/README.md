@@ -24,6 +24,7 @@ them into a temporary `bin/` directory (or use `oxidepm_runtime_testkit::fixture
 | `FAKE_DELAY_SECONDS` | `0` | Optional delay (passed to `sleep`) before executing (slow mode). |
 | `FAKE_HANG_SECONDS` | `300` | Sleep duration in `hang` mode before self-exit if not killed by the caller. |
 | `FAKE_HOST_ROOT` | *(unset)* | Local directory representing the remote host root. Required by `fake-rsync` for `host:/path` destinations and used by `fake-ssh` as the working directory when executing remote commands. |
+| `FAKE_RSYNC_REAL` | `0` | In success mode, log the original argv, map the final `host:/path` into `FAKE_HOST_ROOT`, remove `-e` or `--rsh` and its value, then run real rsync locally. This requires a real rsync on `PATH` and gives tests its actual itemized output. |
 | `FAKE_SSH_RUN_LOCAL` | `1` | When `1` and `FAKE_HOST_ROOT` is set, `fake-ssh` runs the remote command in `FAKE_HOST_ROOT` via `/bin/sh -c`. Set to `0` to skip execution and emit `FAKE_MARKER`. |
 | `FAKE_SSH_STDOUT` | *(unset)* | Fixed stdout text emitted by `fake-ssh` in `success` mode (skips local execution). |
 | `FAKE_SSH_STDERR` | *(unset)* | Fixed stderr text emitted by `fake-ssh`. |

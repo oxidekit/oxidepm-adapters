@@ -62,6 +62,7 @@ pub struct FakeHost {
     pub bin_dir: PathBuf,
     pub ssh_log: PathBuf,
     pub rsync_log: PathBuf,
+    real_rsync: bool,
 }
 
 impl FakeHost {
@@ -83,7 +84,14 @@ impl FakeHost {
             bin_dir,
             ssh_log,
             rsync_log,
+            real_rsync: false,
         }
+    }
+
+    /// Use real rsync for successful transfers through this host's local fixture.
+    pub fn with_real_rsync(mut self) -> Self {
+        self.real_rsync = true;
+        self
     }
 
     /// `PATH` value with this fake host's `bin_dir` prepended.
@@ -94,6 +102,9 @@ impl FakeHost {
 
     /// Apply the fake host's `PATH`, `FAKE_HOST_ROOT`, and call-log variables to `cmd`.
     pub fn configure_command<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
+        if self.real_rsync {
+            cmd.env("FAKE_RSYNC_REAL", "1");
+        }
         cmd.env("PATH", self.path_env())
             .env("FAKE_HOST_ROOT", &self.root)
             .env("FAKE_SSH_LOG", &self.ssh_log)

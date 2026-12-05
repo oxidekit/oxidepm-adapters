@@ -113,6 +113,52 @@ resolve_dest() {
     esac
 }
 
+if [ "${FAKE_RSYNC_REAL:-0}" = "1" ] && [ "$mode" = "success" ]; then
+    paths=${PATH:-/usr/bin:/bin}
+    real_rsync=""
+    while :; do
+        entry=${paths%%:*}
+        candidate="${entry:-.}/rsync"
+        if [ -f "$candidate" ] && [ -x "$candidate" ] && ! [ "$candidate" -ef "$0" ]; then
+            real_rsync="$(cd "${entry:-.}" && pwd -P)/rsync"
+            break
+        fi
+        [ "$entry" != "$paths" ] || break
+        paths=${paths#*:}
+    done
+    if [ -z "$real_rsync" ]; then
+        printf 'fake-rsync: FAKE_RSYNC_REAL=1 requires real rsync on PATH\n' >&2
+        exit 2
+    fi
+
+    # Rotate the original arguments once, dropping the remote-shell option.
+    remaining=$#
+    while [ "$remaining" -gt 0 ]; do
+        arg=$1
+        shift
+        remaining=$((remaining - 1))
+        case "$arg" in
+            -e|--rsh)
+                if [ "$remaining" -le 1 ]; then
+                    printf 'fake-rsync: expected a remote shell and destination\n' >&2
+                    exit 2
+                fi
+                shift
+                remaining=$((remaining - 1))
+                continue
+                ;;
+        esac
+        if [ "$remaining" -eq 0 ]; then
+            case "$arg" in
+                *:/*) arg="$(resolve_dest "$arg")" ;;
+                *) printf 'fake-rsync: expected a host:/path destination\n' >&2; exit 2 ;;
+            esac
+        fi
+        set -- "$@" "$arg"
+    done
+    exec "$real_rsync" "$@"
+fi
+
 if [ "$pos_count" -ge 2 ]; then
     # Extract the final positional argument as destination.
     idx=0
