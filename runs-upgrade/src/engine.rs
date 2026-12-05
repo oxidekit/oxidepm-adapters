@@ -9,11 +9,11 @@ use oxidepm_adapter_runs_kit::approval::{Approval, HostCall};
 use serde_json::{json, Value};
 
 use crate::health;
-use crate::journal::Journal;
+use crate::journal::{Journal, Rollout};
 use crate::plan::{Instance, Plan};
 use crate::project::Project;
 use crate::swap::{self, previous_path, Swapped};
-use crate::{Emit, NAME};
+use crate::{report, Emit, NAME};
 
 pub(crate) struct Engine<'a> {
     pub host: &'a dyn HostCall,
@@ -63,7 +63,7 @@ impl Engine<'_> {
         state: &Path,
         approval: &Approval,
         emit: &mut Emit<'_>,
-    ) -> io::Result<(State, Value)> {
+    ) -> io::Result<(i32, Value)> {
         let run = Identity {
             run_id: record::new_run_id(),
             verb: NAME.into(),
@@ -84,7 +84,17 @@ impl Engine<'_> {
             json!({"approval_id": approval.id, "decider": approval.decider}),
         )?;
         store.append(&run, State::Running, Value::Null)?;
-        let mut result = json!({"name": self.plan.name, "run_id": run.run_id});
+        journal.append(json!({
+            "step": "started",
+            "run_id": run.run_id,
+            "rollout": Rollout {
+                root: self.project.root().to_owned(),
+                new_sha256: self.plan.new_sha256.clone(),
+                instances: self.plan.instances.clone(),
+            },
+        }))?;
+        let mut detail = json!({"run_id": run.run_id});
+        let mut error_lines = Vec::new();
         let mut retained = Vec::new();
         let mut final_state = State::Passed;
         for (index, instance) in self.plan.instances.iter().enumerate().skip(first) {
@@ -96,52 +106,60 @@ impl Engine<'_> {
             };
             if let Err(failure) = self.upgrade(&mut progress) {
                 final_state = failure.state;
-                result["app"] = json!(instance.app);
-                result["reason"] = json!(failure.reason);
-                emit(
-                    OutputStream::Stderr,
-                    &format!("{}: {}", instance.app, failure.reason),
-                );
-                for line in &failure.manual {
-                    emit(OutputStream::Stderr, line);
-                }
+                detail["app"] = json!(instance.app);
+                detail["reason"] = json!(failure.reason);
+                error_lines.push(format!("{}: {}", instance.app, failure.reason));
+                error_lines.extend(failure.manual.iter().cloned());
                 if !failure.manual.is_empty() {
-                    result["manual"] = json!(failure.manual);
+                    detail["manual"] = json!(failure.manual);
                 }
                 break;
             }
-            if instance.skipped {
-                emit(
-                    OutputStream::Stdout,
-                    &format!("{}: skipped, target is already current", instance.app),
-                );
-            } else {
+            if !instance.skipped {
                 let previous = previous_path(self.plan, instance);
                 let remove = format!("rm -- {}", shell_quote(&previous.to_string_lossy()));
-                emit(OutputStream::Stdout, &format!(
-                    "{}: passed (gate: {}). When you no longer need the previous file, remove it with {remove}",
-                    instance.app, instance.gate.label()
-                ));
                 retained.push(
                     json!({"app": instance.app, "previous": previous, "remove_command": remove, "gate": instance.gate}),
                 );
             }
         }
-        result["state"] = json!(final_state);
-        result["retained"] = json!(retained);
-        let reason = result["reason"]
+        let (code, mut result) = report::build(self.host, state, &self.plan.name)?;
+        if code != 0 && final_state == State::Passed {
+            final_state = State::Failed;
+        }
+        detail["state"] = json!(final_state);
+        detail["retained"] = json!(retained);
+        let reason = detail["reason"]
             .as_str()
             .map(|text| &text[..text.floor_char_boundary(2048)]);
         store.append(
             &run,
             final_state,
             json!({
-                "app": result["app"],
+                "app": detail["app"],
                 "reason": reason,
-                "retained_count": result["retained"].as_array().map_or(0, Vec::len),
+                "retained_count": detail["retained"].as_array().map_or(0, Vec::len),
             }),
         )?;
-        Ok((final_state, result))
+        report::print(&result, emit);
+        for line in error_lines {
+            emit(OutputStream::Stderr, &line);
+        }
+        for item in retained {
+            emit(
+                OutputStream::Stdout,
+                &format!(
+                    "{}: keep the previous file until you no longer need it, then run {}",
+                    item["app"].as_str().unwrap_or_default(),
+                    item["remove_command"].as_str().unwrap_or_default(),
+                ),
+            );
+        }
+        result
+            .as_object_mut()
+            .unwrap()
+            .extend(detail.as_object_mut().unwrap().clone());
+        Ok((i32::from(code != 0 || final_state != State::Passed), result))
     }
 
     fn upgrade(&self, progress: &mut Progress<'_>) -> Result<(), Failure> {

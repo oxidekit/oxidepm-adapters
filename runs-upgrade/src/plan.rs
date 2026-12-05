@@ -12,7 +12,7 @@ use crate::NAME;
 
 const SHARED_TARGET: &str = "instances that share one file cannot be upgraded one at a time";
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Instance {
     pub app: String,
     pub target: PathBuf,
@@ -20,11 +20,10 @@ pub(crate) struct Instance {
     pub old_sha256: String,
     pub skipped: bool,
     pub(crate) gate: GateMode,
-    #[serde(skip)]
     pub(crate) id: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum GateMode {
     Health,

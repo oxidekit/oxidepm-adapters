@@ -1,0 +1,168 @@
+use std::io;
+use std::path::Path;
+
+use oxidepm_adapter_proto::messages::OutputStream;
+use oxidepm_adapter_runs_kit::approval::HostCall;
+use serde_json::{json, Value};
+
+use crate::journal::{Journal, Phase};
+use crate::plan::snapshots;
+use crate::project::{sha256, Project};
+use crate::swap::sibling_path;
+use crate::Emit;
+
+pub(crate) fn build(host: &dyn HostCall, state: &Path, name: &str) -> io::Result<(i32, Value)> {
+    let history = Journal::read(state, name)?;
+    let mut counts = Counts::default();
+    let mut rows = Vec::new();
+    let mut note = None;
+    if let Some(rollout) = history.rollout {
+        let project = Project::open(&rollout.root);
+        let apps = snapshots(host).unwrap_or_default();
+        for (item, phase) in rollout.instances.iter().zip(history.progress) {
+            let app_state = apps
+                .iter()
+                .find(|app| app.id == item.id && app.name == item.app)
+                .map_or("unknown", |app| app.state.as_str());
+            let previous = sibling_path(&item.target, ".prev-", name);
+            let staged = sibling_path(&item.target, ".new-", name);
+            let sha = project
+                .as_ref()
+                .map_err(|error| io::Error::other(error.to_string()))
+                .and_then(|project| sha256(&mut project.entry(&item.target)?.open()?));
+            let (status, reason) = match sha.as_deref() {
+                Ok(sha) if item.skipped && sha == rollout.new_sha256 => ("skipped", None),
+                _ if matches!(phase, Phase::RollbackFailed | Phase::SwapFailed) => {
+                    counts.failed += 1;
+                    ("failed", Some("the recorded file operation failed".into()))
+                }
+                Ok(sha) if sha == item.old_sha256 && phase == Phase::RolledBack => {
+                    counts.rolled_back += 1;
+                    ("rolled_back", None)
+                }
+                Ok(sha)
+                    if sha == item.old_sha256
+                        && matches!(phase, Phase::Unstarted | Phase::Planned) =>
+                {
+                    counts.untouched += 1;
+                    ("untouched", None)
+                }
+                Ok(sha) if sha == rollout.new_sha256 && phase == Phase::Passed => {
+                    counts.upgraded += 1;
+                    ("upgraded", None)
+                }
+                Ok(sha)
+                    if (sha == rollout.new_sha256
+                        && matches!(
+                            phase,
+                            Phase::Planned | Phase::Swapped | Phase::Restarted | Phase::GateFailed
+                        ))
+                        || (sha == item.old_sha256 && phase == Phase::GateFailed) =>
+                {
+                    counts.pending += 1;
+                    ("pending", Some("resume the interrupted upgrade".into()))
+                }
+                Ok(_) => {
+                    counts.failed += 1;
+                    (
+                        "failed",
+                        Some("target SHA-256 and journal state disagree".into()),
+                    )
+                }
+                Err(error) => {
+                    counts.failed += 1;
+                    ("failed", Some(format!("cannot read the target: {error}")))
+                }
+            };
+            let files = if matches!(status, "failed" | "pending") {
+                json!([item.target, previous, staged])
+            } else {
+                Value::Null
+            };
+            rows.push(json!({
+                "app": item.app,
+                "state": status,
+                "app_state": app_state,
+                "old_sha8": item.old_sha256.get(..8),
+                "new_sha8": rollout.new_sha256.get(..8),
+                "files": files,
+                "reason": reason,
+            }));
+        }
+    } else {
+        counts.failed += 1;
+        note = Some(if history.last.is_some() {
+            "The journal predates per-instance reports. Inspect its last entry and verify the target and previous files."
+        } else {
+            "No complete rollout was recorded."
+        });
+    }
+    let (code, summary) = counts.summary();
+    Ok((
+        code,
+        json!({
+            "name": name,
+            "journal": Journal::path(state, name),
+            "last": history.last,
+            "summary": summary,
+            "instances": rows,
+            "pending": counts.pending,
+            "note": note,
+        }),
+    ))
+}
+
+#[derive(Default)]
+struct Counts {
+    upgraded: usize,
+    rolled_back: usize,
+    untouched: usize,
+    pending: usize,
+    failed: usize,
+}
+
+impl Counts {
+    fn summary(&self) -> (i32, String) {
+        if self.failed > 0 {
+            (1, "FAILED".into())
+        } else if self.rolled_back + self.untouched + self.pending > 0 {
+            (
+                1,
+                format!(
+                    "PARTIAL: {} upgraded, {} rolled back, {} untouched",
+                    self.upgraded, self.rolled_back, self.untouched
+                ),
+            )
+        } else {
+            (0, "ALL UPGRADED".into())
+        }
+    }
+}
+
+pub(crate) fn print(report: &Value, emit: &mut Emit<'_>) {
+    let mut lines = vec![report["summary"].as_str().unwrap_or("FAILED").to_owned()];
+    if let Some(rows) = report["instances"].as_array() {
+        for row in rows {
+            let mut line = format!(
+                "{}: {} ({} -> {}, app {})",
+                row["app"].as_str().unwrap_or_default(),
+                row["state"].as_str().unwrap_or_default(),
+                row["old_sha8"].as_str().unwrap_or_default(),
+                row["new_sha8"].as_str().unwrap_or_default(),
+                row["app_state"].as_str().unwrap_or_default()
+            );
+            if let Some(reason) = row["reason"].as_str() {
+                line.push_str(&format!(": {reason} ({})", row["files"]));
+            }
+            lines.push(line);
+        }
+    }
+    if let Some(note) = report["note"].as_str() {
+        lines.push(note.into());
+    }
+    lines.push(format!(
+        "Journal: {}",
+        report["journal"].as_str().unwrap_or_default()
+    ));
+    emit(OutputStream::Stdout, &lines.join("\n"));
+}

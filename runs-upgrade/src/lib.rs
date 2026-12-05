@@ -5,6 +5,7 @@ mod health;
 mod journal;
 mod plan;
 mod project;
+mod report;
 pub mod spec;
 mod swap;
 
@@ -14,7 +15,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult, OutputStream};
-use oxidepm_adapter_runs::{caps::MAX_WALL_SECS, record::State, skeleton::valid_campaign};
+use oxidepm_adapter_runs::{caps::MAX_WALL_SECS, skeleton::valid_campaign};
 use oxidepm_adapter_runs_kit::{
     actor::require_human,
     approval::{Gate, HostCall},
@@ -22,7 +23,6 @@ use oxidepm_adapter_runs_kit::{
 use serde_json::{json, Value};
 
 use crate::engine::Engine;
-use crate::journal::Journal;
 use crate::plan::Plan;
 use crate::project::{load_spec, Project};
 use crate::spec::invalid;
@@ -76,12 +76,17 @@ fn dispatch(
         ["rolling", spec] => (*spec, Action::Plan),
         ["rolling", spec, "--request"] => (*spec, Action::Request),
         ["rolling", spec, "--approval", id] => (*spec, Action::Apply(id)),
-        ["status", name] => return Ok((0, status(state, name, emit)?)),
+        ["status", name] if valid_campaign(name) => {
+            let (code, report) = report::build(host, state, name)?;
+            report::print(&report, emit);
+            return Ok((code, report));
+        }
+        ["status", _] => return usage("invalid upgrade name", emit),
         [] | ["--help" | "-h"] => {
             emit(OutputStream::Stdout, USAGE);
             return Ok((0, json!({"usage": USAGE})));
         }
-        _ => return Err(invalid(USAGE)),
+        _ => return usage(USAGE, emit),
     };
     if call.dry_run && !matches!(action, Action::Plan) {
         return Err(invalid("approval commands require a live invocation"));
@@ -141,8 +146,7 @@ fn dispatch(
                 deadline,
             };
             let approval = gate.consume(&plan.approval, id)?;
-            let (state, result) = engine.run_from(0, state, &approval, emit)?;
-            Ok((i32::from(state != State::Passed), result))
+            engine.run_from(0, state, &approval, emit)
         }
     }
 }
@@ -173,19 +177,7 @@ fn print_plan(plan: &Plan, emit: &mut Emit<'_>) {
     );
 }
 
-fn status(state: &Path, name: &str, emit: &mut Emit<'_>) -> io::Result<Value> {
-    if !valid_campaign(name) {
-        return Err(invalid("invalid upgrade name"));
-    }
-    let path = Journal::path(state, name);
-    let latest = Journal::latest(state, name)?;
-    emit(
-        OutputStream::Stdout,
-        &format!("Journal: {}", path.display()),
-    );
-    match &latest {
-        Some(event) => emit(OutputStream::Stdout, &event.to_string()),
-        None => emit(OutputStream::Stdout, "No complete journal entries."),
-    }
-    Ok(json!({"name": name, "journal": path, "last": latest}))
+fn usage(message: &str, emit: &mut Emit<'_>) -> io::Result<(i32, Value)> {
+    emit(OutputStream::Stderr, message);
+    Ok((2, json!({"error": message})))
 }

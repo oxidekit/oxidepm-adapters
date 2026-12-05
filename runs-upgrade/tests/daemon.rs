@@ -6,6 +6,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use oxidepm_core::{AppSpec, HealthCheck, Runtime};
 use oxidepm_runtime_testkit::{core_bins, hex, wait_for, Adapter, Env, Package, Run};
@@ -209,6 +210,130 @@ fn steps(journal: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+fn report(run: Run, code: i32, headline: &str, states: &[&str]) -> Value {
+    assert_eq!(run.code, code, "{}", run.all());
+    let data =
+        serde_json::from_str::<Value>(&run.stdout).unwrap_or_else(|_| panic!("{}", run.all()));
+    let result = &data["result"];
+    assert_eq!(result["summary"], headline, "{}", run.all());
+    let rows = result["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), states.len());
+    for (row, state) in rows.iter().zip(states) {
+        assert_eq!(row["state"], *state, "{row}");
+        assert_eq!(row["old_sha8"].as_str().unwrap().len(), 8);
+        assert_eq!(row["new_sha8"].as_str().unwrap().len(), 8);
+        assert_eq!(row["app_state"], "running");
+    }
+    result.clone()
+}
+
+fn modified(fixture: &Fixture, name: &str) -> SystemTime {
+    fs::metadata(fixture.cwd.join(name))
+        .unwrap()
+        .modified()
+        .unwrap()
+}
+
+#[test]
+fn status_reports_instances_in_gate_order_without_writing() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    for app in ["first", "second", "third"] {
+        fixture.app(app, true, false, false);
+    }
+    fs::write(fixture.cwd.join("third"), GOOD).unwrap();
+    fixture.spec(
+        GOOD,
+        &[("first", "first"), ("second", "second"), ("third", "third")],
+    );
+    let id = fixture.approve();
+    let expected = ["upgraded", "upgraded", "skipped"];
+    let execution = report(
+        fixture.rolling(&["--approval", &id]),
+        0,
+        "ALL UPGRADED",
+        &expected,
+    );
+    let journal = fixture.journal();
+    let first_gate = journal
+        .iter()
+        .position(|line| {
+            line["app"] == "first" && line["step"] == "gated" && line["outcome"] == "pass"
+        })
+        .unwrap();
+    let second_swap = journal
+        .iter()
+        .position(|line| line["app"] == "second" && line["step"] == "swapped")
+        .unwrap();
+    assert!(first_gate < second_swap);
+    let before = fs::read(fixture.journal_path()).unwrap();
+    let before_mtime = fs::metadata(fixture.journal_path())
+        .unwrap()
+        .modified()
+        .unwrap();
+    let target_times = ["first", "second", "third"].map(|name| modified(&fixture, name));
+    let status = report(
+        fixture
+            .env
+            .cli_raw(&["--json", "runs-upgrade", "status", "release"]),
+        0,
+        "ALL UPGRADED",
+        &expected,
+    );
+    assert_eq!(status["instances"], execution["instances"]);
+    assert_eq!(fs::read(fixture.journal_path()).unwrap(), before);
+    assert_eq!(
+        fs::metadata(fixture.journal_path())
+            .unwrap()
+            .modified()
+            .unwrap(),
+        before_mtime
+    );
+    assert_eq!(
+        ["first", "second", "third"].map(|name| modified(&fixture, name)),
+        target_times
+    );
+    let text = fixture.env.cli_raw(&["runs-upgrade", "status", "release"]);
+    assert_eq!(text.code, 0, "{}", text.all());
+    assert_eq!(text.stdout.lines().next(), Some("ALL UPGRADED"));
+}
+
+#[test]
+fn a_gate_failure_reports_the_unwritten_targets() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.app("first", true, false, false);
+    fixture.app("second", true, false, true);
+    let third = fixture.app("third", true, false, false);
+    let before = modified(&fixture, "third");
+    fixture.spec(
+        UNHEALTHY,
+        &[("first", "first"), ("second", "second"), ("third", "third")],
+    );
+    let id = fixture.approve();
+    let expected = ["upgraded", "rolled_back", "untouched"];
+    let headline = "PARTIAL: 1 upgraded, 1 rolled back, 1 untouched";
+    let outcome = report(
+        fixture.rolling(&["--approval", &id]),
+        1,
+        headline,
+        &expected,
+    );
+    let status = report(
+        fixture
+            .env
+            .cli_raw(&["--json", "runs-upgrade", "status", "release"]),
+        1,
+        headline,
+        &expected,
+    );
+    assert_eq!(status["instances"], outcome["instances"]);
+    fixture.unchanged("third", third);
+    assert_eq!(modified(&fixture, "third"), before);
+}
+
 #[test]
 fn good_version_passes_and_keeps_the_previous_file() {
     let Some(fixture) = Fixture::new() else {
@@ -246,10 +371,10 @@ fn good_version_passes_and_keeps_the_previous_file() {
     let journal = fixture.journal();
     assert_eq!(
         steps(&journal),
-        ["planned", "swapped", "restarted", "gated"]
+        ["started", "planned", "swapped", "restarted", "gated"]
     );
-    assert_eq!(journal[3]["outcome"], "pass");
-    assert_eq!(journal[3]["gate"], "process-only");
+    assert_eq!(journal[4]["outcome"], "pass");
+    assert_eq!(journal[4]["gate"], "process-only");
     let status = result(
         fixture
             .env
@@ -298,12 +423,12 @@ fn a_failed_health_command_rolls_back_and_stops_the_rollout() {
         OLD
     );
     let journal = fixture.journal();
-    assert_eq!(journal.len(), 9);
-    assert_eq!(journal[3]["app"], "first");
-    assert_eq!(journal[3]["outcome"], "pass");
-    assert_eq!(journal[7]["app"], "second");
-    assert_eq!(journal[7]["gate"], "health");
+    assert_eq!(journal.len(), 10);
+    assert_eq!(journal[4]["app"], "first");
+    assert_eq!(journal[4]["outcome"], "pass");
+    assert_eq!(journal[8]["app"], "second");
     assert_eq!(journal[8]["gate"], "health");
+    assert_eq!(journal[9]["gate"], "health");
 }
 
 fn assert_rolled_back(fixture: &Fixture, app: &str) {

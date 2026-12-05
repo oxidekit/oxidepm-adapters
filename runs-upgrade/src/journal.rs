@@ -7,12 +7,79 @@ use std::path::{Path, PathBuf};
 
 use oxidepm_adapter_runs::record::now_ms;
 use rustix::fs::OFlags;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::plan::Instance;
 use crate::spec::invalid;
 
 pub(crate) struct Journal {
     file: File,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Rollout {
+    pub root: PathBuf,
+    pub new_sha256: String,
+    pub instances: Vec<Instance>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Phase {
+    #[default]
+    Unstarted,
+    Planned,
+    Swapped,
+    Restarted,
+    Passed,
+    GateFailed,
+    RolledBack,
+    RollbackFailed,
+    SwapFailed,
+    Skipped,
+}
+
+#[derive(Default)]
+pub(crate) struct History {
+    pub rollout: Option<Rollout>,
+    pub progress: Vec<Phase>,
+    pub last: Option<Value>,
+}
+
+impl History {
+    fn record(&mut self, mut event: Value) -> io::Result<()> {
+        if event["step"] == "started" {
+            let rollout: Rollout =
+                serde_json::from_value(event["rollout"].take()).map_err(io::Error::other)?;
+            self.progress = vec![Phase::Unstarted; rollout.instances.len()];
+            self.rollout = Some(rollout);
+        } else if let Some(rollout) = &self.rollout {
+            let index = event["instance"]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| rollout.instances.get(index).map(|item| (index, item)))
+                .filter(|(_, item)| {
+                    event["app"] == item.app
+                        && event["target"] == item.target.to_str().unwrap_or("")
+                })
+                .map(|(index, _)| index)
+                .ok_or_else(|| invalid("journal entry does not match the rollout"))?;
+            self.progress[index] = match event["step"].as_str() {
+                Some("planned") => Phase::Planned,
+                Some("swapped") => Phase::Swapped,
+                Some("restarted") => Phase::Restarted,
+                Some("gated") if event["outcome"] == "pass" => Phase::Passed,
+                Some("gated") if event["outcome"] == "fail" => Phase::GateFailed,
+                Some("rolled_back") => Phase::RolledBack,
+                Some("rollback_failed") => Phase::RollbackFailed,
+                Some("swap_failed") => Phase::SwapFailed,
+                Some("skipped") => Phase::Skipped,
+                _ => return Err(invalid("unknown upgrade journal entry")),
+            };
+        }
+        self.last = Some(event);
+        Ok(())
+    }
 }
 
 impl Journal {
@@ -44,23 +111,35 @@ impl Journal {
         self.file.sync_all()
     }
 
-    pub fn latest(state: &Path, name: &str) -> io::Result<Option<Value>> {
+    pub fn read(state: &Path, name: &str) -> io::Result<History> {
         let path = Self::path(state, name);
+        for dir in [
+            state.join("runs-upgrade"),
+            state.join("runs-upgrade").join(name),
+        ] {
+            match check_private_dir(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(History::default())
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let mut file = match open_file(&path, false) {
             Ok(file) => BufReader::new(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(History::default()),
             Err(error) => return Err(error),
         };
         let mut line = Vec::new();
-        let mut last = None;
+        let mut history = History::default();
         while file.read_until(b'\n', &mut line)? > 0 {
             if !line.ends_with(b"\n") {
                 break;
             }
-            last = Some(serde_json::from_slice(&line).map_err(io::Error::other)?);
+            history.record(serde_json::from_slice(&line).map_err(io::Error::other)?)?;
             line.clear();
         }
-        Ok(last)
+        Ok(history)
     }
 
     pub fn path(state: &Path, name: &str) -> PathBuf {
@@ -74,6 +153,10 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
+    check_private_dir(path)
+}
+
+fn check_private_dir(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
         return Err(invalid("journal directory must be private"));

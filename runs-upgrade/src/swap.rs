@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rustix::fs::{self as at, AtFlags, Mode, OFlags, RenameFlags};
@@ -33,9 +33,13 @@ impl From<io::Error> for SwapFailure {
 }
 
 pub(crate) fn previous_path(plan: &Plan, instance: &Instance) -> PathBuf {
-    let mut path = instance.target.as_os_str().to_os_string();
-    path.push(".prev-");
-    path.push(&plan.name);
+    sibling_path(&instance.target, ".prev-", &plan.name)
+}
+
+pub(crate) fn sibling_path(target: &Path, suffix: &str, name: &str) -> PathBuf {
+    let mut path = target.as_os_str().to_os_string();
+    path.push(suffix);
+    path.push(name);
     path.into()
 }
 

@@ -29,6 +29,10 @@ impl Project {
         Ok(Self { root, dir })
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Resolve aliases in the project without following the final component of a target.
     pub fn path(&self, candidate: &str, follow_leaf: bool) -> io::Result<PathBuf> {
         let path = confine(&self.root, candidate).map_err(invalid)?;
