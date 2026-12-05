@@ -26,7 +26,7 @@ impl Journal {
             let mut last = [0u8; 1];
             file.seek(SeekFrom::End(-1))?;
             file.read_exact(&mut last)?;
-            if last != [b'\n'] {
+            if last[0] != b'\n' {
                 return Err(invalid(
                     "journal has an incomplete entry; inspect it with status",
                 ));

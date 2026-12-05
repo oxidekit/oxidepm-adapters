@@ -123,7 +123,7 @@ impl Engine<'_> {
                     instance.app, instance.gate.label()
                 ));
                 retained.push(
-                    json!({"app": instance.app, "previous": previous, "remove_command": remove}),
+                    json!({"app": instance.app, "previous": previous, "remove_command": remove, "gate": instance.gate}),
                 );
             }
         }
