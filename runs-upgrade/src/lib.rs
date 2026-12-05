@@ -1,21 +1,29 @@
 //! Plan and perform approved rolling upgrades.
 
+mod engine;
 mod health;
+mod journal;
 mod plan;
 mod project;
 pub mod spec;
+mod swap;
 
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult, OutputStream};
+use oxidepm_adapter_runs::{caps::MAX_WALL_SECS, record::State, skeleton::valid_campaign};
 use oxidepm_adapter_runs_kit::{
     actor::require_human,
     approval::{Gate, HostCall},
 };
 use serde_json::{json, Value};
 
-use crate::plan::{GateMode, Plan};
+use crate::engine::Engine;
+use crate::journal::Journal;
+use crate::plan::Plan;
 use crate::project::{load_spec, Project};
 use crate::spec::invalid;
 
@@ -27,13 +35,13 @@ type Emit<'a> = dyn FnMut(OutputStream, &str) + 'a;
 /// Run a relayed invocation from a blocking task on the adapter's runtime.
 pub fn invoke(
     host: &dyn HostCall,
-    _state: &Path,
+    state: &Path,
     call: InvokeParams,
     emit: &mut Emit<'_>,
 ) -> InvokeResult {
-    match dispatch(host, &call, emit) {
-        Ok(result) => InvokeResult {
-            exit_code: 0,
+    match dispatch(host, state, &call, emit) {
+        Ok((exit_code, result)) => InvokeResult {
+            exit_code,
             result: Some(result),
         },
         Err(error) => {
@@ -54,7 +62,13 @@ enum Action<'a> {
     Apply(&'a str),
 }
 
-fn dispatch(host: &dyn HostCall, call: &InvokeParams, emit: &mut Emit<'_>) -> io::Result<Value> {
+fn dispatch(
+    host: &dyn HostCall,
+    state: &Path,
+    call: &InvokeParams,
+    emit: &mut Emit<'_>,
+) -> io::Result<(i32, Value)> {
+    let deadline = Instant::now() + Duration::from_secs(MAX_WALL_SECS);
     require_human(&call.actor)
         .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
     let args: Vec<&str> = call.argv.iter().map(String::as_str).collect();
@@ -62,21 +76,36 @@ fn dispatch(host: &dyn HostCall, call: &InvokeParams, emit: &mut Emit<'_>) -> io
         ["rolling", spec] => (*spec, Action::Plan),
         ["rolling", spec, "--request"] => (*spec, Action::Request),
         ["rolling", spec, "--approval", id] => (*spec, Action::Apply(id)),
+        ["status", name] => return Ok((0, status(state, name, emit)?)),
         [] | ["--help" | "-h"] => {
             emit(OutputStream::Stdout, USAGE);
-            return Ok(json!({"usage": USAGE}));
+            return Ok((0, json!({"usage": USAGE})));
         }
         _ => return Err(invalid(USAGE)),
     };
     if call.dry_run && !matches!(action, Action::Plan) {
         return Err(invalid("approval commands require a live invocation"));
     }
+    // Hold a single adapter-state lock across preflight and execution. Different
+    // upgrade names can name the same file, so a per-name lock is insufficient.
+    let _lock = if matches!(action, Action::Apply(_)) {
+        let dir = File::open(state)?;
+        match dir.try_lock() {
+            Ok(()) => Some(dir),
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::other("another rolling upgrade is active"))
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    } else {
+        None
+    };
     let project = Project::open(Path::new(&call.cwd))?;
     let plan = Plan::build(&project, load_spec(&project, spec)?, host)?;
     match action {
         Action::Plan => {
             print_plan(&plan, emit);
-            Ok(plan.preview())
+            Ok((0, plan.preview()))
         }
         Action::Request => {
             let gate = Gate {
@@ -96,11 +125,25 @@ fn dispatch(host: &dyn HostCall, call: &InvokeParams, emit: &mut Emit<'_>) -> io
             let mut preview = plan.preview();
             preview["approval_id"] = json!(id);
             preview["approve_command"] = json!(approve_command);
-            Ok(preview)
+            Ok((0, preview))
         }
-        Action::Apply(id) => Err(io::Error::other(format!(
-            "approval {id:?} cannot be applied yet"
-        ))),
+        Action::Apply(id) => {
+            let gate = Gate {
+                host,
+                adapter: NAME,
+                actor: &call.actor,
+                dry_run: call.dry_run,
+            };
+            let engine = Engine {
+                host,
+                project: &project,
+                plan: &plan,
+                deadline,
+            };
+            let approval = gate.consume(&plan.approval, id)?;
+            let (state, result) = engine.run_from(0, state, &approval, emit)?;
+            Ok((i32::from(state != State::Passed), result))
+        }
     }
 }
 
@@ -114,10 +157,7 @@ fn print_plan(plan: &Plan, emit: &mut Emit<'_>) {
         ),
     );
     for item in &plan.instances {
-        let gate = match item.gate {
-            GateMode::Health => "health",
-            GateMode::ProcessOnly => "process-only",
-        };
+        let gate = item.gate.label();
         let action = if item.skipped { "skipped" } else { "replace" };
         emit(
             OutputStream::Stdout,
@@ -131,4 +171,21 @@ fn print_plan(plan: &Plan, emit: &mut Emit<'_>) {
         OutputStream::Stdout,
         &format!("Plan digest: {}", plan.approval.digest()),
     );
+}
+
+fn status(state: &Path, name: &str, emit: &mut Emit<'_>) -> io::Result<Value> {
+    if !valid_campaign(name) {
+        return Err(invalid("invalid upgrade name"));
+    }
+    let path = Journal::path(state, name);
+    let latest = Journal::latest(state, name)?;
+    emit(
+        OutputStream::Stdout,
+        &format!("Journal: {}", path.display()),
+    );
+    match &latest {
+        Some(event) => emit(OutputStream::Stdout, &event.to_string()),
+        None => emit(OutputStream::Stdout, "No complete journal entries."),
+    }
+    Ok(json!({"name": name, "journal": path, "last": latest}))
 }

@@ -31,6 +31,15 @@ pub(crate) enum GateMode {
     ProcessOnly,
 }
 
+impl GateMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Health => "health",
+            Self::ProcessOnly => "process-only",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Plan {
     pub name: String,
