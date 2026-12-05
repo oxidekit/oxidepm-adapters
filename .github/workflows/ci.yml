@@ -24,7 +24,7 @@ env:
 
 jobs:
   ci:
-    if: github.event_name != 'schedule'
+    # Also runs on the weekly schedule (with the browser job), against core prod.
     runs-on: ubuntu-26.04
     outputs:
       core_sha: ${{ steps.core_revision.outputs.sha }}
