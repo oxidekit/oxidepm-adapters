@@ -172,3 +172,80 @@ The old `deploy` and `diff` verbs keep their existing behavior and print a
 migration notice. Those aliases are removed in 0.6.0.
 
 Integration-tested against fake SSH. Real-host verification is pending.
+
+## Device deploy
+
+Use `device` to synchronize a local package to a dedicated Batocera directory
+over SSH and start it. The **unverified example** below uses placeholder
+commands. Replace them with the launcher and display commands for your device.
+Use an SSH alias with a known host key. The local machine and device need
+rsync with protected arguments.
+
+```toml
+name = "demo-game"
+profile = "batocera"
+host = "batocera-device"
+base = "/userdata/deploy"
+dest = "demo-game"
+package_dir = "build/package"
+launcher = ["/userdata/scripts/start-package", "--fullscreen"]
+display_check = ["/userdata/scripts/check-display"]
+display_restart = ["/userdata/scripts/restart-display"]
+pid_file = ".oxidepm/run.pid"
+log_seconds = 20
+exclude = ["cache/"]
+# owner = "player:games"
+```
+
+Save the profile inside the project. The package must also be inside the
+project and may contain up to 50,000 regular files and 20 GiB. Keep symbolic
+links out of the package. Use up to 20 relative rsync exclude patterns without
+`..`. The launcher gets the destination as its final argument. It should
+start the program and return, writing its `PID PGID STARTTICKS` record at
+`pid_file` relative to the destination. The default is `.oxidepm/run.pid`.
+Display checks return 0 for healthy and 1 for dead. A dead display gets one
+restart if configured. Other check errors fail the run. The kernel log
+window defaults to 20 seconds and accepts values from 0 to 120.
+
+```sh
+oxidepm runs-remote device device.toml
+oxidepm runs-remote device device.toml --request --stop-previous
+oxidepm approvals approve ID
+oxidepm runs-remote device device.toml --approval ID --stop-previous
+```
+
+The default invocation and global `--dry-run` use read-only rsync and SSH
+checks on the device. The preview shows counts and the first 50 deletion
+names. Each approval covers the package, destination, commands, stop option
+and itemized rsync listing. Applying repeats the preview before claiming the
+approval once. Request a new approval when the package or preview changes.
+Use `--stop-previous` in both commands if you want it.
+
+Use an absolute, normalized base and a relative destination strictly under
+it, at least two levels below `/`. Paths cannot contain `..` or control
+characters. The adapter checks the resolved destination after the dry run
+and immediately before and after transfer. A symlink resolving outside the
+base makes the check fail. Rsync applies `--delete` inside the destination.
+Keep the device path and contents stable during the deploy. Take a backup of
+anything you want to retain before approving deletions.
+
+The stop option checks the launcher's record against the Linux process start
+time and group. A missing or invalid record skips stopping. The adapter sends
+TERM to the validated group, waits up to five seconds and can send KILL if
+the same process still identifies the group. If configured, the ownership
+change runs after transfer and the final path check.
+
+The adapter samples `dmesg` before launch and after the capture window. It
+uses the starting line count to keep new lines, so kernel ring-buffer rollover
+can lose lines. The device account needs permission to read `dmesg`. The private
+log is at `device/RUN_ID/kernel.log` under the adapter's state directory and
+is capped at 1 MiB. The result includes its path, the stop and display outcomes,
+and the preview deletion counts.
+
+The result reports `integration-tested (fake device)`. The proof level
+`owner-seen` is reached only after the owner has run it on the device.
+
+After the first run, check that the expected files arrived, excluded files
+and neighboring directories are intact, and the program launched. Check the
+PID record, display outcome and kernel log before trying a run that stops a
+previous program.
