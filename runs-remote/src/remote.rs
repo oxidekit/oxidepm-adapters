@@ -10,10 +10,10 @@ use tokio::runtime::Handle;
 use crate::legacy::diff;
 use crate::legacy::service::{answer, Emit};
 use crate::legacy::ssh::run_program;
-use crate::{remote_deploy, SshOutput, SshRunner};
+use crate::{docs_publish, remote_deploy, SshOutput, SshRunner};
 
 pub const NAME: &str = "runs-remote";
-const USAGE: &str = "Usage: oxidepm [--dry-run] runs-remote deploy HOST [--cwd DIR] [--branch B] [--restart T] [--post CMD] [--remote-bin P] [--request | --approval ID]\n       oxidepm [--dry-run] runs-remote diff HOST [--cwd DIR] [--count N]";
+const USAGE: &str = "Usage: oxidepm [--dry-run] runs-remote deploy HOST [--cwd DIR] [--branch B] [--restart T] [--post CMD] [--remote-bin P] [--request | --approval ID]\n       oxidepm [--dry-run] runs-remote diff HOST [--cwd DIR] [--count N]\n       oxidepm [--dry-run] runs-remote docs-publish SPEC [--request | --approval ID]";
 
 pub struct Tools {
     pub ssh: PathBuf,
@@ -63,7 +63,13 @@ pub fn invoke(
                 .block_on(diff::run_with_mode(runner, &call, emit, true))
                 .map_err(invalid)
         }
-        _ => Err(invalid("Expected a deploy or diff subcommand")),
+        Some("docs-publish") => {
+            call.argv.remove(0);
+            docs_publish::run(state, &call, emit)
+        }
+        _ => Err(invalid(
+            "Expected a deploy, diff or docs-publish subcommand",
+        )),
     };
     result.unwrap_or_else(|error| {
         let message = error.to_string();

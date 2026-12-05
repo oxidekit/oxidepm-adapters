@@ -232,7 +232,7 @@ fn publish_summary(store: &Store, campaign: &Campaign, spec: &Spec) -> io::Resul
             campaign: campaign.name.clone(),
             scope_hash: campaign.scope_hash.clone(),
             source_id: None,
-            tree_hash: None,
+            tree_hash: spec.tree.clone(),
             caps: Caps {
                 wall_secs: spec.rows.last().unwrap().timeout_secs,
                 money: None,

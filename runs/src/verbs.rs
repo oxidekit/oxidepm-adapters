@@ -101,12 +101,7 @@ fn number(args: &mut Vec<String>, name: &str) -> io::Result<Option<u64>> {
 fn label(args: &mut Vec<String>, name: &str) -> io::Result<Option<String>> {
     let value = option(args, name)?;
     if let Some(v) = &value {
-        let ok = !v.is_empty()
-            && v.len() <= 128
-            && v.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':')
-            });
-        if !ok {
+        if !crate::spec::valid_label(v) {
             return Err(usage(&format!("{name} must be 1 to 128 plain characters")));
         }
     }

@@ -21,6 +21,7 @@ const MAX_WALL_SECS: u64 = 7 * 24 * 60 * 60;
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     pub name: String,
+    pub tree: Option<String>,
     pub total_wall_secs: Option<u64>,
     pub money: Option<Money>,
     #[serde(default)]
@@ -89,7 +90,11 @@ impl Spec {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
-        decode_spec(bytes)
+        let spec: Self = decode_spec(bytes)?;
+        if spec.tree.as_deref().is_some_and(|tree| !valid_label(tree)) {
+            return Err(invalid("tree must be 1 to 128 plain characters"));
+        }
+        Ok(spec)
     }
 
     pub fn parse(bytes: &[u8], cwd: &Path) -> io::Result<Self> {
@@ -123,6 +128,14 @@ impl Spec {
         }
         Ok(spec)
     }
+}
+
+pub(crate) fn valid_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':'))
 }
 
 impl Row {

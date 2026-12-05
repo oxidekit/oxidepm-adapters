@@ -2176,6 +2176,7 @@ name = "oxidepm-adapter-runs-remote"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "libc",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-runs",
  "oxidepm-adapter-runs-kit",
@@ -2183,8 +2184,11 @@ dependencies = [
  "oxidepm-runtime-testkit",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "toml",
+ "url",
 ]
 
 [[package]]
