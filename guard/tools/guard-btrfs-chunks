@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -eu
+umask 077
+export LC_ALL=C
+
+check=false
+case "${1:-}/$#" in
+    /0) ;;
+    --check/1) check=true ;;
+    *) printf 'Usage: guard-btrfs-chunks [--check]\n' >&2; exit 2 ;;
+esac
+
+state=${STATE:-${OXIDEPM_HOME:-$HOME/.oxidepm}/adapters/state/guard}
+user=$(id -un)
+if ! candidate=$(oxidepm --json guard space --sudoers --user "$user"); then
+    jq -r '.result.error // empty' <<< "$candidate" >&2 || :
+    exit 2
+fi
+entries=$(jq -er '.result.rules | map([.name, .kind, .path] | @tsv) | join("\n")' <<< "$candidate")
+
+tmp=
+trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+missing=false failed=false
+while IFS=$'\t' read -r name kind path; do
+    [[ -n $name ]] || continue
+    if [[ ! $name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ||
+          ! $path =~ ^/[A-Za-z0-9/._-]*$ || $path/ == */../* ]]; then
+        printf 'Guard returned an invalid report name or path.\n' >&2
+        exit 2
+    fi
+    case "$kind" in
+        usage) argv=(/usr/bin/btrfs filesystem usage -b "$path") ;;
+        device-stats) argv=(/usr/bin/btrfs device stats "$path") ;;
+        compsize) argv=(/usr/bin/compsize -x -b "$path") ;;
+        *) printf 'Guard returned an unknown report kind.\n' >&2; exit 2 ;;
+    esac
+    if ! sudo -n -l "${argv[@]}" >/dev/null 2>&1; then
+        printf 'MISSING %s\n' "${argv[*]}"
+        missing=true
+        continue
+    fi
+    if "$check"; then
+        printf 'ok %s\n' "${argv[*]}"
+        continue
+    fi
+
+    mkdir -p -- "$state/chunks"
+    destination=$state/chunks/$name-$kind.txt
+    tmp=$(mktemp -- "$state/chunks/.report.XXXXXXXX")
+    generated=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf 'generated=%s command=%s\n' "$generated" "${argv[*]}" > "$tmp"
+    if sudo -n "${argv[@]}" >> "$tmp"; then
+        mv -fT -- "$tmp" "$destination"
+    else
+        printf 'Could not collect %s-%s.\n' "$name" "$kind" >&2
+        rm -f -- "$tmp"
+        failed=true
+    fi
+    tmp=
+done <<< "$entries"
+
+if "$missing" || [[ -z $entries ]]; then
+    printf 'Guard btrfs sudo rule is not installed for all configured reports.\n'
+    jq -jr '.result.sudoers' <<< "$candidate"
+fi
+! "$failed"

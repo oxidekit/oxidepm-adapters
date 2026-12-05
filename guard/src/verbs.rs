@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use oxidepm_adapter_guard::approvals::ApprovalError;
-use oxidepm_adapter_guard::config::valid_path;
+use oxidepm_adapter_guard::config::{valid_path, Config};
 use oxidepm_adapter_guard::gate::override_mode::{
     ActiveOverride, OverrideRequest, PendingOverride, KIND, TTL_SECONDS,
 };
@@ -20,9 +20,10 @@ use oxidepm_adapter_guard::ledger::lane_states::{parse_updates, LaneStates};
 use oxidepm_adapter_guard::ledger::leftovers::{self, ReclaimRow};
 use oxidepm_adapter_guard::ledger::{self, Report as LedgerReport};
 use oxidepm_adapter_guard::publish::{reason_token, PublicGate, PublicWaiter};
-use oxidepm_adapter_guard::space::{usage, Reports, SYSFS_ROOT};
+use oxidepm_adapter_guard::space::{chunks, sudoers, usage, Reports, SYSFS_ROOT};
 use oxidepm_adapter_guard::usage::{Percent, UsageStatus};
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
+use oxidepm_adapter_proto::Limits;
 use oxidepm_adapter_sdk::Output;
 use oxidepm_core::approval::{sanitize_text, valid_id};
 use oxidepm_core::validate::{check_app_name, check_tag};
@@ -34,7 +35,7 @@ use crate::{explain, Guard};
 const EXPLAIN_USAGE: &str = "Usage: oxidepm guard explain [--app NAME | --ticket ID | --tag TAG]";
 const LEDGER_USAGE: &str = "Usage: oxidepm guard ledger [--lane NAME] [--json] | --grant | --leftovers [--json]\n       oxidepm guard ledger lane-state NAME=STATE [NAME=STATE...] | --list\n       oxidepm guard ledger protect-check PATH";
 const FORECAST_USAGE: &str = "       oxidepm guard ledger --forecast [--json]";
-const SPACE_USAGE: &str = "Usage: oxidepm guard space [--json] | space --discover";
+const SPACE_USAGE: &str = "Usage: oxidepm guard space [--json] | space --discover | space --sudoers --user NAME | space --chunks [--json]";
 const HOLD_USAGE: &str =
     "Usage: oxidepm guard hold add TAG --reason REASON --until RFC3339 | list | lift TAG";
 const METER_USAGE: &str =
@@ -208,6 +209,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 }
                 Err(error) => error,
             },
+            ("guard", ["space", "--chunks"]) => return guard.chunk_reports(out).await,
             ("guard", ["space", args @ ..]) => match guard.space_command(args).await {
                 Ok((text, result)) => {
                     out.stdout(text);
@@ -255,6 +257,23 @@ impl Guard {
     async fn space_command(&self, args: &[&str]) -> Result<(String, Value), String> {
         let sysfs = Path::new(SYSFS_ROOT);
         match args {
+            ["--sudoers", "--user", user] => {
+                let state = self.store.dir.clone();
+                let user = (*user).to_owned();
+                let candidate = task::spawn_blocking(move || {
+                    let config = Config::load(&state).map_err(|error| error.to_string())?;
+                    sudoers::generate(&config, &user)
+                })
+                .await
+                .map_err(|error| format!("could not generate the sudo rule: {error}"))??;
+                let result = json!(candidate);
+                if candidate.sudoers.len() > Limits::PROTOCOL_1.invoke_output_frame
+                    || result.to_string().len() > Limits::PROTOCOL_1.max_line - 1024
+                {
+                    return Err("the sudo rule is too large to print in one reply".into());
+                }
+                Ok((candidate.sudoers, result))
+            }
             ["--discover"] => {
                 let filesystems = task::spawn_blocking(move || usage::discover(sysfs))
                     .await
@@ -291,6 +310,53 @@ impl Guard {
                 Ok((text, result))
             }
             _ => Err(SPACE_USAGE.into()),
+        }
+    }
+
+    async fn chunk_reports(&self, out: Output) -> InvokeResult {
+        let state = self.store.dir.clone();
+        let progress = out.clone();
+        let result = task::spawn_blocking(move || {
+            let mut reports = serde_json::Map::new();
+            let mut remaining = Limits::PROTOCOL_1.max_line - 1024;
+            let mut omitted = 0;
+            chunks::read(&state, Utc::now(), |name, report| {
+                let heading = format!("Helper output: {name}\n");
+                if heading.len() + report.len() <= Limits::PROTOCOL_1.invoke_output_frame {
+                    progress.stdout(format!("{heading}{report}"));
+                } else {
+                    progress.stdout(heading);
+                    progress.stdout(report.clone());
+                }
+
+                let report = json!(report);
+                let size = name.len() + report.to_string().len() + 4;
+                if size <= remaining {
+                    remaining -= size;
+                    reports.insert(name, report);
+                } else {
+                    omitted += 1;
+                }
+            });
+            if reports.is_empty() {
+                progress.stdout(chunks::UNAVAILABLE);
+                json!({ "chunks": reports, "message": chunks::UNAVAILABLE.trim_end() })
+            } else if omitted > 0 {
+                json!({ "chunks": reports, "omitted": omitted })
+            } else {
+                json!({ "chunks": reports })
+            }
+        })
+        .await;
+        match result {
+            Ok(result) => InvokeResult {
+                exit_code: 0,
+                result: Some(result),
+            },
+            Err(error) => refuse(
+                out,
+                format!("could not display btrfs helper output: {error}"),
+            ),
         }
     }
 

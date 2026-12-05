@@ -34,6 +34,10 @@ impl MountStats {
             free_bytes: bytes(stats.f_bavail)?,
         })
     }
+
+    pub(super) fn is_btrfs(self) -> bool {
+        self.filesystem_type == BTRFS_MAGIC
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,7 +101,7 @@ pub fn discover(sysfs: &Path) -> io::Result<Vec<Filesystem>> {
 }
 
 pub fn read(sysfs: &Path, uuid: &str, mount: MountStats) -> Result<Usage, ReadError> {
-    if mount.filesystem_type != BTRFS_MAGIC {
+    if !mount.is_btrfs() {
         return Err(ReadError::NotBtrfs);
     }
     if !valid_filesystem_uuid(uuid) {

@@ -1,0 +1,7 @@
+# Guard btrfs sudoers candidate
+# Allows read-only btrfs counters for the named mounts and lane roots.
+# Generated candidate. Review with visudo -cf before installing.
+# This rule offers no protection from agents that run as this user or can read the sudo password.
+operator ALL=(root) NOPASSWD: NOEXEC: /usr/bin/btrfs filesystem usage -b /mnt/build
+operator ALL=(root) NOPASSWD: NOEXEC: /usr/bin/btrfs device stats /mnt/build
+operator ALL=(root) NOPASSWD: NOEXEC: /usr/bin/compsize -x -b /mnt/build/lanes/release

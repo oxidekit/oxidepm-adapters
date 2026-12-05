@@ -1,4 +1,6 @@
 pub mod alerts;
+pub mod chunks;
+pub mod sudoers;
 pub mod suggest;
 pub mod usage;
 
