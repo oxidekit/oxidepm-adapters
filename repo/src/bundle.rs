@@ -149,13 +149,13 @@ pub(super) fn run(state: &Path, git: Result<&Git, String>, args: &[&str]) -> Bun
         Some(&"verify") => "verify",
         _ => "request",
     };
-    let repo = clean_line(args.get(1).copied().unwrap_or(""), 48);
+    let repo = clean_line(args.get(1).copied().unwrap_or(""), usize::MAX);
     let file = args
         .last()
         .and_then(|arg| Path::new(arg).file_name())
         .and_then(OsStr::to_str)
         .unwrap_or("");
-    let file = clean_line(file, 80);
+    let file = clean_line(file, usize::MAX);
     let Counts {
         bytes,
         heads,
@@ -167,6 +167,9 @@ pub(super) fn run(state: &Path, git: Result<&Git, String>, args: &[&str]) -> Bun
         Err(_) => json!({"schema":1, "ok":false, "code":BAD_FORMAT,
             "details":["could not record the private bundle audit note"]}),
     };
+    let code = verdict["code"].as_str().unwrap_or(BAD_FORMAT);
+    let audit =
+        format!("bundle {action} code={code} commits={commits} heads={heads} bytes={bytes}");
     BundleOutcome { verdict, audit }
 }
 

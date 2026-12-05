@@ -288,10 +288,7 @@ fn run(mut cmd: Command, mut input: &[u8]) -> Result<Vec<u8>, String> {
                         if matches!(
                             e.kind(),
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        ()
-                    }
+                        ) => {}
                     Err(e) => return Err(e.to_string()),
                 }
             }
@@ -308,10 +305,7 @@ fn run(mut cmd: Command, mut input: &[u8]) -> Result<Vec<u8>, String> {
                         if matches!(
                             e.kind(),
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        ()
-                    }
+                        ) => {}
                     Err(e) => return Err(e.to_string()),
                 }
             }

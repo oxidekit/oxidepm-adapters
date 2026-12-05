@@ -62,7 +62,10 @@ Use a canonical path to a checkout with its own `.git` directory or to a
 bare repository. Keep repository directories outside the adapter's state
 directory to retain a read-only filesystem grant.
 
-The adapter uses a system Git executable, a cleared environment and fixed
+The adapter searches `/usr/bin/git` first, then `/usr/local/bin/git`.
+The daemon resolves named grants in the opposite order. If Git is installed
+in both locations, the two paths must identify the same executable for
+the named grant to work. The adapter uses a cleared environment and fixed
 options. It refuses config includes, external diff commands, process filters,
 filesystem monitors, custom SSH commands and pagers, alternate reference
 commands, promisor remotes, alternate object stores and unsupported Git
