@@ -59,6 +59,12 @@ btrfs_fixture() {
     truncate -s "${size}M" "$image"
     mkfs.btrfs -q --data single --metadata dup "$image"
     candidate=$(losetup --find)
+    # losetup can mark a device whose node is absent from the container.
+    candidate=${candidate%" (lost)"}
+    if [[ ! $candidate =~ ^/dev/loop[0-9]+$ ]]; then
+        echo "Could not identify a free loop device: $candidate" >&2
+        return 1
+    fi
     if [[ ! -b $candidate ]]; then
         # The kernel can allocate a new loop after Docker populated /dev.
         device=$(< "/sys/class/block/${candidate##*/}/dev")
