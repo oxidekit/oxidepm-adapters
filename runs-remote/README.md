@@ -197,7 +197,8 @@ exclude = ["cache/"]
 # owner = "player:games"
 ```
 
-Save the profile inside the project. The package must also be inside the
+Save the profile inside the project. The profile can be up to 8 KiB and its
+values must be free of control characters. The package must also be inside the
 project and may contain up to 50,000 regular files and 20 GiB. Keep symbolic
 links out of the package. Use up to 20 relative rsync exclude patterns without
 `..`. The launcher gets the destination as its final argument. It should
@@ -221,8 +222,8 @@ and itemized rsync listing. Applying repeats the preview before claiming the
 approval once. Request a new approval when the package or preview changes.
 Use `--stop-previous` in both commands if you want it.
 
-Use an absolute, normalized base and a relative destination strictly under
-it, at least two levels below `/`. Paths cannot contain `..` or control
+Use an absolute, normalized base below `/` and a relative destination
+strictly under it, at least two levels below `/`. Paths cannot contain `..` or control
 characters. The adapter checks the resolved destination after the dry run
 and immediately before and after transfer. A symlink resolving outside the
 base makes the check fail. Rsync applies `--delete` inside the destination.
