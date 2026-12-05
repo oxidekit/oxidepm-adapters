@@ -333,16 +333,21 @@ fn status_reports_instances_in_gate_order_without_writing() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    for app in ["first", "second", "third"] {
+    for app in ["first", "second", "third", "current"] {
         fixture.app(app, true, false, false);
     }
-    fs::write(fixture.cwd.join("third"), GOOD).unwrap();
+    fs::write(fixture.cwd.join("current"), GOOD).unwrap();
     fixture.spec(
         GOOD,
-        &[("first", "first"), ("second", "second"), ("third", "third")],
+        &[
+            ("first", "first"),
+            ("second", "second"),
+            ("third", "third"),
+            ("current", "current"),
+        ],
     );
     let id = fixture.approve();
-    let expected = ["upgraded", "upgraded", "skipped"];
+    let expected = ["upgraded", "upgraded", "upgraded", "skipped"];
     let execution = report(
         fixture.rolling(&["--approval", &id]),
         0,
@@ -350,23 +355,32 @@ fn status_reports_instances_in_gate_order_without_writing() {
         &expected,
     );
     let journal = fixture.journal();
-    let first_gate = journal
-        .iter()
-        .position(|line| {
-            line["app"] == "first" && line["step"] == "gated" && line["outcome"] == "pass"
-        })
-        .unwrap();
-    let second_swap = journal
-        .iter()
-        .position(|line| line["app"] == "second" && line["step"] == "swapped")
-        .unwrap();
-    assert!(first_gate < second_swap);
+    for pair in ["first", "second", "third"].windows(2) {
+        let passed = journal
+            .iter()
+            .position(|line| {
+                line["app"] == pair[0] && line["step"] == "gated" && line["outcome"] == "pass"
+            })
+            .unwrap();
+        let swapped = journal
+            .iter()
+            .position(|line| line["app"] == pair[1] && line["step"] == "swapped")
+            .unwrap();
+        assert!(passed < swapped);
+    }
+    let rows = execution["instances"].as_array().unwrap();
+    for (row, app) in rows.iter().zip(["first", "second", "third", "current"]) {
+        let old = if app == "current" { GOOD } else { OLD };
+        assert_eq!(row["app"], app);
+        assert_eq!(row["old_sha8"], &hex(old.as_bytes())[..8]);
+        assert_eq!(row["new_sha8"], &hex(GOOD.as_bytes())[..8]);
+    }
     let before = fs::read(fixture.journal_path()).unwrap();
     let before_mtime = fs::metadata(fixture.journal_path())
         .unwrap()
         .modified()
         .unwrap();
-    let target_times = ["first", "second", "third"].map(|name| modified(&fixture, name));
+    let target_times = ["first", "second", "third", "current"].map(|name| modified(&fixture, name));
     let status = report(
         fixture
             .env
@@ -385,7 +399,7 @@ fn status_reports_instances_in_gate_order_without_writing() {
         before_mtime
     );
     assert_eq!(
-        ["first", "second", "third"].map(|name| modified(&fixture, name)),
+        ["first", "second", "third", "current"].map(|name| modified(&fixture, name)),
         target_times
     );
     let text = fixture.env.cli_raw(&["runs-upgrade", "status", "release"]);
@@ -453,6 +467,20 @@ fn interrupted_killed_rollout_resumes_with_a_fresh_approval_without_replacing_th
     refused(fixture.upgrade("resume", &["--request"]), "instances");
     fixture.spec(BLOCKED, ROLLOUT);
     assert_eq!(modified(&fixture, "third"), third_mtime);
+    // A stopped append can leave a partial final line after the last durable event.
+    let journal = fixture.journal_path();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(b"{\"step\":")
+        .unwrap();
+    let torn = fs::read(&journal).unwrap();
+    let status = fixture
+        .env
+        .cli_raw(&["--json", "runs-upgrade", "status", "release"]);
+    assert_eq!(status.code, 1, "{}", status.all());
+    assert_eq!(fs::read(&journal).unwrap(), torn);
     let id = fixture.approve_verb("resume");
     let states = ["upgraded", "upgraded", "upgraded"];
     report(
