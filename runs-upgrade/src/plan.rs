@@ -6,7 +6,9 @@ use oxidepm_adapter_runs_kit::{approval::HostCall, plan::Plan as ApprovalPlan};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::project::{file_key, sha256, Project};
+use crate::journal::{EntryProgress, History, ProcessMark};
+use crate::project::{file_key, regular, sha256, Project};
+use crate::recovery::{files_error, Files, Next};
 use crate::spec::{invalid, Spec};
 use crate::NAME;
 
@@ -47,17 +49,50 @@ pub(crate) struct Plan {
     pub stable_secs: u64,
     pub instances: Vec<Instance>,
     pub approval: ApprovalPlan,
+    pub continuation: Vec<Continuation>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Continuation {
+    pub progress: EntryProgress,
+    pub files: Files,
+    pub next: Next,
 }
 
 impl Plan {
-    pub fn build(project: &Project, spec: Spec, host: &dyn HostCall) -> io::Result<Self> {
+    pub fn build(
+        project: &Project,
+        spec: Spec,
+        host: &dyn HostCall,
+        resume: Option<&History>,
+    ) -> io::Result<Self> {
+        let original = resume.and_then(|history| history.rollout.as_ref());
+        if let Some(original) = original {
+            if spec.new_sha256 != original.new_sha256 {
+                return Err(invalid("resume requires the original new_sha256"));
+            }
+            if project.root() != original.root || spec.instances.len() != original.instances.len() {
+                return Err(invalid(
+                    "resume requires the original project and ordered instances",
+                ));
+            }
+        }
         let operational = snapshots(host)?;
         let detail = host.request(json!({"type": "status"}))?;
         let registrations: Vec<Registration> = apps(detail, "status")?;
         let mut used_targets = HashSet::new();
         let mut used_apps = HashSet::new();
         let mut instances = Vec::with_capacity(spec.instances.len());
-        for item in spec.instances {
+        let mut continuation = Vec::new();
+        for (index, item) in spec.instances.into_iter().enumerate() {
+            let target = project.path(&item.target, false)?;
+            let artifact = project.path(&item.artifact, true)?;
+            let saved = original.map(|rollout| &rollout.instances[index]);
+            if saved.is_some_and(|saved| {
+                saved.app != item.app || saved.target != target || saved.artifact != artifact
+            }) {
+                return Err(invalid("resume requires the original ordered instances"));
+            }
             let app = operational
                 .iter()
                 .find(|app| app.name == item.app)
@@ -67,23 +102,60 @@ impl Plan {
                 .find(|entry| entry.spec.id == app.id)
                 .filter(|entry| entry.spec.name == app.name)
                 .ok_or_else(|| invalid(format!("app {:?} changed during preflight", item.app)))?;
-            let gate = registration.check(&registrations, app)?;
-
-            let target = project.path(&item.target, false)?;
-            let artifact = project.path(&item.artifact, true)?;
-            let entry = project.entry(&target)?;
-            let mut old = entry.open()?;
-            if !used_targets.insert(file_key(&old)?) {
-                return Err(invalid(SHARED_TARGET));
+            if saved.is_some_and(|saved| saved.id != app.id) {
+                return Err(invalid(format!(
+                    "app {:?} changed registration since the original plan",
+                    item.app
+                )));
             }
+            let entry = project.entry(&target)?;
+            let (old_sha256, skipped, must_run) =
+                if let (Some(history), Some(saved)) = (resume, saved) {
+                    let progress = history.progress[index].clone();
+                    let files = Files::read(&entry, &spec.name, progress.phase)
+                        .map_err(|error| files_error(saved, &spec.name, error))?;
+                    let next = files.next(saved, &progress, &spec.new_sha256, &spec.name)?;
+                    let current = if files.target.is_some() {
+                        entry.open()?
+                    } else {
+                        regular(&entry.dir, &entry.sibling(".prev-", &spec.name))?
+                    };
+                    if !used_targets.insert(file_key(&current)?) {
+                        return Err(invalid(SHARED_TARGET));
+                    }
+                    continuation.push(Continuation {
+                        progress,
+                        files,
+                        next,
+                    });
+                    (saved.old_sha256.clone(), saved.skipped, next == Next::Start)
+                } else {
+                    let mut old = entry.open()?;
+                    if !used_targets.insert(file_key(&old)?) {
+                        return Err(invalid(SHARED_TARGET));
+                    }
+                    entry.require_missing(&entry.sibling(".prev-", &spec.name), &spec.name)?;
+                    entry.require_missing(&entry.sibling(".new-", &spec.name), &spec.name)?;
+                    let old_sha256 = sha256(&mut old)?;
+                    let skipped = old_sha256 == spec.new_sha256;
+                    (old_sha256, skipped, true)
+                };
+            let gate = if continuation
+                .last()
+                .is_some_and(|step| step.next == Next::Done)
+            {
+                saved
+                    .expect("completed instances come from the journal")
+                    .gate
+            } else {
+                registration.check(&registrations, app, must_run)?
+            };
             if !used_apps.insert(app.id) {
                 return Err(invalid(format!(
                     "app {:?} appears more than once",
                     app.name
                 )));
             }
-            entry.require_missing(&entry.sibling(".prev-", &spec.name), &spec.name)?;
-            entry.require_missing(&entry.sibling(".new-", &spec.name), &spec.name)?;
 
             if sha256(&mut project.entry(&artifact)?.open()?)? != spec.new_sha256 {
                 return Err(invalid(format!(
@@ -91,19 +163,23 @@ impl Plan {
                     artifact
                 )));
             }
-            let old_sha256 = sha256(&mut old)?;
             instances.push(Instance {
                 app: item.app,
                 target,
                 artifact,
-                skipped: old_sha256 == spec.new_sha256,
+                skipped,
                 old_sha256,
                 id: app.id,
                 gate,
             });
         }
+        let verb = if resume.is_some() {
+            "RESUME upgrade"
+        } else {
+            "upgrade"
+        };
         let subject = format!(
-            "upgrade {} to {} ({} instances)",
+            "{verb} {} to {} ({} instances)",
             spec.name,
             &spec.new_sha256[..8],
             instances.len()
@@ -116,17 +192,21 @@ impl Plan {
                 })
             })
             .collect();
-        let approval = ApprovalPlan::new(
-            "runs.upgrade",
-            subject,
-            json!({
-                "name": spec.name,
-                "new_sha256": spec.new_sha256,
-                "instances": bound,
-                "gate_secs": spec.gate_secs,
-                "stable_secs": spec.stable_secs,
-            }),
-        )?;
+        let mut fields = json!({
+            "name": spec.name,
+            "new_sha256": spec.new_sha256,
+            "instances": bound,
+            "gate_secs": spec.gate_secs,
+            "stable_secs": spec.stable_secs,
+        });
+        if let Some(history) = resume {
+            fields["rollout_id"] = json!(history.rollout_id);
+            fields["current"] = json!(continuation.iter().zip(&instances).map(|(step, item)| {
+                json!({"files": step.files, "next": step.next, "phase": format!("{:?}", step.progress.phase),
+                       "restart": step.progress.restart, "app_id": item.id, "gate": item.gate})
+            }).collect::<Vec<_>>());
+        }
+        let approval = ApprovalPlan::new("runs.upgrade", subject, fields)?;
         Ok(Self {
             name: spec.name,
             new_sha256: spec.new_sha256,
@@ -134,6 +214,7 @@ impl Plan {
             stable_secs: spec.stable_secs,
             instances,
             approval,
+            continuation,
         })
     }
 
@@ -147,6 +228,7 @@ impl Plan {
             "max_failures": 1,
             "instances": self.instances,
             "plan_digest": self.approval.digest(),
+            "recovery": self.approval.fields["current"],
         })
     }
 }
@@ -168,7 +250,12 @@ struct AppSpec {
 }
 
 impl Registration {
-    fn check(&self, registrations: &[Self], app: &Snapshot) -> io::Result<GateMode> {
+    fn check(
+        &self,
+        registrations: &[Self],
+        app: &Snapshot,
+        must_run: bool,
+    ) -> io::Result<GateMode> {
         let spec = &self.spec;
         let parent = spec.instance_id.and_then(|id| {
             let parent = spec.name.strip_suffix(&format!("-{id}"))?;
@@ -194,7 +281,7 @@ impl Registration {
                 spec.name
             )));
         }
-        if app.state != "running" {
+        if must_run && app.state != "running" {
             return Err(invalid(format!("app {:?} is {}", spec.name, app.state)));
         }
         Ok(
@@ -213,7 +300,17 @@ pub(crate) struct Snapshot {
     pub name: String,
     pub state: String,
     pub restarts: u32,
+    pub pid: Option<u32>,
     pub health: Health,
+}
+
+impl Snapshot {
+    pub fn mark(&self) -> ProcessMark {
+        ProcessMark {
+            pid: self.pid,
+            restarts: self.restarts,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

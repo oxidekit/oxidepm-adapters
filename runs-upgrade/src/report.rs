@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 
 use crate::journal::{Journal, Phase};
 use crate::plan::snapshots;
-use crate::project::{sha256, Project};
+use crate::project::Project;
+use crate::recovery::{Files, Next};
 use crate::swap::sibling_path;
 use crate::Emit;
 
@@ -19,59 +20,67 @@ pub(crate) fn build(host: &dyn HostCall, state: &Path, name: &str) -> io::Result
     if let Some(rollout) = history.rollout {
         let project = Project::open(&rollout.root);
         let apps = snapshots(host).unwrap_or_default();
-        for (item, phase) in rollout.instances.iter().zip(history.progress) {
+        for (item, progress) in rollout.instances.iter().zip(history.progress) {
+            let phase = progress.phase;
             let app_state = apps
                 .iter()
                 .find(|app| app.id == item.id && app.name == item.app)
                 .map_or("unknown", |app| app.state.as_str());
             let previous = sibling_path(&item.target, ".prev-", name);
             let staged = sibling_path(&item.target, ".new-", name);
-            let sha = project
+            let observed = project
                 .as_ref()
                 .map_err(|error| io::Error::other(error.to_string()))
-                .and_then(|project| sha256(&mut project.entry(&item.target)?.open()?));
-            let (status, reason) = match sha.as_deref() {
-                Ok(sha) if item.skipped && sha == rollout.new_sha256 => ("skipped", None),
-                _ if matches!(phase, Phase::RollbackFailed | Phase::SwapFailed) => {
-                    counts.failed += 1;
-                    ("failed", Some("the recorded file operation failed".into()))
-                }
-                Ok(sha) if sha == item.old_sha256 && phase == Phase::RolledBack => {
-                    counts.rolled_back += 1;
-                    ("rolled_back", None)
-                }
-                Ok(sha)
-                    if sha == item.old_sha256
-                        && matches!(phase, Phase::Unstarted | Phase::Planned) =>
-                {
-                    counts.untouched += 1;
-                    ("untouched", None)
-                }
-                Ok(sha) if sha == rollout.new_sha256 && phase == Phase::Passed => {
-                    counts.upgraded += 1;
-                    ("upgraded", None)
-                }
-                Ok(sha)
-                    if (sha == rollout.new_sha256
-                        && matches!(
-                            phase,
-                            Phase::Planned | Phase::Swapped | Phase::Restarted | Phase::GateFailed
-                        ))
-                        || (sha == item.old_sha256 && phase == Phase::GateFailed) =>
-                {
-                    counts.pending += 1;
-                    ("pending", Some("resume the interrupted upgrade".into()))
-                }
-                Ok(_) => {
-                    counts.failed += 1;
-                    (
-                        "failed",
-                        Some("target SHA-256 and journal state disagree".into()),
-                    )
+                .and_then(|project| Files::read(&project.entry(&item.target)?, name, phase));
+            let (status, reason) = match observed {
+                Ok(files) => {
+                    let sha = files.target.as_deref();
+                    if matches!(phase, Phase::RollbackFailed | Phase::SwapFailed) {
+                        counts.failed += 1;
+                        (
+                            "failed",
+                            progress
+                                .reason
+                                .or_else(|| Some("the recorded file operation failed".into())),
+                        )
+                    } else if item.skipped && sha == Some(&rollout.new_sha256) {
+                        ("skipped", None)
+                    } else if phase == Phase::RolledBack && sha == Some(&item.old_sha256) {
+                        counts.rolled_back += 1;
+                        ("rolled_back", None)
+                    } else if phase == Phase::Passed && sha == Some(&rollout.new_sha256) {
+                        counts.upgraded += 1;
+                        ("upgraded", None)
+                    } else {
+                        match files.next(item, &progress, &rollout.new_sha256, name) {
+                            Ok(Next::Start) => {
+                                counts.untouched += 1;
+                                ("untouched", None)
+                            }
+                            Ok(_) => {
+                                counts.pending += 1;
+                                ("pending", Some("resume the interrupted upgrade".into()))
+                            }
+                            Err(_) => {
+                                counts.failed += 1;
+                                let reason = if sha.is_some_and(|sha| {
+                                    sha != item.old_sha256 && sha != rollout.new_sha256
+                                }) {
+                                    "target SHA-256 matches neither the old nor the new file"
+                                } else {
+                                    "files and journal state disagree"
+                                };
+                                ("failed", Some(reason.into()))
+                            }
+                        }
+                    }
                 }
                 Err(error) => {
                     counts.failed += 1;
-                    ("failed", Some(format!("cannot read the target: {error}")))
+                    (
+                        "failed",
+                        Some(format!("cannot inspect upgrade files: {error}")),
+                    )
                 }
             };
             let files = if matches!(status, "failed" | "pending") {
@@ -159,6 +168,9 @@ pub(crate) fn print(report: &Value, emit: &mut Emit<'_>) {
     }
     if let Some(note) = report["note"].as_str() {
         lines.push(note.into());
+        if !report["last"].is_null() {
+            lines.push(report["last"].to_string());
+        }
     }
     lines.push(format!(
         "Journal: {}",

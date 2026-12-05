@@ -18,7 +18,7 @@
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 3600,
-        "args_summary": "rolling SPEC [--request | --approval ID] | status NAME"
+        "args_summary": "rolling SPEC [--request | --approval ID] | resume SPEC [--request | --approval ID] | status NAME"
       }
     ]
   },

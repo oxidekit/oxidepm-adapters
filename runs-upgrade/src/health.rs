@@ -12,6 +12,15 @@ pub(crate) struct RestartFailure {
     pub refused: bool,
 }
 
+impl From<io::Error> for RestartFailure {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            refused: false,
+        }
+    }
+}
+
 pub(crate) fn restart(
     host: &dyn HostCall,
     instance: &Instance,
@@ -248,6 +257,7 @@ mod tests {
             name: "worker".into(),
             state: state.into(),
             restarts,
+            pid: Some(123),
             health: Health {
                 healthy: checked == Some(true),
                 last_check_at: checked.map(|_| "check".into()),

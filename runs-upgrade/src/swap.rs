@@ -15,6 +15,7 @@ pub(crate) struct Swapped {
     previous: OsString,
     old_key: (u64, u64),
     new_key: (u64, u64),
+    new_sha256: String,
 }
 
 #[derive(Debug)]
@@ -129,7 +130,71 @@ pub(crate) fn swap(
         previous,
         old_key,
         new_key,
+        new_sha256: plan.new_sha256.clone(),
     })
+}
+
+pub(crate) fn discard_stage(
+    project: &Project,
+    plan: &Plan,
+    instance: &Instance,
+    digest: &str,
+) -> io::Result<()> {
+    let entry = project.entry(&instance.target)?;
+    let staged = entry.sibling(".new-", &plan.name);
+    let previous = entry.sibling(".prev-", &plan.name);
+    entry.require_missing(&previous, &plan.name)?;
+    verified_key(&entry, &entry.name, &instance.old_sha256)?;
+    let key = verified_key(&entry, &staged, digest)?;
+    if file_key(&regular(&entry.dir, &staged)?)? != key {
+        return Err(io::Error::other("staging file changed before cleanup"));
+    }
+    at::unlinkat(&entry.dir, &staged, AtFlags::empty())?;
+    entry.dir.sync_all()
+}
+
+pub(crate) fn recover(
+    project: &Project,
+    plan: &Plan,
+    instance: &Instance,
+    install_staged: bool,
+) -> io::Result<Swapped> {
+    let entry = project.entry(&instance.target)?;
+    let previous = entry.sibling(".prev-", &plan.name);
+    let staged = entry.sibling(".new-", &plan.name);
+    let old_key = verified_key(&entry, &previous, &instance.old_sha256)?;
+    let new_key = if install_staged {
+        let key = verified_key(&entry, &staged, &plan.new_sha256)?;
+        rename_new(&entry, &staged, &entry.name)?;
+        entry.dir.sync_all()?;
+        key
+    } else {
+        entry.require_missing(&staged, &plan.name)?;
+        verified_key(&entry, &entry.name, &plan.new_sha256)?
+    };
+    Ok(Swapped {
+        entry,
+        previous,
+        old_key,
+        new_key,
+        new_sha256: plan.new_sha256.clone(),
+    })
+}
+
+fn verified_key(entry: &Entry, name: &OsString, digest: &str) -> io::Result<(u64, u64)> {
+    let mut file = regular(&entry.dir, name)?;
+    if sha256(&mut file)? != digest {
+        return Err(io::Error::other(format!(
+            "{name:?} changed since preflight"
+        )));
+    }
+    let key = file_key(&file)?;
+    if file_key(&regular(&entry.dir, name)?)? != key {
+        return Err(io::Error::other(format!(
+            "{name:?} was replaced during verification"
+        )));
+    }
+    Ok(key)
 }
 
 impl Swapped {
@@ -138,7 +203,7 @@ impl Swapped {
         if file_key(&old)? != self.old_key || sha256(&mut old)? != instance.old_sha256 {
             return Err(io::Error::other("previous file changed before rollback"));
         }
-        if file_key(&self.entry.open()?)? != self.new_key {
+        if verified_key(&self.entry, &self.entry.name, &self.new_sha256)? != self.new_key {
             return Err(io::Error::other("replacement file changed before rollback"));
         }
         at::renameat(

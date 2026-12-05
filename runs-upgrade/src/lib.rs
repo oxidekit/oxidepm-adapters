@@ -5,6 +5,7 @@ mod health;
 mod journal;
 mod plan;
 mod project;
+mod recovery;
 mod report;
 pub mod spec;
 mod swap;
@@ -23,12 +24,13 @@ use oxidepm_adapter_runs_kit::{
 use serde_json::{json, Value};
 
 use crate::engine::Engine;
+use crate::journal::Journal;
 use crate::plan::Plan;
 use crate::project::{load_spec, Project};
 use crate::spec::invalid;
 
 pub const NAME: &str = "runs-upgrade";
-const USAGE: &str = "Usage: oxidepm [--dry-run] runs-upgrade rolling SPEC [--request | --approval ID]\n       oxidepm runs-upgrade status NAME";
+const USAGE: &str = "Usage: oxidepm [--dry-run] runs-upgrade rolling SPEC [--request | --approval ID]\n       oxidepm runs-upgrade resume SPEC [--request | --approval ID]\n       oxidepm runs-upgrade status NAME";
 
 type Emit<'a> = dyn FnMut(OutputStream, &str) + 'a;
 
@@ -72,10 +74,12 @@ fn dispatch(
     require_human(&call.actor)
         .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
     let args: Vec<&str> = call.argv.iter().map(String::as_str).collect();
-    let (spec, action) = match args.as_slice() {
-        ["rolling", spec] => (*spec, Action::Plan),
-        ["rolling", spec, "--request"] => (*spec, Action::Request),
-        ["rolling", spec, "--approval", id] => (*spec, Action::Apply(id)),
+    let (verb, spec, action) = match args.as_slice() {
+        [verb @ ("rolling" | "resume"), spec] => (*verb, *spec, Action::Plan),
+        [verb @ ("rolling" | "resume"), spec, "--request"] => (*verb, *spec, Action::Request),
+        [verb @ ("rolling" | "resume"), spec, "--approval", id] => {
+            (*verb, *spec, Action::Apply(id))
+        }
         ["status", name] if valid_campaign(name) => {
             let (code, report) = report::build(host, state, name)?;
             report::print(&report, emit);
@@ -106,7 +110,25 @@ fn dispatch(
         None
     };
     let project = Project::open(Path::new(&call.cwd))?;
-    let plan = Plan::build(&project, load_spec(&project, spec)?, host)?;
+    let spec = load_spec(&project, spec)?;
+    let history = Journal::read(state, &spec.name)?;
+    if history.rollout.is_none() && history.last.is_some() {
+        return Err(invalid("this upgrade journal has no complete rollout plan; inspect it with status and verify the files before using a new name"));
+    }
+    let resume = if verb == "resume" {
+        if !history.unfinished() {
+            return Err(invalid("there is no unfinished upgrade to resume"));
+        }
+        Some(&history)
+    } else {
+        if history.unfinished() {
+            return Err(invalid(
+                "this upgrade is unfinished; use runs-upgrade resume with the original spec",
+            ));
+        }
+        None
+    };
+    let plan = Plan::build(&project, spec, host, resume)?;
     match action {
         Action::Plan => {
             print_plan(&plan, emit);
@@ -146,7 +168,7 @@ fn dispatch(
                 deadline,
             };
             let approval = gate.consume(&plan.approval, id)?;
-            engine.run_from(0, state, &approval, emit)
+            engine.run(state, &approval, emit)
         }
     }
 }
@@ -160,9 +182,16 @@ fn print_plan(plan: &Plan, emit: &mut Emit<'_>) {
             plan.gate_secs, plan.stable_secs
         ),
     );
-    for item in &plan.instances {
+    for (index, item) in plan.instances.iter().enumerate() {
         let gate = item.gate.label();
-        let action = if item.skipped { "skipped" } else { "replace" };
+        let action = match plan.continuation.get(index).map(|step| step.next) {
+            Some(recovery::Next::Done) => "already complete",
+            Some(recovery::Next::InstallStaged) => "install staged file",
+            Some(recovery::Next::Gate) => "check installed file",
+            Some(recovery::Next::RollBack) => "finish rollback",
+            _ if item.skipped => "skipped",
+            _ => "replace",
+        };
         emit(
             OutputStream::Stdout,
             &format!(

@@ -9,9 +9,10 @@ use oxidepm_adapter_runs_kit::approval::{Approval, HostCall};
 use serde_json::{json, Value};
 
 use crate::health;
-use crate::journal::{Journal, Rollout};
-use crate::plan::{Instance, Plan};
+use crate::journal::{EntryProgress, Journal, Phase, Rollout};
+use crate::plan::{Continuation, Instance, Plan};
 use crate::project::Project;
+use crate::recovery::{files_error, Files, Next};
 use crate::swap::{self, previous_path, Swapped};
 use crate::{report, Emit, NAME};
 
@@ -57,9 +58,8 @@ impl Failure {
 }
 
 impl Engine<'_> {
-    pub fn run_from(
+    pub fn run(
         &self,
-        first: usize,
         state: &Path,
         approval: &Approval,
         emit: &mut Emit<'_>,
@@ -84,7 +84,8 @@ impl Engine<'_> {
             json!({"approval_id": approval.id, "decider": approval.decider}),
         )?;
         store.append(&run, State::Running, Value::Null)?;
-        journal.append(json!({
+        if self.plan.continuation.is_empty() {
+            journal.append(json!({
             "step": "started",
             "run_id": run.run_id,
             "rollout": Rollout {
@@ -92,19 +93,24 @@ impl Engine<'_> {
                 new_sha256: self.plan.new_sha256.clone(),
                 instances: self.plan.instances.clone(),
             },
-        }))?;
+            }))?;
+        }
         let mut detail = json!({"run_id": run.run_id});
         let mut error_lines = Vec::new();
         let mut retained = Vec::new();
         let mut final_state = State::Passed;
-        for (index, instance) in self.plan.instances.iter().enumerate().skip(first) {
+        for (index, instance) in self.plan.instances.iter().enumerate() {
             let mut progress = Progress {
                 journal: &mut journal,
                 run_id: &run.run_id,
                 index,
                 instance,
             };
-            if let Err(failure) = self.upgrade(&mut progress) {
+            let outcome = match self.plan.continuation.get(index) {
+                Some(step) => self.continue_instance(&mut progress, step),
+                None => self.upgrade(&mut progress),
+            };
+            if let Err(failure) = outcome {
                 final_state = failure.state;
                 detail["app"] = json!(instance.app);
                 detail["reason"] = json!(failure.reason);
@@ -115,8 +121,8 @@ impl Engine<'_> {
                 }
                 break;
             }
-            if !instance.skipped {
-                let previous = previous_path(self.plan, instance);
+            let previous = previous_path(self.plan, instance);
+            if !instance.skipped && previous.is_file() {
                 let remove = format!("rm -- {}", shell_quote(&previous.to_string_lossy()));
                 retained.push(
                     json!({"app": instance.app, "previous": previous, "remove_command": remove, "gate": instance.gate}),
@@ -162,6 +168,67 @@ impl Engine<'_> {
         Ok((i32::from(code != 0 || final_state != State::Passed), result))
     }
 
+    fn continue_instance(
+        &self,
+        progress: &mut Progress<'_>,
+        step: &Continuation,
+    ) -> Result<(), Failure> {
+        let item = progress.instance;
+        if step.next == Next::Done {
+            return Ok(());
+        }
+        let verify = || {
+            let entry = self.project.entry(&item.target)?;
+            let files = Files::read(&entry, &self.plan.name, step.progress.phase)?;
+            if step.files != files {
+                return Err(io::Error::other("files changed since resume preflight"));
+            }
+            Ok(())
+        };
+        verify().map_err(|error| Failure::failed(files_error(item, &self.plan.name, error)))?;
+        match step.next {
+            Next::Start => {
+                if let Some(staged) = &step.files.staged {
+                    swap::discard_stage(self.project, self.plan, item, staged)
+                        .map_err(Failure::failed)?;
+                }
+                self.upgrade(progress)
+            }
+            Next::Gate | Next::InstallStaged => {
+                let swapped = swap::recover(
+                    self.project,
+                    self.plan,
+                    item,
+                    step.next == Next::InstallStaged,
+                )
+                .map_err(|error| Failure::failed(files_error(item, &self.plan.name, error)))?;
+                if step.progress.phase == Phase::Planned {
+                    progress
+                        .append("swapped", json!({}))
+                        .map_err(Failure::failed)?;
+                }
+                self.gate(progress, &swapped, &step.progress)
+            }
+            Next::RollBack => {
+                let swapped =
+                    if step.files.target.as_deref() == Some(&self.plan.new_sha256) {
+                        Some(swap::recover(self.project, self.plan, item, false).map_err(
+                            |error| Failure::failed(files_error(item, &self.plan.name, error)),
+                        )?)
+                    } else {
+                        None
+                    };
+                let reason = step
+                    .progress
+                    .reason
+                    .as_deref()
+                    .unwrap_or("the previous gate failed");
+                Err(self.rollback(progress, swapped.as_ref(), &step.progress, reason))
+            }
+            Next::Done => Ok(()),
+        }
+    }
+
     fn upgrade(&self, progress: &mut Progress<'_>) -> Result<(), Failure> {
         let instance = progress.instance;
         if instance.skipped {
@@ -200,63 +267,114 @@ impl Engine<'_> {
                 });
             }
         };
-        if let Err(error) = progress.append("swapped", json!({})) {
-            return Err(self.rollback(progress, &swapped, false, &error.to_string()));
-        }
+        progress
+            .append("swapped", json!({}))
+            .map_err(Failure::failed)?;
+        self.gate(progress, &swapped, &EntryProgress::default())
+    }
 
+    fn gate(
+        &self,
+        progress: &mut Progress<'_>,
+        swapped: &Swapped,
+        saved: &EntryProgress,
+    ) -> Result<(), Failure> {
         let deadline = Instant::now() + Duration::from_secs(self.plan.gate_secs);
-        let (gated, restart_again) =
-            match health::restart(self.host, instance, deadline, std::thread::sleep) {
-                Ok(()) => {
-                    let first = health::sample(self.host, instance);
-                    let gate = progress.append("restarted", json!({})).and_then(|()| {
-                        health::wait(self.host, instance, first?, deadline, self.plan.stable_secs)
-                    });
-                    (gate, true)
-                }
-                Err(failure) => (Err(failure.error), !failure.refused),
-            };
-        let reason = match gated {
+        let result = self.restart_and_wait(progress, saved, deadline, false);
+        let (reason, restart_after_restore) = match result {
             Ok(()) => {
-                match progress.append("gated", json!({"outcome": "pass", "gate": instance.gate})) {
-                    Ok(()) => return Ok(()),
-                    Err(error) => error.to_string(),
-                }
+                return progress
+                    .append(
+                        "gated",
+                        json!({"outcome": "pass", "gate": progress.instance.gate}),
+                    )
+                    .map_err(Failure::failed);
             }
-            Err(error) => {
-                let mut reason = error.to_string();
-                if let Err(error) = progress.append(
-                    "gated",
-                    json!({
-                        "outcome": "fail", "gate": instance.gate, "reason": reason,
-                    }),
-                ) {
-                    reason.push_str(&format!("; could not journal the failed gate: {error}"));
-                }
-                reason
-            }
+            Err(failure) => (failure.error.to_string(), !failure.refused),
         };
-        Err(self.rollback(progress, &swapped, restart_again, &reason))
+        progress
+            .append(
+                "gated",
+                json!({
+                    "outcome": "fail", "gate": progress.instance.gate, "reason": reason,
+                    "restart_after_restore": restart_after_restore,
+                }),
+            )
+            .map_err(Failure::failed)?;
+        let rollback = EntryProgress {
+            restart_after_restore,
+            ..EntryProgress::default()
+        };
+        Err(self.rollback(progress, Some(swapped), &rollback, &reason))
+    }
+
+    fn restart_and_wait(
+        &self,
+        progress: &mut Progress<'_>,
+        saved: &EntryProgress,
+        deadline: Instant,
+        rollback: bool,
+    ) -> Result<(), health::RestartFailure> {
+        let instance = progress.instance;
+        let (intent, restarted, confirmed) = if rollback {
+            (
+                "rollback_restarting",
+                "rollback_restarted",
+                Phase::RollbackRestarted,
+            )
+        } else {
+            ("restarting", "restarted", Phase::Restarted)
+        };
+        let first = health::sample(self.host, instance)?;
+        let recovering_restart =
+            matches!(saved.phase, Phase::Restarting | Phase::RollbackRestarting);
+        if saved.phase != confirmed {
+            let current = first.mark();
+            if !recovering_restart {
+                progress.append(intent, json!({"before": current}))?;
+            }
+            // A restart may have reached the daemon before the adapter could journal
+            // its reply. If the app changed since the intent, gate the current process.
+            if !recovering_restart || saved.restart == Some(current) {
+                health::restart(self.host, instance, deadline, std::thread::sleep)?;
+            }
+            progress.append(restarted, json!({}))?;
+            let first = health::sample(self.host, instance)?;
+            return Ok(health::wait(
+                self.host,
+                instance,
+                first,
+                deadline,
+                self.plan.stable_secs,
+            )?);
+        }
+        Ok(health::wait(
+            self.host,
+            instance,
+            first,
+            deadline,
+            self.plan.stable_secs,
+        )?)
     }
 
     fn rollback(
         &self,
         progress: &mut Progress<'_>,
-        swapped: &Swapped,
-        restart_again: bool,
+        swapped: Option<&Swapped>,
+        saved: &EntryProgress,
         reason: &str,
     ) -> Failure {
-        let instance = progress.instance;
-        let restored = swapped.restore(instance).and_then(|()| {
-            if !restart_again {
-                return Ok(());
+        let restored = (|| -> io::Result<()> {
+            if let Some(swapped) = swapped {
+                swapped.restore(progress.instance)?;
             }
-            let deadline = Instant::now() + Duration::from_secs(self.plan.gate_secs);
-            health::restart(self.host, instance, deadline, std::thread::sleep)
-                .map_err(|failure| failure.error)?;
-            let first = health::sample(self.host, instance)?;
-            health::wait(self.host, instance, first, deadline, self.plan.stable_secs)
-        });
+            if saved.restart_after_restore {
+                let deadline = Instant::now() + Duration::from_secs(self.plan.gate_secs);
+                self.restart_and_wait(progress, saved, deadline, true)
+                    .map_err(|failure| failure.error)?;
+            }
+            Ok(())
+        })();
         match restored {
             Ok(()) => {
                 let failure = Failure {
@@ -264,8 +382,9 @@ impl Engine<'_> {
                     reason: reason.into(),
                     manual: Vec::new(),
                 };
-                let event =
-                    json!({"reason": reason, "gate": instance.gate, "restarted": restart_again});
+                let event = json!({
+                    "reason": reason, "gate": progress.instance.gate, "restarted": saved.restart_after_restore,
+                });
                 with_journal_result(progress.append("rolled_back", event), failure)
             }
             Err(error) => {

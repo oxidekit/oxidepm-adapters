@@ -1,7 +1,7 @@
 //! Durable per-upgrade events, in instance order.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -30,30 +30,74 @@ pub(crate) enum Phase {
     Unstarted,
     Planned,
     Swapped,
+    Restarting,
     Restarted,
     Passed,
     GateFailed,
+    RollbackRestarting,
+    RollbackRestarted,
     RolledBack,
     RollbackFailed,
     SwapFailed,
     Skipped,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EntryProgress {
+    pub phase: Phase,
+    pub restart: Option<ProcessMark>,
+    pub restart_after_restore: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ProcessMark {
+    pub pid: Option<u32>,
+    pub restarts: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct History {
     pub rollout: Option<Rollout>,
-    pub progress: Vec<Phase>,
+    pub progress: Vec<EntryProgress>,
+    pub rollout_id: Option<String>,
     pub last: Option<Value>,
 }
 
 impl History {
+    pub fn unfinished(&self) -> bool {
+        self.rollout.is_some()
+            && !self.progress.iter().any(|entry| {
+                matches!(
+                    entry.phase,
+                    Phase::RolledBack | Phase::RollbackFailed | Phase::SwapFailed
+                )
+            })
+            && self
+                .progress
+                .iter()
+                .any(|entry| !matches!(entry.phase, Phase::Passed | Phase::Skipped))
+    }
+
     fn record(&mut self, mut event: Value) -> io::Result<()> {
         if event["step"] == "started" {
             let rollout: Rollout =
                 serde_json::from_value(event["rollout"].take()).map_err(io::Error::other)?;
-            self.progress = vec![Phase::Unstarted; rollout.instances.len()];
+            self.rollout_id = Some(
+                event["run_id"]
+                    .as_str()
+                    .ok_or_else(|| invalid("journal is missing the rollout ID"))?
+                    .to_owned(),
+            );
+            if !(1..=32).contains(&rollout.instances.len())
+                || rollout.new_sha256.len() != 64
+                || !rollout.new_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(invalid("invalid rollout in the journal"));
+            }
+            self.progress = vec![EntryProgress::default(); rollout.instances.len()];
             self.rollout = Some(rollout);
-        } else if let Some(rollout) = &self.rollout {
+        } else if let (Some(rollout), false) = (&self.rollout, event["step"] == "interrupted") {
             let index = event["instance"]
                 .as_u64()
                 .and_then(|index| usize::try_from(index).ok())
@@ -64,18 +108,37 @@ impl History {
                 })
                 .map(|(index, _)| index)
                 .ok_or_else(|| invalid("journal entry does not match the rollout"))?;
-            self.progress[index] = match event["step"].as_str() {
+            let progress = &mut self.progress[index];
+            progress.phase = match event["step"].as_str() {
                 Some("planned") => Phase::Planned,
                 Some("swapped") => Phase::Swapped,
+                Some("restarting") => Phase::Restarting,
                 Some("restarted") => Phase::Restarted,
                 Some("gated") if event["outcome"] == "pass" => Phase::Passed,
                 Some("gated") if event["outcome"] == "fail" => Phase::GateFailed,
+                Some("rollback_restarting") => Phase::RollbackRestarting,
+                Some("rollback_restarted") => Phase::RollbackRestarted,
                 Some("rolled_back") => Phase::RolledBack,
                 Some("rollback_failed") => Phase::RollbackFailed,
                 Some("swap_failed") => Phase::SwapFailed,
                 Some("skipped") => Phase::Skipped,
                 _ => return Err(invalid("unknown upgrade journal entry")),
             };
+            if matches!(
+                progress.phase,
+                Phase::Restarting | Phase::RollbackRestarting
+            ) {
+                progress.restart = Some(
+                    serde_json::from_value(event["before"].clone()).map_err(io::Error::other)?,
+                );
+            }
+            if progress.phase == Phase::GateFailed {
+                progress.restart_after_restore =
+                    event["restart_after_restore"].as_bool().unwrap_or(true);
+            }
+            if let Some(reason) = event["reason"].as_str() {
+                progress.reason = Some(reason.to_owned());
+            }
         }
         self.last = Some(event);
         Ok(())
@@ -88,16 +151,20 @@ impl Journal {
         ensure_private_dir(&dir)?;
         let dir = dir.join(name);
         ensure_private_dir(&dir)?;
-        let mut file = open_file(&dir.join("journal.jsonl"), true)?;
-        if file.metadata()?.len() > 0 {
-            let mut last = [0u8; 1];
-            file.seek(SeekFrom::End(-1))?;
-            file.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                return Err(invalid(
-                    "journal has an incomplete entry; inspect it with status",
-                ));
+        let file = open_file(&dir.join("journal.jsonl"), true)?;
+        // An interrupted append may leave an unterminated suffix. Only the writer,
+        // under the adapter lock, removes it before appending.
+        let mut reader = BufReader::new(&file);
+        let mut complete = 0;
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            if !line.ends_with(b"\n") {
+                file.set_len(complete)?;
+                file.sync_all()?;
+                break;
             }
+            complete += line.len() as u64;
+            line.clear();
         }
         File::open(dir)?.sync_all()?;
         Ok(Self { file })

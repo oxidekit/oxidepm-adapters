@@ -4,7 +4,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
@@ -17,6 +17,8 @@ const GOOD: &str = "#!/bin/sh\necho new > version-$1\nexec sleep 120\n";
 const EXITS: &str = "#!/bin/sh\necho new > version-$1\nexit 7\n";
 const UNHEALTHY: &str = "#!/bin/sh\necho unhealthy > version-$1\nexec sleep 120\n";
 const UNKNOWN_ID: &str = "apr_00000000000000000000000000000000";
+const BLOCKED: &str = "#!/bin/sh\necho new > version-$1\nif [ \"$1\" = second ] && [ -f hold-second ]; then\n    echo ready > wait-second\n    while [ -f hold-second ]; do sleep 0.05; done\nfi\nexec sleep 120\n";
+const ROLLOUT: &[(&str, &str)] = &[("first", "first"), ("second", "second"), ("third", "third")];
 
 struct Fixture {
     env: Env,
@@ -87,6 +89,17 @@ impl Fixture {
     }
 
     fn app(&self, name: &str, opted_in: bool, protected: bool, health_check: bool) -> u32 {
+        let check = format!("! grep -qx unhealthy version-{name}");
+        self.app_with_check(name, opted_in, protected, health_check.then_some(&check))
+    }
+
+    fn app_with_check(
+        &self,
+        name: &str,
+        opted_in: bool,
+        protected: bool,
+        check: Option<&str>,
+    ) -> u32 {
         let target = self.cwd.join(name);
         fs::write(&target, OLD).unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
@@ -102,13 +115,13 @@ impl Fixture {
         if opted_in {
             spec.adapters.insert("runs-upgrade".into(), json!({}));
         }
-        if health_check {
+        if let Some(check) = check {
             spec.health_check = Some(HealthCheck {
                 interval_secs: 1,
                 timeout_secs: 1,
                 retries: 1,
-                start_period_secs: 0,
-                ..HealthCheck::script(format!("! grep -qx unhealthy version-{name}"))
+                start_period_secs: if check.contains("hold-second") { 20 } else { 0 },
+                ..HealthCheck::script(check.to_owned())
             });
         }
         let started = self.env.rpc(json!({"type":"start", "spec":spec}));
@@ -132,9 +145,13 @@ impl Fixture {
     }
 
     fn rolling(&self, options: &[&str]) -> Run {
+        self.upgrade("rolling", options)
+    }
+
+    fn upgrade(&self, verb: &str, options: &[&str]) -> Run {
         self.env.cli_raw(
             &[
-                &["--json", "runs-upgrade", "rolling", "upgrade.toml"][..],
+                &["--json", "runs-upgrade", verb, "upgrade.toml"][..],
                 options,
             ]
             .concat(),
@@ -142,15 +159,85 @@ impl Fixture {
     }
 
     fn approve(&self) -> String {
-        let pending = result(self.rolling(&["--request"]));
+        self.approve_verb("rolling")
+    }
+
+    fn approve_verb(&self, verb: &str) -> String {
+        let pending = result(self.upgrade(verb, &["--request"]));
         let id = pending["approval_id"].as_str().unwrap();
         let inbox = self.env.rpc(json!({"type":"approval.show", "id":id}));
         assert_eq!(inbox["approval"]["state"], "pending", "{inbox}");
         assert_eq!(inbox["approval"]["requester"], "adapter:runs-upgrade");
         assert_eq!(inbox["approval"]["kind"], "runs.upgrade");
         assert_eq!(inbox["approval"]["subject_sha256"], pending["plan_digest"]);
+        if verb == "resume" {
+            assert!(inbox["approval"]["subject"]
+                .as_str()
+                .unwrap()
+                .contains("RESUME"));
+        }
         approve_in_terminal(&self.env, id);
         id.into()
+    }
+
+    fn signal_during_second_start(&self, signal: libc::c_int) -> (String, Output) {
+        self.app("first", true, false, false);
+        self.app_with_check(
+            "second",
+            true,
+            false,
+            Some("test ! -f hold-second || test ! -f wait-second"),
+        );
+        self.app("third", true, false, false);
+        self.spec(BLOCKED, ROLLOUT);
+        let id = self.approve();
+        let hold = self.cwd.join("hold-second");
+        fs::write(&hold, "").unwrap();
+        let before = self.env.adapter_pids();
+        let child = Command::new(&core_bins().cli)
+            .args([
+                "--json",
+                "runs-upgrade",
+                "rolling",
+                "upgrade.toml",
+                "--approval",
+                &id,
+            ])
+            .env("HOME", &self.env.home)
+            .env("OXIDEPM_HOME", &self.env.home)
+            .current_dir(&self.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = wait_for(15, || self.cwd.join("wait-second").is_file());
+        let candidates: Vec<_> = self
+            .env
+            .adapter_pids()
+            .into_iter()
+            .filter(|pid| !before.contains(pid))
+            .collect();
+        if !ready || candidates.len() != 1 {
+            fs::remove_file(&hold).unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!("second app or adapter not ready: {candidates:?}, {output:?}");
+        }
+        // SAFETY: this is the adapter launched for this fixture's invocation.
+        let sent = unsafe { libc::kill(candidates[0], signal) };
+        let output = child.wait_with_output().unwrap();
+        fs::remove_file(&hold).unwrap();
+        assert_eq!(sent, 0);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(self
+            .journal()
+            .iter()
+            .any(|line| line["app"] == "second" && line["step"] == "swapped"));
+        assert!(!self
+            .journal()
+            .iter()
+            .any(|line| line["app"] == "second" && line["step"] == "gated"));
+        (id, output)
     }
 
     fn journal_path(&self) -> PathBuf {
@@ -222,7 +309,14 @@ fn report(run: Run, code: i32, headline: &str, states: &[&str]) -> Value {
         assert_eq!(row["state"], *state, "{row}");
         assert_eq!(row["old_sha8"].as_str().unwrap().len(), 8);
         assert_eq!(row["new_sha8"].as_str().unwrap().len(), 8);
-        assert_eq!(row["app_state"], "running");
+        if *state == "pending" {
+            assert!(
+                matches!(row["app_state"].as_str(), Some("starting" | "running")),
+                "{row}"
+            );
+        } else {
+            assert_eq!(row["app_state"], "running");
+        }
     }
     result.clone()
 }
@@ -335,6 +429,97 @@ fn a_gate_failure_reports_the_unwritten_targets() {
 }
 
 #[test]
+fn interrupted_killed_rollout_resumes_with_a_fresh_approval_without_replacing_the_file() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let (consumed, _) = fixture.signal_during_second_start(libc::SIGKILL);
+    let first = fixture.env.wait_running("first");
+    let second = fixture.env.wait_running("second");
+    let second_mtime = modified(&fixture, "second");
+    let third_mtime = modified(&fixture, "third");
+    refused(fixture.rolling(&["--request"]), "resume");
+    refused(fixture.rolling(&["--approval", &consumed]), "resume");
+    refused(
+        fixture.upgrade("resume", &["--approval", &consumed]),
+        "consumed",
+    );
+    fixture.spec(GOOD, ROLLOUT);
+    refused(fixture.upgrade("resume", &["--request"]), "new_sha256");
+    fixture.spec(
+        BLOCKED,
+        &[("second", "second"), ("first", "first"), ("third", "third")],
+    );
+    refused(fixture.upgrade("resume", &["--request"]), "instances");
+    fixture.spec(BLOCKED, ROLLOUT);
+    assert_eq!(modified(&fixture, "third"), third_mtime);
+    let id = fixture.approve_verb("resume");
+    let states = ["upgraded", "upgraded", "upgraded"];
+    report(
+        fixture.upgrade("resume", &["--approval", &id]),
+        0,
+        "ALL UPGRADED",
+        &states,
+    );
+    assert_eq!(fixture.env.wait_running("first"), first);
+    assert_eq!(fixture.env.wait_running("second"), second);
+    assert_eq!(modified(&fixture, "second"), second_mtime);
+    let journal = fixture.journal();
+    for app in ["first", "second", "third"] {
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|line| line["app"] == app && line["step"] == "swapped")
+                .count(),
+            1
+        );
+    }
+    let second_gate = journal
+        .iter()
+        .position(|line| line["app"] == "second" && line["outcome"] == "pass")
+        .unwrap();
+    let third_swap = journal
+        .iter()
+        .position(|line| line["app"] == "third" && line["step"] == "swapped")
+        .unwrap();
+    assert!(second_gate < third_swap);
+}
+
+#[test]
+fn interrupted_resume_refuses_a_target_that_matches_neither_hash() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.signal_during_second_start(libc::SIGKILL);
+    assert!(fixture.env.wait_state("second", "running"));
+    let id = fixture.approve_verb("resume");
+    fs::write(fixture.cwd.join("second"), "unexpected file").unwrap();
+    let before = fs::read(fixture.journal_path()).unwrap();
+    let run = fixture.upgrade("resume", &["--approval", &id]);
+    assert_eq!(run.code, 1, "{}", run.all());
+    assert!(
+        run.all()
+            .contains(fixture.cwd.join("second").to_str().unwrap()),
+        "{}",
+        run.all()
+    );
+    assert!(run.all().contains("second.prev-release"), "{}", run.all());
+    assert_eq!(fs::read(fixture.journal_path()).unwrap(), before);
+    assert_eq!(
+        fixture.env.rpc(json!({"type":"approval.show", "id":id}))["approval"]["state"],
+        "approved"
+    );
+    report(
+        fixture
+            .env
+            .cli_raw(&["--json", "runs-upgrade", "status", "release"]),
+        1,
+        "FAILED",
+        &["upgraded", "failed", "untouched"],
+    );
+}
+
+#[test]
 fn good_version_passes_and_keeps_the_previous_file() {
     let Some(fixture) = Fixture::new() else {
         return;
@@ -371,10 +556,17 @@ fn good_version_passes_and_keeps_the_previous_file() {
     let journal = fixture.journal();
     assert_eq!(
         steps(&journal),
-        ["started", "planned", "swapped", "restarted", "gated"]
+        [
+            "started",
+            "planned",
+            "swapped",
+            "restarting",
+            "restarted",
+            "gated"
+        ]
     );
-    assert_eq!(journal[4]["outcome"], "pass");
-    assert_eq!(journal[4]["gate"], "process-only");
+    assert_eq!(journal[5]["outcome"], "pass");
+    assert_eq!(journal[5]["gate"], "process-only");
     let status = result(
         fixture
             .env
@@ -423,12 +615,12 @@ fn a_failed_health_command_rolls_back_and_stops_the_rollout() {
         OLD
     );
     let journal = fixture.journal();
-    assert_eq!(journal.len(), 10);
-    assert_eq!(journal[4]["app"], "first");
-    assert_eq!(journal[4]["outcome"], "pass");
-    assert_eq!(journal[8]["app"], "second");
-    assert_eq!(journal[8]["gate"], "health");
-    assert_eq!(journal[9]["gate"], "health");
+    assert_eq!(journal.len(), 14);
+    assert_eq!(journal[5]["app"], "first");
+    assert_eq!(journal[5]["outcome"], "pass");
+    assert_eq!(journal[10]["app"], "second");
+    assert_eq!(journal[10]["gate"], "health");
+    assert_eq!(journal[13]["gate"], "health");
 }
 
 fn assert_rolled_back(fixture: &Fixture, app: &str) {
@@ -444,12 +636,21 @@ fn assert_rolled_back(fixture: &Fixture, app: &str) {
     assert!(!fixture.cwd.join(format!("{app}.prev-release")).exists());
     assert_eq!(fixture.state(), "rolled_back");
     let journal = fixture.journal();
-    let tail = &journal[journal.len() - 5..];
+    let tail = &journal[journal.len() - 8..];
     assert_eq!(
         steps(tail),
-        ["planned", "swapped", "restarted", "gated", "rolled_back"]
+        [
+            "planned",
+            "swapped",
+            "restarting",
+            "restarted",
+            "gated",
+            "rollback_restarting",
+            "rollback_restarted",
+            "rolled_back"
+        ]
     );
-    assert_eq!(tail[3]["outcome"], "fail");
+    assert_eq!(tail[4]["outcome"], "fail");
 }
 
 #[test]
