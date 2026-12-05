@@ -19,7 +19,7 @@
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 900,
-        "args_summary": "deploy HOST [OPTIONS] | diff HOST [OPTIONS] | docs-publish SPEC [--request | --approval ID]"
+        "args_summary": "deploy HOST | diff HOST | docs-publish SPEC | device PROFILE_SPEC [--request | --approval ID] [--stop-previous]"
       }
     ]
   },

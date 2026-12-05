@@ -15,6 +15,24 @@ use super::plan::BODY_LIMIT;
 pub trait PublishRunner: Sync {
     async fn rsync(&self, argv: &[String]) -> io::Result<SshOutput>;
     async fn curl(&self, argv: &[String]) -> io::Result<CurlOutput>;
+
+    async fn rsync_listing(
+        &self,
+        argv: &[String],
+        item: &mut (dyn for<'a> FnMut(&'a [u8]) -> io::Result<()> + Send),
+    ) -> io::Result<SshOutput> {
+        let output = self.rsync(argv).await?;
+        if output.exit_code == Some(0) {
+            for line in output
+                .stdout
+                .as_bytes()
+                .split_inclusive(|&byte| byte == b'\n')
+            {
+                item(line)?;
+            }
+        }
+        Ok(output)
+    }
 }
 
 pub struct CurlOutput {
@@ -32,6 +50,14 @@ impl PublishRunner for SystemPublish {
 
     async fn curl(&self, argv: &[String]) -> io::Result<CurlOutput> {
         run_curl(Path::new("curl"), argv).await
+    }
+
+    async fn rsync_listing(
+        &self,
+        argv: &[String],
+        item: &mut (dyn for<'a> FnMut(&'a [u8]) -> io::Result<()> + Send),
+    ) -> io::Result<SshOutput> {
+        crate::device::process::run_listing(argv, item).await
     }
 }
 

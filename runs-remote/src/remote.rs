@@ -11,10 +11,10 @@ use crate::docs_publish::process::{PublishRunner, SystemPublish};
 use crate::legacy::diff;
 use crate::legacy::service::{answer, Emit};
 use crate::legacy::ssh::run_program;
-use crate::{docs_publish, remote_deploy, SshOutput, SshRunner};
+use crate::{device, docs_publish, remote_deploy, SshOutput, SshRunner};
 
 pub const NAME: &str = "runs-remote";
-const USAGE: &str = "Usage: oxidepm [--dry-run] runs-remote deploy HOST [--cwd DIR] [--branch B] [--restart T] [--post CMD] [--remote-bin P] [--request | --approval ID]\n       oxidepm [--dry-run] runs-remote diff HOST [--cwd DIR] [--count N]\n       oxidepm [--dry-run] runs-remote docs-publish SPEC [--request | --approval ID]";
+const USAGE: &str = "Usage: oxidepm [--dry-run] runs-remote deploy HOST [--cwd DIR] [--branch B] [--restart T] [--post CMD] [--remote-bin P] [--request | --approval ID]\n       oxidepm [--dry-run] runs-remote diff HOST [--cwd DIR] [--count N]\n       oxidepm [--dry-run] runs-remote docs-publish SPEC [--request | --approval ID]\n       oxidepm [--dry-run] runs-remote device PROFILE_SPEC [--request | --approval ID] [--stop-previous]";
 
 pub struct Tools {
     pub ssh: PathBuf,
@@ -79,8 +79,12 @@ pub fn invoke_with_publish(
             call.argv.remove(0);
             docs_publish::run(runner, publish, host, state, &call, emit)
         }
+        Some("device") => {
+            call.argv.remove(0);
+            device::run(runner, publish, host, state, &call, emit)
+        }
         _ => Err(invalid(
-            "Expected a deploy, diff or docs-publish subcommand",
+            "Expected a deploy, diff, docs-publish or device subcommand",
         )),
     };
     result.unwrap_or_else(|error| {

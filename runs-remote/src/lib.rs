@@ -1,5 +1,6 @@
 //! Shared SSH deploy and inspection commands.
 
+mod device;
 mod docs_publish;
 pub mod legacy;
 mod remote;

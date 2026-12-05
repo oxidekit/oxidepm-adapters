@@ -50,7 +50,7 @@ pub async fn run_program(program: &Path, argv: &[String]) -> io::Result<SshOutpu
 }
 
 // Keep reading after the capture fills so the remote command can finish normally.
-async fn read_output(mut reader: impl AsyncRead + Unpin) -> io::Result<String> {
+pub(crate) async fn read_output(mut reader: impl AsyncRead + Unpin) -> io::Result<String> {
     const CAPTURE_BYTES: usize = 128 * 1024;
     let mut output = Vec::new();
     let mut truncated = false;
