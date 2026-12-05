@@ -1,100 +1,16 @@
-use std::fs;
+mod support;
+
 use std::process::{Command, Stdio};
 
 use chrono::{TimeDelta, Utc};
 use oxidepm_adapter_kit::state::StateDir;
-use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env, Run};
-use serde_json::{json, Value};
-
-const NAME: &str = "privilege-rules";
-
-fn imported(adapter: &Adapter) -> (Env, String) {
-    let package = adapter.package();
-    let env = Env::bare(&[]);
-    let archive = env.dir.path().join("rules.tar.gz");
-    fs::write(&archive, package.archive).unwrap();
-    let result = env.cli_raw(&[
-        "adapter",
-        "import",
-        archive.to_str().unwrap(),
-        "--sha256",
-        &package.archive_sha,
-    ]);
-    assert_eq!(result.code, 0, "{}", result.all());
-    (env, package.fingerprint)
-}
-
-fn info(env: &Env) -> Value {
-    let result = env.cli_raw(&["--json", "adapter", "info", NAME]);
-    assert_eq!(result.code, 0, "{}", result.all());
-    serde_json::from_str(&result.stdout).unwrap()
-}
-
-fn enable(env: &Env, fingerprint: &str) -> Run {
-    env.cli_raw(&["adapter", "enable", NAME, "--accept", fingerprint])
-}
-
-fn successful(run: Run) -> Value {
-    assert_eq!(run.code, 0, "{}", run.all());
-    serde_json::from_str::<Value>(&run.stdout).unwrap()["result"].clone()
-}
+use oxidepm_runtime_testkit::core_bins;
+use serde_json::json;
+use support::{approve, enabled, successful, NAME};
 
 #[test]
 fn drafts_are_generated_only_by_a_consented_human_in_the_private_state_directory() {
-    let mut adapter = Adapter::new(
-        env!("CARGO_MANIFEST_DIR"),
-        env!("CARGO_BIN_EXE_oxidepm-privilege-rules"),
-    );
-    let (product, fingerprint) = imported(&adapter);
-    let no_consent = product.cli_raw(&["adapter", "enable", NAME]);
-    assert_ne!(no_consent.code, 0);
-    assert!(
-        no_consent.all().contains("needs your consent"),
-        "{}",
-        no_consent.all()
-    );
-    assert_eq!(info(&product)["enabled"], false);
-    let has_pathname = product.rpc(json!({"type":"daemon_status"}))["sandbox"]
-        ["landlock_unix_connect"]
-        .as_bool()
-        .unwrap();
-    let real_enable = enable(&product, &fingerprint);
-    let env = if has_pathname {
-        assert_eq!(real_enable.code, 0, "{}", real_enable.all());
-        product
-    } else {
-        assert_ne!(real_enable.code, 0);
-        assert!(
-            real_enable
-                .all()
-                .contains("requires the sandbox to enforce network"),
-            "{}",
-            real_enable.all()
-        );
-        assert_eq!(info(&product)["enabled"], false);
-        // Exercise the same service under the filesystem and spawn probes on this kernel.
-        let mut manifest: Value = serde_json::from_str(&adapter.manifest).unwrap();
-        manifest["permissions"]["requires_enforcement"] = json!(["fs_read", "fs_write", "spawn"]);
-        adapter.manifest = manifest.to_string();
-        let (fixture, fingerprint) = imported(&adapter);
-        let run = enable(&fixture, &fingerprint);
-        assert_eq!(run.code, 0, "{}", run.all());
-        fixture
-    };
-    assert!(
-        wait_for(10, || info(&env)["state"] == "ready"),
-        "{}",
-        env.daemon_stderr()
-    );
-    let info = info(&env);
-    assert_eq!(info["enforced"]["allow_unenforced"], false);
-    for needed in ["fs_read", "fs_write", "spawn"] {
-        assert!(info["enforced"]["enforced"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(needed)));
-    }
-
+    let env = enabled();
     let state_path = env.adapter_state_dir(NAME);
     let state = StateDir::open(&state_path).unwrap();
     state.write_private("commands.json", br#"{
@@ -131,4 +47,32 @@ fn drafts_are_generated_only_by_a_consented_human_in_the_private_state_directory
     assert_eq!(generated["validation"], "unvalidated");
     assert!(state_path.join("generated/50-oxidepm-operator").is_file());
     assert!(!env.project().join("generated").exists());
+}
+
+#[test]
+fn a_human_can_adopt_and_check_a_proposal_under_the_sandbox() {
+    let env = enabled();
+    let state_path = env.adapter_state_dir(NAME);
+    let state = StateDir::open(&state_path).unwrap();
+    state
+        .write_private("commands.json", br#"{"grantee":"operator","commands":[]}"#)
+        .unwrap();
+    let proposals = StateDir::open(state_path.join("proposals")).unwrap();
+    proposals.write_private(
+        "report.json",
+        br#"{"program":"/opt/fixture/report","args":["status"],"runas":"root","reason":"Read the report","ttl_hours":24}"#,
+    ).unwrap();
+
+    successful(env.cli_raw(&["--json", NAME, "adopt", "report", "--tag", "report"]));
+    assert!(state_path.join("proposals/adopted/report.json").is_file());
+    let requested = successful(env.cli_raw(&["--json", NAME, "request"]));
+    let id = requested["id"].as_str().unwrap();
+    approve(&env, id);
+    let checked = successful(env.cli_raw(&["--json", NAME, "check", id]));
+    assert_eq!(checked["sha256"], requested["sha256"]);
+    assert_eq!(checked["validation"], "checked");
+    assert_eq!(
+        env.rpc(json!({"type":"approval.show","id":id}))["approval"]["state"],
+        "consumed"
+    );
 }

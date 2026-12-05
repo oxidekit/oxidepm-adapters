@@ -20,7 +20,7 @@ pub(crate) struct Entry {
     pub run_as: String,
 }
 
-fn valid_identity(name: &str) -> bool {
+pub(crate) fn valid_identity(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name
@@ -40,6 +40,18 @@ fn valid_token(token: &str, max: usize, extra: &[u8]) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
 }
 
+pub(crate) fn valid_program(program: &str) -> bool {
+    valid_token(program, 1024, b"/._-")
+        && program
+            .strip_prefix('/')
+            .is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")))
+}
+
+pub(crate) fn valid_args<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    args.enumerate()
+        .all(|(index, arg)| index < 16 && valid_token(arg, 200, b"._/@+-"))
+}
+
 pub(crate) fn valid_note(text: &str, max: usize) -> bool {
     !text.trim().is_empty()
         && text.len() <= max
@@ -49,7 +61,11 @@ pub(crate) fn valid_note(text: &str, max: usize) -> bool {
 }
 
 impl Entry {
-    fn validate(&self) -> Result<(), Fault> {
+    pub(crate) fn same_action(&self, other: &Self) -> bool {
+        self.program == other.program && self.args == other.args && self.run_as == other.run_as
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), Fault> {
         if self.id.is_empty()
             || self.id.len() > 32
             || !self
@@ -57,16 +73,8 @@ impl Entry {
                 .bytes()
                 .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
             || !valid_identity(&self.run_as)
-            || !valid_token(&self.program, 1024, b"/._-")
-            || !self
-                .program
-                .strip_prefix('/')
-                .is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")))
-            || self.args.len() > 16
-            || self
-                .args
-                .iter()
-                .any(|arg| !valid_token(arg, 200, b"._/@+-"))
+            || !valid_program(&self.program)
+            || !valid_args(self.args.iter().map(String::as_str))
         {
             return Err(CONFIG_ERROR);
         }
@@ -111,10 +119,7 @@ impl Config {
             .read_private(CONFIG, MAX_STATE_BYTES)
             .map_err(|_| CONFIG_ERROR)?;
         let config: Self = serde_json::from_slice(&bytes).map_err(|_| CONFIG_ERROR)?;
-        if !valid_identity(&config.grantee)
-            || config.commands.is_empty()
-            || config.commands.len() > MAX_RULES
-        {
+        if !valid_identity(&config.grantee) || config.commands.len() > MAX_RULES {
             return Err(CONFIG_ERROR);
         }
         let mut ids = BTreeSet::new();
@@ -143,6 +148,8 @@ pub(crate) struct Rule {
     pub tag: String,
     pub reason: String,
     pub expires: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<String>,
 }
 
 impl Rule {
@@ -161,6 +168,9 @@ impl Rule {
         if !valid_identity(&self.grantee)
             || !valid_note(&self.tag, 64)
             || !valid_note(&self.reason, 200)
+            || self.proposal.as_deref().is_some_and(|name| {
+                crate::proposal::id(name).as_deref() != Some(self.command.id.as_str())
+            })
         {
             return Err(STATE);
         }

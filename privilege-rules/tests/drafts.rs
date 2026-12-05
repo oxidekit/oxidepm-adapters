@@ -57,8 +57,15 @@ fn call(args: &[&str], class: &str, dry_run: bool) -> InvokeParams {
     }
 }
 
+fn handle(service: &DraftService, call: &InvokeParams, time: DateTime<Utc>) -> InvokeResult {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(service.handle(call, time))
+}
+
 fn run(service: &DraftService, args: &[&str], time: DateTime<Utc>) -> InvokeResult {
-    service.handle(&call(args, "human", false), time)
+    handle(service, &call(args, "human", false), time)
 }
 
 fn add_args<'a>(id: &'a str, expiry: &'a str) -> [&'a str; 8] {
@@ -258,21 +265,21 @@ fn no_mutation_accepts_an_agent_or_a_dry_run() {
         &["generate"],
     ] {
         refusal(
-            service.handle(&call(args, "ai", false), now()),
+            handle(&service, &call(args, "ai", false), now()),
             "human_required",
         );
         refusal(
-            service.handle(&call(args, "human", true), now()),
+            handle(&service, &call(args, "human", true), now()),
             "live_required",
         );
     }
     for args in [&["list"][..], &["explain", "REPORT"]] {
         refusal(
-            service.handle(&call(args, "ai", true), now()),
+            handle(&service, &call(args, "ai", true), now()),
             "human_required",
         );
     }
-    success(service.handle(&call(&["list"], "human", true), now()));
+    success(handle(&service, &call(&["list"], "human", true), now()));
     assert!(!state.join(STORE).exists());
     assert!(!state.join(DRAFT).exists());
 }

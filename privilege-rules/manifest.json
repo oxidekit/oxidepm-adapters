@@ -12,12 +12,12 @@
     "verbs": [
       {
         "name": "privilege-rules",
-        "summary": "List, add, remove, generate, or explain private drafts.",
+        "summary": "Manage, request approval for, and check private drafts.",
         "tier": "caution",
         "mode": "relayed",
         "writes": true,
         "dry_run": true,
-        "args_summary": "list | add ID --tag LABEL --reason REASON --expires RFC3339 | remove ID | generate | explain ID"
+        "args_summary": "list | add | remove | generate | explain | proposals | adopt | request | check"
       }
     ]
   },

@@ -1,0 +1,129 @@
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_adapter_kit::{scrub::digest_hex, state::StateDir};
+use serde_json::{json, Value};
+
+use crate::{
+    rule::{self, Config, Rules},
+    shape, Fault, CHANGED, MAX_STATE_BYTES, STATE,
+};
+
+pub(crate) struct Generated {
+    grantee: String,
+    text: String,
+    pub digest: String,
+    pub rule_expiries: BTreeMap<String, DateTime<Utc>>,
+}
+
+impl Generated {
+    pub(crate) fn new(
+        config: &Config,
+        rules: &Rules,
+        now: DateTime<Utc>,
+        strict: bool,
+    ) -> Result<Self, Fault> {
+        let active: Vec<_> = rules.0.values().filter(|rule| rule.expires > now).collect();
+        for rule in &active {
+            if rule.expires - now > TimeDelta::days(30) {
+                return Err(STATE);
+            }
+            if rule.grantee != config.grantee
+                || (rule.proposal.is_none() && config.find(&rule.command.id) != Some(&rule.command))
+            {
+                return Err(CHANGED);
+            }
+        }
+        let text = match shape::render(&config.grantee, &active) {
+            Ok(text) => text,
+            Err(_) if !strict => rule::render(&active),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            grantee: config.grantee.clone(),
+            digest: digest_hex(text.as_bytes()),
+            text,
+            rule_expiries: active
+                .iter()
+                .map(|rule| (rule.command.id.clone(), rule.expires))
+                .collect(),
+        })
+    }
+
+    fn name(&self) -> String {
+        format!("50-oxidepm-{}", self.grantee)
+    }
+
+    pub(crate) fn subject(&self) -> String {
+        format!("{} rules for {}", self.rule_expiries.len(), self.grantee)
+    }
+
+    pub(crate) fn save(&self, state_path: &Path) -> Result<PathBuf, Fault> {
+        let name = self.name();
+        let path = Path::new("generated").join(&name);
+        let dir = StateDir::open(state_path.join("generated")).map_err(|_| STATE)?;
+        dir.write_private(&name, self.text.as_bytes())
+            .map_err(|_| STATE)?;
+        Ok(path)
+    }
+
+    pub(crate) fn metadata(&self, path: &Path) -> Value {
+        json!({
+            "path": path,
+            "sha256": self.digest,
+            "rules": self.rule_expiries.len(),
+            "validation": "unvalidated"
+        })
+    }
+
+    pub(crate) fn verify_saved(&self, state_path: &Path) -> Result<(), Fault> {
+        let dir = StateDir::open(state_path.join("generated")).map_err(|_| STATE)?;
+        let bytes = dir
+            .read_private(&self.name(), MAX_STATE_BYTES)
+            .map_err(|_| STATE)?;
+        shape::validate(&bytes)?;
+        if bytes != self.text.as_bytes() {
+            return Err(crate::request::CHANGED_RULES);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_checked(&self, state_path: &Path) -> Result<PathBuf, Fault> {
+        // A later generation must not replace the bytes named by earlier instructions.
+        let path = state_path.join("checked");
+        let dir = StateDir::open(&path).map_err(|_| STATE)?;
+        dir.write_private(&self.digest, self.text.as_bytes())
+            .map_err(|_| STATE)?;
+        Ok(path.join(&self.digest))
+    }
+
+    pub(crate) fn instructions(&self, path: &Path) -> Result<String, Fault> {
+        let path = path
+            .to_str()
+            .filter(|path| oxidepm_adapter_kit::scrub::clean_line(path, path.len()) == *path)
+            .ok_or(STATE)?;
+        let file = format!("'{}'", path.replace('\'', "'\\''"));
+        let installed = format!("/etc/sudoers.d/{}", self.name());
+        let digest = &self.digest;
+        let expiry = self.rule_expiries.values().min().map_or_else(
+            || "None (the file has no active rules).".into(),
+            DateTime::to_rfc3339,
+        );
+        Ok(format!(
+            "sudo visudo -cf {file} &&\n\
+             test \"$(sha256sum < {file})\" = '{digest}  -' &&\n\
+             sudo install -o root -g root -m 0440 {file} {installed} &&\n\
+             sudo visudo -c &&\n\
+             sudo sha256sum {installed}\n\n\
+             After installation, paste the digest into: oxidepm privilege-rules attest HEX\n\
+             Soonest expiry: {expiry}\n\
+             Expiry requires you to replace the installed file.\n\
+             The adapter checks the file shape. Your visudo command checks sudoers syntax.\n\
+             {}",
+            crate::PASSWORD_WARNING,
+        ))
+    }
+}

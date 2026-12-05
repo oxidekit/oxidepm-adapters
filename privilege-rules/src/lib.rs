@@ -1,31 +1,39 @@
-//! Private, unvalidated privilege rule drafts.
+//! Private privilege rule drafts and operator approval.
 #![forbid(unsafe_code)]
 
 mod deny;
+mod generated;
+mod proposal;
+mod receipt;
+mod request;
 mod rule;
+mod shape;
 
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::{self, PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
+use generated::Generated;
 use oxidepm_adapter_kit::actor::{require_human, require_live};
-use oxidepm_adapter_kit::scrub::{clean_line, digest_hex};
+use oxidepm_adapter_kit::scrub::clean_line;
 use oxidepm_adapter_kit::state::StateDir;
 use oxidepm_adapter_proto::manifest::VerbTier;
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult};
-use rule::{render, Config, Rule, Rules};
+use oxidepm_adapter_sdk::Host;
+use rule::{Config, Rule, Rules};
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
 
 const CONFIG: &str = "commands.json";
 const STORE: &str = "rules.json";
 const MAX_STATE_BYTES: usize = 256 * 1024;
 const MAX_RULES: usize = 32;
+const PASSWORD_WARNING: &str = "This feature is worthless while an agent can read your sudo password or terminal, or run as you.";
 
 type Fault = (&'static str, &'static str);
 const COMMAND: Fault = (
     "invalid_command",
-    "Expected list, add, remove, generate, or explain.",
+    "Expected list, add, remove, generate, explain, proposals, adopt, request, or check.",
 );
 const STATE: Fault = (
     "state_unavailable",
@@ -64,6 +72,13 @@ enum Command<'a> {
     Remove(&'a str),
     Generate,
     Explain(&'a str),
+    Proposals,
+    Adopt {
+        name: &'a str,
+        tag: &'a str,
+    },
+    Request(&'a str),
+    Check(&'a str),
 }
 
 impl<'a> Command<'a> {
@@ -80,14 +95,24 @@ impl<'a> Command<'a> {
             ["remove", id] => Ok(Self::Remove(id)),
             ["generate"] => Ok(Self::Generate),
             ["explain", id] => Ok(Self::Explain(id)),
+            ["proposals"] => Ok(Self::Proposals),
+            ["adopt", name, "--tag", tag] => Ok(Self::Adopt { name, tag }),
+            ["request"] => Ok(Self::Request("install generated rules")),
+            ["request", "--purpose", purpose] => Ok(Self::Request(purpose)),
+            ["check", id] => Ok(Self::Check(id)),
             _ => Err(COMMAND),
         }
     }
 
     const fn policy(self) -> (VerbTier, bool) {
         match self {
-            Self::List | Self::Explain(_) => (VerbTier::Caution, false),
-            Self::Add { .. } | Self::Remove(_) | Self::Generate => (VerbTier::Caution, true),
+            Self::List | Self::Explain(_) | Self::Proposals => (VerbTier::Caution, false),
+            Self::Add { .. }
+            | Self::Remove(_)
+            | Self::Generate
+            | Self::Adopt { .. }
+            | Self::Request(_)
+            | Self::Check(_) => (VerbTier::Caution, true),
         }
     }
 }
@@ -96,20 +121,32 @@ pub struct DraftService {
     state_path: PathBuf,
     state: Result<StateDir, Fault>,
     lock: Mutex<()>,
+    host: Option<Host>,
 }
 
 impl DraftService {
     pub fn new(state_path: PathBuf) -> Self {
+        let state_path = path::absolute(&state_path).unwrap_or(state_path);
         let state = StateDir::open(&state_path).map_err(|_| STATE);
+        if state.is_ok() {
+            let _ = StateDir::open(state_path.join("proposals"));
+        }
         Self {
             state_path,
             state,
             lock: Mutex::new(()),
+            host: None,
         }
     }
 
-    pub fn handle(&self, call: &InvokeParams, now: DateTime<Utc>) -> InvokeResult {
-        match self.handle_result(call, now) {
+    pub fn with_host(state_path: PathBuf, host: Host) -> Self {
+        let mut service = Self::new(state_path);
+        service.host = Some(host);
+        service
+    }
+
+    pub async fn handle(&self, call: &InvokeParams, now: DateTime<Utc>) -> InvokeResult {
+        match self.handle_result(call, now).await {
             Ok(value) => InvokeResult {
                 exit_code: 0,
                 result: Some(value),
@@ -121,7 +158,7 @@ impl DraftService {
         }
     }
 
-    fn handle_result(&self, call: &InvokeParams, now: DateTime<Utc>) -> Result<Value, Fault> {
+    async fn handle_result(&self, call: &InvokeParams, now: DateTime<Utc>) -> Result<Value, Fault> {
         require_human(&call.actor)
             .map_err(|_| ("human_required", "Only a human actor may run this command."))?;
         if call.verb != "privilege-rules" {
@@ -139,8 +176,16 @@ impl DraftService {
             })?;
         }
 
-        let _lock = self.lock.lock().map_err(|_| STATE)?;
+        let _lock = self.lock.lock().await;
         let state = self.state.as_ref().map_err(|error| *error)?;
+        match command {
+            Command::Proposals => return proposal::list(&self.state_path.join("proposals")),
+            Command::Check(id) => {
+                return request::check(self.approval_host()?, state, &self.state_path, id, now)
+                    .await;
+            }
+            _ => {}
+        }
         let mut rules = Rules::load(state)?;
         match command {
             Command::List => Ok(
@@ -163,11 +208,14 @@ impl DraftService {
                 }
                 let config = Config::load(state)?;
                 let command = config.find(id).ok_or(UNKNOWN)?;
-                if rules.0.len() == MAX_RULES || rules.0.contains_key(id) {
-                    return Err((
-                        "existing_entry",
-                        "The draft already exists or the draft limit was reached.",
-                    ));
+                if rules.0.len() == MAX_RULES
+                    || rules.0.contains_key(id)
+                    || rules
+                        .0
+                        .values()
+                        .any(|rule| rule.command.same_action(command))
+                {
+                    return Err(proposal::EXISTS);
                 }
                 let rule = Rule {
                     grantee: config.grantee.clone(),
@@ -175,6 +223,7 @@ impl DraftService {
                     tag: tag.into(),
                     reason: reason.into(),
                     expires,
+                    proposal: None,
                 };
                 let result = rule.metadata(now);
                 rules.0.insert(id.to_string(), rule);
@@ -188,7 +237,30 @@ impl DraftService {
             }
             Command::Generate => {
                 let config = Config::load(state)?;
-                self.generate(&config, &rules, now)
+                let generated = Generated::new(&config, &rules, now, false)?;
+                let path = generated.save(&self.state_path)?;
+                Ok(generated.metadata(&path))
+            }
+            Command::Proposals | Command::Check(_) => unreachable!("handled before loading rules"),
+            Command::Adopt { name, tag } => {
+                let (metadata, digest) = proposal::adopt(
+                    state,
+                    &self.state_path.join("proposals"),
+                    &mut rules,
+                    name,
+                    tag,
+                    now,
+                )?;
+                if let Some(host) = &self.host {
+                    request::note(host, "adopt", rules.0.len(), Some(&digest)).await;
+                }
+                Ok(metadata)
+            }
+            Command::Request(purpose) => {
+                let host = self.approval_host()?;
+                let config = Config::load(state)?;
+                let generated = Generated::new(&config, &rules, now, true)?;
+                request::request(host, &self.state_path, generated, purpose).await
             }
             Command::Explain(id) => {
                 let rule = rules.0.get(id).ok_or(UNKNOWN)?;
@@ -208,31 +280,10 @@ impl DraftService {
         }
     }
 
-    fn generate(&self, config: &Config, rules: &Rules, now: DateTime<Utc>) -> Result<Value, Fault> {
-        let active: Vec<_> = rules.0.values().filter(|rule| rule.expires > now).collect();
-        for rule in &active {
-            if rule.expires - now > TimeDelta::days(30) {
-                return Err(STATE);
-            }
-            if rule.grantee != config.grantee
-                || config.find(&rule.command.id) != Some(&rule.command)
-            {
-                return Err(CHANGED);
-            }
-        }
-        let bytes = render(&active);
-        let digest = digest_hex(bytes.as_bytes());
-        let path = self.state_path.join("generated");
-        let dir = StateDir::open(&path).map_err(|_| STATE)?;
-        let name = format!("50-oxidepm-{}", config.grantee);
-        dir.write_private(&name, bytes.as_bytes())
-            .map_err(|_| STATE)?;
-        Ok(json!({
-            "path": Path::new("generated").join(name),
-            "sha256": digest,
-            "rules": active.len(),
-            "validation": "unvalidated"
-        }))
+    fn approval_host(&self) -> Result<&Host, Fault> {
+        self.host
+            .as_ref()
+            .ok_or(("approval_unavailable", "The approval host is unavailable."))
     }
 }
 
@@ -288,6 +339,11 @@ mod tests {
             (&["remove", "ID"], true),
             (&["generate"], true),
             (&["explain", "ID"], false),
+            (&["proposals"], false),
+            (&["adopt", "name", "--tag", "label"], true),
+            (&["request"], true),
+            (&["request", "--purpose", "purpose"], true),
+            (&["check", "id"], true),
         ];
         for (argv, writes) in cases {
             let argv = argv
