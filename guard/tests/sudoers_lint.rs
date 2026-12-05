@@ -90,7 +90,7 @@ fn generates_literal_rules_for_the_configured_mount() {
             "operator ALL=(root) NOPASSWD: NOEXEC: /usr/bin/btrfs device stats /mnt/build",
         ]
     );
-    assert!(run.stdout.contains("candidate"));
+    assert!(run.stdout.contains("Review with visudo -cf"));
     assert!(run.stdout.lines().take(4).eq(EXAMPLE.lines().take(4)));
     let json = env.cli(&[
         "--json",

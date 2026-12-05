@@ -12,7 +12,7 @@ const MAX_AGE: TimeDelta = TimeDelta::minutes(15);
 
 pub const UNAVAILABLE: &str = "\
 Btrfs helper output is not available.
-Generate the candidate with oxidepm guard space --sudoers --user NAME.
+Generate the rule with oxidepm guard space --sudoers --user NAME.
 See Optional sudo rule in the Guard README, then run guard-btrfs-chunks outside Guard.
 ";
 

@@ -8,9 +8,9 @@ use super::usage::MountStats;
 use crate::config::{valid_path, Config};
 
 const HEADER: &str = "\
-# Guard btrfs sudoers candidate
+# Guard btrfs sudoers rule
 # Allows read-only btrfs counters for the named mounts and lane roots.
-# Generated candidate. Review with visudo -cf before installing.
+# Generated from the approved rule shape. Review with visudo -cf before installing.
 # This rule offers no protection from agents that run as this user or can read the sudo password.
 ";
 

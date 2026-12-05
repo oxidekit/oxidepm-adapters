@@ -119,7 +119,7 @@ fn helper_checks_and_runs_only_the_fixed_invocations() {
     let bin = root.path();
     let candidate = serde_json::json!({
         "result": {
-            "sudoers": "# Guard btrfs sudoers candidate\n",
+            "sudoers": "# Guard btrfs sudoers rule\n",
             "rules": [
                 {"name": "build", "kind": "usage", "path": "/mnt/build"},
                 {"name": "build", "kind": "device-stats", "path": "/mnt/build"},
@@ -177,7 +177,7 @@ printf 'sample counter\n'
         let text = String::from_utf8(result.stdout).unwrap();
         assert_eq!(text.matches("MISSING ").count(), 3);
         assert!(text.contains("not installed"));
-        assert!(text.ends_with("# Guard btrfs sudoers candidate\n"));
+        assert!(text.ends_with("# Guard btrfs sudoers rule\n"));
         assert_eq!(fs::read_to_string(bin.join("calls")).unwrap(), checks);
         assert!(!state.exists());
     }

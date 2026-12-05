@@ -43,7 +43,7 @@ an acquire that would queue. Usage errors and Guard refusals return `2`.
 | `ledger help` or `ledger clean help` | Shows usage | 0, 2 |
 | `space [--json]` | Reads btrfs usage | 0, 2 |
 | `space --discover` | Lists btrfs filesystems | 0, 2 |
-| `space --sudoers --user NAME` | Prints a candidate sudo rule | 0, 2 |
+| `space --sudoers --user NAME` | Prints the optional sudo rule | 0, 2 |
 | `space --chunks [--json]` | Shows recent btrfs helper output | 0 |
 | `yield start PROJECT --slots N [--until done\|RFC3339]` | Previews a yield | 0, 2 |
 | `yield off [PROJECT]` | Previews ending matching yields | 0, 2 |
@@ -549,7 +549,7 @@ report. `guard status` and `status.v1.json` include the latest report in a
 
 ### Optional sudo rule
 
-The sudoers candidate grants a named user read-only access as root to
+The sudo rule grants a named user read-only access as root to
 `btrfs filesystem usage -b` and `btrfs device stats` on each configured
 btrfs mount. It also grants `compsize -x -b` on configured lane roots
 that are on btrfs when the rule is generated. Guard includes mounts named
@@ -558,14 +558,14 @@ Use literal absolute paths with ASCII letters, digits, slashes, periods,
 underscores or hyphens. The account name uses lowercase letters, digits,
 underscores or hyphens and starts with a letter or underscore.
 
-1. Generate the candidate as the account that runs OxidePM.
+1. Generate the rule file as the account that runs OxidePM.
    `oxidepm guard space --sudoers --user "$(id -un)" > oxidepm-guard-btrfs`
 2. The owner checks each line and verifies the chosen mount and lane paths
    are controlled by the owner, including their parent directories. Run
    `visudo -cf oxidepm-guard-btrfs` to check the syntax.
 3. After approving the exact lines, the owner installs the file as
    `/etc/sudoers.d/oxidepm-guard-btrfs`, owned by root with mode `0440`.
-   See `sudoers/oxidepm-guard-btrfs.example` for a sample candidate.
+   See `sudoers/oxidepm-guard-btrfs.example` for a sample rule file.
 4. With jq available and the binaries at `/usr/bin/btrfs` and
    `/usr/bin/compsize`, run
    `./tools/guard-btrfs-chunks --check` as the named user. It checks
