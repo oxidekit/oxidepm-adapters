@@ -31,16 +31,16 @@ commands build on.
 | `oxidepm runs-timing pair SPEC [--rounds N]` | Compare baseline and candidate timing. |
 | `oxidepm runs-timing show NAME` | Read the last comparison. |
 | `oxidepm runs-fresh clone SPEC [--commit SHA] [--keep]` | Clone a local repository and check a detached commit. |
+| `oxidepm runs-release preflight SPEC` | Check local release evidence and save a private report. |
 | `oxidepm runs-proof run SPEC` | Run commands and check their log markers. |
 | `oxidepm runs-proof show RUN_ID` | Read the saved verdict and proof level. |
 | `oxidepm runs-proof ack RUN_ID [--note TEXT] [--approval ID]` | Request or record a human acknowledgement. |
 
 The global `--dry-run` flag shows what `noop`, `runs-exec`, `runs-campaign`,
-`runs-soak watch`, a write command in `runs-flaky`, `runs-timing pair` or
-`runs-proof run` or `runs-fresh clone` would do. The preview starts no program,
-takes no lock and
-writes no record. Use `--json` for
-the full result.
+`runs-soak watch`, a write command in `runs-flaky`, `runs-timing pair`,
+`runs-proof run`, `runs-fresh clone` or `runs-release preflight` would do.
+The preview starts no program, takes no lock and writes no record.
+Use `--json` for the full result.
 
 A campaign name is lower-case letters, digits, `-` and `_`, up to 64
 characters. `--source` and `--tree` are labels the caller chooses (a commit id
@@ -491,6 +491,68 @@ files intact.
 Runs removes its private work directory after the gate finishes. Use
 `--keep` to retain it and print its path. Later live invocations clean up
 abandoned run directories older than one hour.
+
+## Release preflight
+
+Preview a local checklist with `oxidepm --dry-run runs-release preflight release.toml`.
+Run the checklist with `oxidepm runs-release preflight release.toml`. Copy
+[the sample spec](examples/release-sample.toml) and set the repository, evidence files
+and scan pattern list for your checkout. The preview validates the spec and pattern
+list without running Git or creating a report.
+
+Use a repository inside the current directory, or set `repo = "."` when the current
+directory is the repository. The version and changelog paths are relative to the
+repository. The version pattern must identify exactly one capture on one line at
+HEAD. If a changelog check is configured, its file must have a line matching
+`must_contain` after replacing `{version}`. Place local inputs and artifact output
+outside the repository or in ignored paths so they leave the worktree clean.
+
+Supply version 1 Runs summaries for the full commit and tree object IDs being
+checked. For line-judged test runs, give `runs-exec` both `--source` and `--tree` when
+recording the evidence. Supply the fresh-clone result from `runs-fresh` for the
+same source commit and tree. Summary paths can point inside the current directory
+or use the adapter's `runs/summaries/…` paths. Every listed test summary needs
+consistent evidence and full coverage for a PASS. Check that your list covers the
+test runs you intend to require.
+
+The caller supplies a UTF-8 pattern list with one regular expression per line.
+Blank lines and lines beginning with `#` are ignored. The scan checks tracked
+regular text at HEAD. With `since_tag`, it also checks lines added between that
+tag and HEAD, using the tag's resolved commit. Locations use one-based line and
+pattern numbers. The report counts binary files, files over 2 MiB and symbolic
+links that were skipped, and identifies display truncation after 200 hits.
+Paths with control or non-ASCII bytes use percent escapes. Very long location
+strings are shortened, and paths that themselves match a pattern are redacted.
+Submodules and scans that exceed the path, byte or time budget make coverage
+incomplete. The tree and diff each have a 64 MiB read budget. The diff budget
+includes both blobs of a modified file and the patch. A modified path is counted
+as skipped when either side exceeds the per-file limit or is binary. Check the
+coverage counts before relying on the report.
+
+When `[artifacts]` is configured, the report lists regular file sizes and a
+`sha256sum -c` checksum list with paths relative to the artifact directory.
+Symbolic links are counted and skipped. The per-file limit defaults to 500 MiB.
+Files over the limit are listed with their sizes. An unreadable artifact or an
+exhausted walk or hashing budget makes the artifact check fail.
+
+Add `[[known_red]]` records with a check `id`, a short `reason` and an `expires`
+date in `YYYY-MM-DD` form. You can also supply these records in a separate TOML
+`known_red_file`. The expiry includes that UTC date. An active entry can
+document a branch, version or changelog mismatch, a recorded test failure with
+current evidence, or an oversized artifact. Dirty worktrees, evidence errors,
+fresh-clone failures, marker hits and incomplete scans still block readiness.
+
+A `READY` checklist exits 0. `NOT READY` exits 1. The JSON report lives in
+`runs/reports/RUN_ID.json` under the adapter's private state. The matching
+version 1 summary lives in `runs/summaries/RUN_ID.json`, and the reply supplies
+paths and SHA-256 hashes for both. Optional checks show `SKIP`. A documented
+known failure shows `KNOWN-RED` with its reason and expiry in the report.
+
+### What preflight does not do
+
+Preflight is advisory and uses the Runs grant with network access disabled.
+It reads the supplied evidence and leaves building, test execution, tagging,
+pushing, signing and uploading to the caller.
 
 ## Proof runs
 

@@ -1,0 +1,25 @@
+name = "sample-release"
+repo = "repo"
+expected_branch = "fixture"
+
+[version]
+file = "VERSION"
+pattern = '^version = "([^"]+)"$'
+
+[changelog]
+file = "CHANGELOG"
+must_contain = "## {version}"
+
+[tests]
+summaries = ["tests.json"]
+
+[fresh]
+summary = "fresh.json"
+
+[scan]
+patterns_file = "patterns.txt"
+since_tag = "fixture-base"
+
+[artifacts]
+dir = "artifacts"
+max_artifact_mb = 500

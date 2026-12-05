@@ -754,3 +754,13 @@ fn release_sources_contain_only_read_operations() {
         );
     }
 }
+
+#[test]
+fn runs_the_documented_release_spec_on_a_fixture_repository() {
+    let project = Project::new();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/release-sample.toml");
+    project.spec(&fs::read_to_string(example).unwrap());
+    let reply = project.call(false).unwrap();
+    project.assert_agreement(&reply, true);
+    assert_eq!(reply.data["scan"]["diff"]["paths"], 0);
+}
