@@ -78,7 +78,9 @@ fn assert_code(result: &Value, code: &str) {
 #[test]
 fn good_bundle_verifies_and_is_audited() {
     let transfer = Transfer::new();
-    let creator = Service::start(&transfer.src.repo, Some(&transfer.handoff));
+    let Some(creator) = Service::start(&transfer.src.repo, Some(&transfer.handoff)) else {
+        return;
+    };
     transfer.config(&creator.state(), &transfer.src.repo, ALLOW);
     let (run, created) = creator.run(&[
         "bundle",
@@ -98,7 +100,8 @@ fn good_bundle_verifies_and_is_audited() {
     );
     assert_eq!(created["heads"][0]["name"], "refs/heads/main");
 
-    let receiver = Service::start(&transfer.dst, Some(&transfer.handoff));
+    let receiver = Service::start(&transfer.dst, Some(&transfer.handoff))
+        .expect("creator and receiver use the same kernel");
     transfer.config(&receiver.state(), &transfer.dst, ALLOW);
     let (run, verified) = receiver.run(&["bundle", "verify", "example", "change.bundle"]);
     assert_eq!(run.code, 0, "{}", run.all());

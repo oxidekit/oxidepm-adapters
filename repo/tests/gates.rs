@@ -88,7 +88,9 @@ fn verdict_json_is_stable() {
 fn adapter_never_exits_nonzero_for_a_violation() {
     let fixture = Fixture::new();
     fixture.commit_file("README", "changed");
-    let service = Service::start(&fixture.repo, None);
+    let Some(service) = Service::start(&fixture.repo, None) else {
+        return;
+    };
     configure(
         &service.state(),
         &fixture.repo,
@@ -170,7 +172,9 @@ fn git_runner_clears_environment_and_disables_hooks() {
         "{}",
         String::from_utf8_lossy(&child.stdout)
     );
-    let service = Service::start(&fixture.repo, None);
+    let Some(service) = Service::start(&fixture.repo, None) else {
+        return;
+    };
     configure(&service.state(), &fixture.repo, "");
     let (run, result) = service.run(&["size", "example"]);
     assert_eq!(run.code, 0, "{}", run.all());

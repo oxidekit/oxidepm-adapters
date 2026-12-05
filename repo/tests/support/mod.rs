@@ -94,7 +94,7 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn start(repo: &Path, extra_write: Option<&Path>) -> Self {
+    pub fn start(repo: &Path, extra_write: Option<&Path>) -> Option<Self> {
         static BUILD: Mutex<()> = Mutex::new(());
         let env = {
             let _building = BUILD.lock().unwrap_or_else(|error| error.into_inner());
@@ -128,6 +128,27 @@ impl Service {
             "--accept",
             &package.fingerprint,
         ]);
+        let status = env.rpc(json!({"type": "daemon_status"}));
+        let pathname_sockets = status["sandbox"]["landlock_unix_connect"]
+            .as_bool()
+            .expect("pathname socket capability");
+        if !pathname_sockets {
+            let error = run.all();
+            assert_ne!(run.code, 0, "{error}");
+            assert!(
+                error.contains("repo requires the sandbox to enforce network"),
+                "{error}"
+            );
+            assert!(
+                error.contains("cannot restrict connections to pathname Unix sockets"),
+                "{error}"
+            );
+            let info = env.cli_raw(&["--json", "adapter", "info", "repo"]);
+            assert_eq!(info.code, 0, "{}", info.all());
+            let info: Value = serde_json::from_str(&info.stdout).unwrap();
+            assert_eq!(info["enabled"], false);
+            return None;
+        }
         assert_eq!(run.code, 0, "{}\n{}", run.all(), env.daemon_stderr());
         assert!(
             wait_for(10, || {
@@ -138,7 +159,7 @@ impl Service {
             "{}",
             env.daemon_stderr()
         );
-        Self { env }
+        Some(Self { env })
     }
 
     pub fn state(&self) -> PathBuf {

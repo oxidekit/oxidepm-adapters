@@ -57,7 +57,8 @@ represented as UTF-8 makes the check fail to evaluate.
 The manifest grants named execution of Git and disables network access.
 Add each configured repository's absolute path to the manifest's
 `permissions.fs.read` before importing it, then consent to the updated
-grant. The daemon requires filesystem, network and spawn enforcement.
+grant. The daemon requires filesystem, network and spawn enforcement. A kernel
+that cannot restrict pathname Unix sockets will refuse the grant.
 Use a canonical path to a checkout with its own `.git` directory or to a
 bare repository. Keep repository directories outside the adapter's state
 directory to retain a read-only filesystem grant.
