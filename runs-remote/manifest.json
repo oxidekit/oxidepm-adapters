@@ -19,7 +19,7 @@
         "writes": true,
         "dry_run": true,
         "max_runtime_secs": 900,
-        "args_summary": "deploy HOST [OPTIONS] [--request | --approval ID] | diff HOST [--cwd DIR] [--count N]"
+        "args_summary": "deploy HOST [OPTIONS] | diff HOST [OPTIONS] | docs-publish SPEC [--request | --approval ID]"
       }
     ]
   },
@@ -30,7 +30,7 @@
     "connect_env_socket": ["SSH_AUTH_SOCK"],
     "network": {"mode": "outbound", "hosts": []},
     "fs": {"read": ["any"], "write": ["$STATE"]},
-    "spawn": {"mode": "named", "names": ["ssh"]},
+    "spawn": {"mode": "named", "names": ["ssh", "rsync", "curl"]},
     "memory_mb": 64,
     "requires_enforcement": []
   }

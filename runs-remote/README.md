@@ -48,8 +48,10 @@ separately.
 | Grant | Purpose |
 | --- | --- |
 | Read-level daemon access scoped to opted-in apps | Request and claim approval through the daemon inbox. The adapter does not access app data. |
-| Outbound network | Reach the SSH destination selected by the person. |
+| Outbound network | Reach the selected SSH destination and the documentation site's live URLs. |
 | Spawn the named program `ssh` | Use the SSH client on the adapter's daemon-provided PATH. |
+| Spawn the named program `rsync` | Transfer the built documentation folder over SSH. |
+| Spawn the named program `curl` | Check the live documentation site over HTTP or HTTPS. |
 | Read files, pass `HOME` and `SSH_AUTH_SOCK`, allow the agent socket | SSH uses the person's own SSH configuration and agent socket. The adapter never reads, copies, or forwards a key file. |
 | Write to `$STATE` | Keep the append-only deployment record. |
 | 64 MiB of memory | Bound the adapter's memory use. |

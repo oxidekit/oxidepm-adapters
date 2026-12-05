@@ -106,7 +106,7 @@ fn the_shipped_grant_enables_and_relays_a_plan() {
     );
     assert_eq!(
         info["grant"]["spawn"],
-        json!({"mode": "named", "names": ["ssh"]})
+        json!({"mode": "named", "names": ["ssh", "rsync", "curl"]})
     );
 }
 
