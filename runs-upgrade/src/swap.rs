@@ -53,10 +53,6 @@ pub(crate) fn swap(
 
     let mut old = entry.open()?;
     let old_key = file_key(&old)?;
-    if sha256(&mut old)? != instance.old_sha256 {
-        return Err(io::Error::other("target SHA-256 changed after preflight").into());
-    }
-
     let mut source = project.entry(&instance.artifact)?.open()?;
     let mut copy = File::from(
         at::openat(
@@ -77,6 +73,9 @@ pub(crate) fn swap(
         let mode = old.metadata()?.permissions().mode() & 0o775;
         at::fchmod(&copy, Mode::from_bits_truncate(mode)).map_err(io::Error::from)?;
         copy.sync_all()?;
+        if sha256(&mut old)? != instance.old_sha256 {
+            return Err(io::Error::other("target SHA-256 changed after preflight").into());
+        }
         if file_key(&entry.open()?)? != old_key {
             return Err(io::Error::other("target was replaced after preflight").into());
         }
@@ -84,10 +83,9 @@ pub(crate) fn swap(
             return Err(io::Error::other("insufficient time left to restart and roll back").into());
         }
         rename_new(&entry, &entry.name, &previous)?;
-        // Refuse to install the copy if the file moved aside was not the one we checked.
+        // Check the file identity here so the target is absent only during the rename pair.
         let installed = (|| -> io::Result<()> {
-            let mut saved = regular(&entry.dir, &previous)?;
-            if file_key(&saved)? != old_key || sha256(&mut saved)? != instance.old_sha256 {
+            if file_key(&regular(&entry.dir, &previous)?)? != old_key {
                 return Err(io::Error::other("target changed during the swap"));
             }
             if file_key(&regular(&entry.dir, &staged)?)? != new_key {
