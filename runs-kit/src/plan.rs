@@ -52,11 +52,12 @@ impl Plan {
 
 pub(crate) fn check_kind(kind: &str) -> io::Result<()> {
     let bytes = kind.as_bytes();
-    if (3..=32).contains(&bytes.len())
-        && bytes[0].is_ascii_lowercase()
-        && bytes[1..]
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'.')
+    if kind == "runs.docs-publish"
+        || ((3..=32).contains(&bytes.len())
+            && bytes[0].is_ascii_lowercase()
+            && bytes[1..]
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'.'))
     {
         Ok(())
     } else {

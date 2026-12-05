@@ -65,7 +65,7 @@ pub fn invoke(
         }
         Some("docs-publish") => {
             call.argv.remove(0);
-            docs_publish::run(state, &call, emit)
+            docs_publish::run(host, state, &call, emit)
         }
         _ => Err(invalid(
             "Expected a deploy, diff or docs-publish subcommand",

@@ -1,3 +1,4 @@
+mod plan;
 mod site;
 mod spec;
 
@@ -5,15 +6,24 @@ use std::io;
 use std::path::Path;
 
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult, OutputStream};
+use oxidepm_adapter_proto::Limits;
+use oxidepm_adapter_runs_kit::approval::{Gate, HostCall};
 use serde_json::json;
 
 use crate::legacy::service::{answer, Emit};
-use crate::remote::invalid;
+use crate::legacy::shell::shell_quote;
+use crate::remote::{invalid, NAME};
 
+use self::plan::Prepared;
 use self::site::Site;
 use self::spec::Spec;
 
-pub fn run(state: &Path, call: &InvokeParams, emit: &mut Emit<'_>) -> io::Result<InvokeResult> {
+pub fn run(
+    host: &dyn HostCall,
+    state: &Path,
+    call: &InvokeParams,
+    emit: &mut Emit<'_>,
+) -> io::Result<InvokeResult> {
     let (path, action) = match call.argv.as_slice() {
         [path] => (path, Action::Plan),
         [path, flag] if flag == "--request" => (path, Action::Request),
@@ -31,15 +41,56 @@ pub fn run(state: &Path, call: &InvokeParams, emit: &mut Emit<'_>) -> io::Result
     let spec = Spec::load(&cwd, path)?;
     let tree = spec.check_gates(&cwd, state)?;
     let site = Site::read(&cwd, &spec.site_dir)?;
+    let prepared = Prepared::new(&spec, &site, &tree)?;
 
     match action {
         Action::Plan => {
-            let info = json!({"spec": spec, "tree_hash": tree, "site": site, "dry_run": true});
-            emit(OutputStream::Stdout, &info.to_string());
-            Ok(answer(0, info))
+            prepared.print(emit);
+            Ok(answer(0, prepared.fields(true)))
         }
-        Action::Request | Action::Apply => Err(io::Error::other("Approval is unavailable")),
+        Action::Request => request(host, call, path, &prepared, emit),
+        Action::Apply => Err(io::Error::other("Approved deployment is unavailable")),
     }
+}
+
+fn request(
+    host: &dyn HostCall,
+    call: &InvokeParams,
+    path: &str,
+    prepared: &Prepared,
+    emit: &mut Emit<'_>,
+) -> io::Result<InvokeResult> {
+    let command = format!(
+        "oxidepm runs-remote docs-publish {} --approval ",
+        shell_quote(path)
+    );
+    if command.len() + 36 > Limits::PROTOCOL_1.invoke_output_frame {
+        return Err(invalid("The approval command is too long to print"));
+    }
+    let gate = Gate {
+        host,
+        adapter: NAME,
+        actor: &call.actor,
+        dry_run: call.dry_run,
+    };
+    let approval = gate.request(
+        &prepared.plan,
+        "Publish the built documentation site and check it live",
+    )?;
+    let id = approval["id"]
+        .as_str()
+        .expect("approval ID checked by the gate");
+    let approve_command = format!("oxidepm approvals approve {id}");
+    let publish_command = format!("{command}{id}");
+    let mut fields = prepared.fields(false);
+    fields["approval_id"] = json!(id);
+    fields["approve_command"] = json!(approve_command);
+    fields["publish_command"] = json!(publish_command);
+    prepared.print(emit);
+    emit(OutputStream::Stdout, &format!("Approval ID: {id}"));
+    emit(OutputStream::Stdout, &approve_command);
+    emit(OutputStream::Stdout, &publish_command);
+    Ok(answer(0, fields))
 }
 
 enum Action {

@@ -17,12 +17,14 @@ const BUILD: &str = "build.json";
 const TREE: &str = "current-tree";
 const HOST: &str = "docs-fixture.invalid";
 const REMOTE: &str = "/docs/site";
+const ID: &str = "apr_0123456789abcdef0123456789abcdef";
 
 struct Rig {
     _root: tempfile::TempDir,
     cwd: PathBuf,
     state: PathBuf,
     calls: Mutex<Vec<Value>>,
+    approval: Mutex<Value>,
 }
 
 impl Rig {
@@ -38,6 +40,7 @@ impl Rig {
             cwd,
             state,
             calls: Mutex::default(),
+            approval: Mutex::default(),
         };
         rig.write_spec("http://127.0.0.1:1/", REMOTE);
         rig.summary(LINT, "PASS", TREE);
@@ -148,9 +151,92 @@ expect = "new site"
 
 impl HostCall for Rig {
     fn request(&self, request: Value) -> io::Result<Value> {
-        self.calls.lock().unwrap().push(request);
-        panic!("unexpected approval call");
+        self.calls.lock().unwrap().push(request.clone());
+        let mut entry = self.approval.lock().unwrap();
+        match request["type"].as_str().unwrap() {
+            "approval.request" => {
+                *entry = json!({
+                    "id": ID,
+                    "requester": "adapter:runs-remote",
+                    "kind": request["kind"],
+                    "subject": request["subject"],
+                    "subject_sha256": request["subject_sha256"],
+                    "state": "pending",
+                });
+            }
+            "approval.consume" => {
+                if request["id"] != entry["id"] || entry["state"] != "approved" {
+                    return Ok(json!({"type": "error", "code": "E_APPROVAL_CONFLICT"}));
+                }
+                for key in ["kind", "subject", "subject_sha256"] {
+                    if request[key] != entry[key] {
+                        return Ok(json!({"type": "error", "code": "E_APPROVAL_CONFLICT"}));
+                    }
+                }
+                entry["state"] = json!("consumed");
+                entry["decider"] = json!("human:operator");
+            }
+            _ => panic!("unexpected approval call"),
+        }
+        Ok(json!({"type": "approval", "approval": *entry}))
     }
+}
+
+#[test]
+fn the_default_and_dry_run_print_the_same_offline_plan() {
+    let rig = Rig::new();
+    let (reply, printed) = rig.run(&[]);
+    let (dry, _) = rig.run_as(&[], "human", true);
+    assert_eq!(reply.exit_code, 0, "{reply:?}");
+    let plan = reply.result.unwrap();
+    assert_eq!(dry.result.unwrap(), plan);
+    assert_eq!(plan["host"], HOST);
+    assert_eq!(plan["remote_dir"], REMOTE);
+    assert_eq!(plan["site"]["files"], 1);
+    assert_eq!(plan["site"]["digest"].as_str().unwrap().len(), 64);
+    assert_eq!(plan["plan_digest"].as_str().unwrap().len(), 64);
+    assert!(printed.iter().any(|line| line.contains("rsync")));
+    assert!(printed.iter().any(|line| line.contains("ssh")));
+    assert!(printed.iter().any(|line| line.contains("curl")));
+    assert!(printed
+        .iter()
+        .any(|line| line.contains("swapped back once")));
+    rig.assert_no_writes();
+}
+
+#[test]
+fn requesting_approval_binds_the_plan_without_contacting_the_host() {
+    let rig = Rig::new();
+    let preview = rig.run(&[]).0.result.unwrap();
+    let (reply, printed) = rig.run(&["--request"]);
+    assert_eq!(reply.exit_code, 0, "{reply:?}");
+    let pending = reply.result.unwrap();
+    assert_eq!(pending["approval_id"], ID);
+    assert!(printed.iter().any(|line| line.contains(ID)));
+    assert!(!rig.state.join("runs").exists());
+    let calls = rig.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["kind"], "runs.docs-publish");
+    assert_eq!(calls[0]["subject_sha256"], preview["plan_digest"]);
+}
+
+#[test]
+fn approval_flags_are_refused_for_dry_run_and_non_human_calls() {
+    let rig = Rig::new();
+    for flags in [&["--request"][..], &["--approval", ID][..]] {
+        for (actor, dry_run, error) in [
+            ("ai", false, "only a person"),
+            ("human", true, "live invocation"),
+        ] {
+            let (reply, _) = rig.run_as(flags, actor, dry_run);
+            assert_ne!(reply.exit_code, 0, "{reply:?}");
+            assert!(reply.result.unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains(error));
+        }
+    }
+    rig.assert_no_writes();
 }
 
 #[async_trait]
