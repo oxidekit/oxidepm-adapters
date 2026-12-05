@@ -49,6 +49,7 @@ scenarios=(install floors holds gate-fairness gate-retry yield restart usage ove
 
 suffix=${work##*.}
 image=oxidepm-guard-proof:run-$suffix
+sudoers_image=oxidepm-guard-proof:sudoers-$suffix
 container_name=oxd-$lane-$suffix
 image_build_started=false
 container_id=
@@ -66,12 +67,14 @@ cleanup() {
     if ! "$image_build_started"; then
         return 0
     fi
-    local owner
-    owner=$(docker image inspect --format '{{index .Config.Labels "org.oxidepm.guard-proof.run"}}' \
-        "$image" 2>/dev/null) || return 0
-    if [[ $owner == "$container_name" ]]; then
-        docker image rm "$image" >/dev/null
-    fi
+    local tag owner
+    for tag in "$sudoers_image" "$image"; do
+        owner=$(docker image inspect --format '{{index .Config.Labels "org.oxidepm.guard-proof.run"}}' \
+            "$tag" 2>/dev/null) || continue
+        if [[ $owner == "$container_name" ]]; then
+            docker image rm "$tag" >/dev/null
+        fi
+    done
 }
 
 prepare_context() {
@@ -86,11 +89,15 @@ prepare_context() {
         echo "Core release build failed. See $work/core-build.log." >&2
         return 1
     }
-    echo 'Building Guard and the status schema checker'
+    local tests=(--test schema)
+    if ! "$recipe"; then
+        tests+=(--test sudoers_lint)
+    fi
+    echo 'Building Guard and the proof checks'
     (
         cd "$root" &&
         CARGO_TARGET_DIR="$adapter_target" cargo test --locked --offline --release \
-            -p oxidepm-adapter-guard --test schema --no-run --message-format=json
+            -p oxidepm-adapter-guard "${tests[@]}" --no-run --message-format=json
     ) > "$work/guard-build.jsonl" 2> "$work/guard-build.log" || {
         echo "Guard release build failed. See $work/guard-build.log and $work/guard-build.jsonl." >&2
         return 1
@@ -103,6 +110,15 @@ prepare_context() {
     install -m 0755 -t "$context/bin" "$core_target/release/"{oxidepm,oxidepmd,oxidepm-sandbox} \
         "$root/guard/tools/guard-run" || return
     install -m 0755 "$checker" "$context/bin/guard-status-schema-test" || return
+    if ! "$recipe"; then
+        checker=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and
+            .target.name == "sudoers_lint" and .profile.test and .executable != null)]
+            | if length == 1 then .[0].executable else error("expected one sudoers test binary") end' \
+            "$work/guard-build.jsonl") || return
+        install -m 0755 "$checker" "$context/bin/guard-sudoers-lint-test" || return
+        install -m 0755 "$root/guard/tools/guard-btrfs-chunks" "$context/bin/" || return
+        install -m 0644 "$root/guard/tests/container/sudoers-btrfs.sh" "$context/proof/" || return
+    fi
     install -m 0755 "$adapter_target/release/oxidepm-guard" "$context/package/oxidepm-guard" || return
     install -m 0644 "$root/guard/manifest.json" "$context/package/manifest.json" || return
     tar -czf "$context/proof/guard.tar.gz" -C "$context/package" manifest.json oxidepm-guard || return
@@ -116,25 +132,34 @@ prepare_context() {
 
 build_image() {
     local base=${GUARD_PROOF_BASE_IMAGE:-ubuntu:26.04}
-    if docker image inspect "$image" >/dev/null 2>&1; then
-        echo "Image $image already exists. Start a new proof run." >&2
-        return 1
-    fi
+    local tag
+    for tag in "$image" "$sudoers_image"; do
+        if docker image inspect "$tag" >/dev/null 2>&1; then
+            echo "Image $tag already exists. Start a new proof run." >&2
+            return 1
+        fi
+    done
     if ! docker image inspect "$base" >/dev/null 2>&1; then
         docker pull --platform linux/amd64 "$base" || return
     fi
     # The label gives this run its own image ID, even on a build cache hit.
     image_build_started=true
-    docker build --platform linux/amd64 --tag "$image" \
-        --label "org.oxidepm.guard-proof.run=$container_name" \
-        --build-arg "BASE_IMAGE=$base" -f "$root/scripts/guard-container-test.Dockerfile" "$context"
+    local image_args=(--platform linux/amd64 --label "org.oxidepm.guard-proof.run=$container_name"
+        --build-arg "BASE_IMAGE=$base" -f "$root/scripts/guard-container-test.Dockerfile")
+    docker build "${image_args[@]}" --target proof --tag "$image" "$context" || return
+    if ! "$recipe"; then
+        docker build "${image_args[@]}" --target sudoers --tag "$sudoers_image" "$context" || return
+    fi
 }
 
 run_container() {
-    local phase=$1 rc=0
+    local phase=$1 rc=0 container_image=$image
     shift
+    if [[ $phase == sudoers ]]; then
+        container_image=$sudoers_image
+    fi
     container_id=$(docker create --platform linux/amd64 --name "$container_name-$phase" \
-        --label "oxidepm.lane=$lane" --init --network none "$@" "$image" "$phase") || return
+        --label "oxidepm.lane=$lane" --init --network none "$@" "$container_image" "$phase") || return
     timeout --kill-after=10s 420s docker start --attach "$container_id" || rc=$?
     if [[ $(docker inspect --format '{{.State.Running}}' "$container_id") == true ]]; then
         docker stop --time 30 "$container_id" || return
@@ -148,6 +173,8 @@ run_container() {
 run_suite() {
     run_container baseline &&
     run_container btrfs --privileged --user root \
+        --mount "type=bind,src=$work/btrfs,dst=/proof-work" &&
+    run_container sudoers --privileged --user root \
         --mount "type=bind,src=$work/btrfs,dst=/proof-work" &&
     run_container negative
 }
@@ -175,10 +202,6 @@ check_host() {
 container_results() {
     local log=$1 name line rc=0
     for name in "${scenarios[@]}"; do
-        if [[ $name == sudoers ]]; then
-            printf '14 sudoers SKIPPED (%s)\n' "${GUARD_PROOF_SUDOERS_NOTE:-separate proof}"
-            continue
-        fi
         line=$(awk -v name="$name" '$0 == "PASS " name || index($0, "FAIL " name ": ") == 1' "$log")
         case "$line" in
             *$'\n'*) printf 'FAIL %s: multiple results\n' "$name"; rc=1 ;;

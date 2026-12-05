@@ -4,11 +4,15 @@ umask 077
 
 phase=${1:-baseline}
 case "$phase" in
-    baseline|btrfs|negative) ;;
+    baseline|btrfs|sudoers|negative) ;;
     *) echo "Unknown proof phase: $phase" >&2; exit 2 ;;
 esac
-work=$(mktemp -d /home/proof/guard.XXXXXXXX)
-if [[ $phase == btrfs ]]; then
+proof_user=proof
+if [[ $phase == sudoers ]]; then
+    proof_user=guardproof
+fi
+work=$(mktemp -d "/home/$proof_user/guard.XXXXXXXX")
+if [[ $phase == btrfs || $phase == sudoers ]]; then
     chmod 0711 "$work" /proof-work
     touch /proof-work/loops
     chmod 0644 /proof-work/loops
@@ -31,15 +35,15 @@ for scenario in /proof/scenarios/[0-9][0-9]-*.sh; do
     basename=${scenario##*/}
     number=${basename%%-*}
     case "$phase/$number" in
-        baseline/0[1-9]|baseline/10|btrfs/1[1-3]|negative/1[5-8]) ;;
+        baseline/0[1-9]|baseline/10|btrfs/1[1-3]|sudoers/14|negative/1[5-8]) ;;
         *) continue ;;
     esac
     name=${basename#*-}
     name=${name%.sh}
     export PROOF_WORK=$work/$name
     mkdir "$PROOF_WORK"
-    if [[ $phase == btrfs ]]; then
-        chown proof:proof "$PROOF_WORK"
+    if [[ $phase == btrfs || $phase == sudoers ]]; then
+        chown "$proof_user:$proof_user" "$PROOF_WORK"
     fi
     timeout --kill-after=15s 75s bash "$scenario" > "$PROOF_WORK/scenario.log" 2>&1 &
     scenario_pid=$!

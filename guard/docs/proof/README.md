@@ -20,10 +20,10 @@ local Cargo cache and eight build jobs.
 The runtime image defaults to `ubuntu:26.04`. Use `GUARD_PROOF_BASE_IMAGE` to
 select another apt-based glibc image with a runtime compatible with the
 host-built binaries. The image build needs the base image and apt packages for
-btrfs-progs, jq, and util-linux. The suite uses fresh containers with Docker
-networking disabled. A compatible host kernel must support Guard's sandbox
-grant and btrfs. The suite reports aarch64 and the separate sudoers check as
-skipped.
+btrfs-progs, jq, and util-linux. The sudoers image also uses sudo and
+btrfs-compsize. The suite uses fresh containers with Docker networking
+disabled. A compatible host kernel must support Guard's sandbox grant and
+btrfs. The suite reports aarch64 as skipped.
 
 Set `OXIDEPM_DOCKER_LANE` to give the proof and recipe containers a lane label
 and names beginning with `oxd-<lane>-`. The lane defaults to `guard` when the
@@ -34,8 +34,8 @@ Each proof run tags its own image and removes it only when its run owner label
 matches. The launcher stops and removes its own containers by their returned
 IDs. The recipe container is removed on exit.
 
-Only the ledger, space, and cleanup btrfs scenarios use a privileged
-container. They attach disposable images to the host kernel's loop devices.
+The ledger, space, cleanup, and sudoers scenarios use privileged containers.
+They attach disposable images to the host kernel's loop devices.
 Keep the results directory private. Docker mounts its btrfs fixture
 subdirectory with private propagation. The fixture starts one image at a time,
 unmounts its nested mounts and filesystem, and detaches the device it
@@ -68,6 +68,12 @@ readings with `btrfs filesystem usage -b` and checks the alert and balance
 suggestion while the filesystem has little unallocated space. The cleanup
 fixture confirms approval at a pseudoterminal, then checks the filesystem
 and the job report for actual reclaim, skipped mounts, and refused targets.
+
+The sudoers fixture uses a separate image and an ordinary test account.
+It checks that all three invocations are missing, validates the generated
+file with lint and `visudo`, and installs a temporary rule inside the
+container. It then compares the helper's reports with direct reads on the
+read-only btrfs fixture and checks that Guard displays all three reports.
 
 The unprivileged access checks exercise actor denials and their audit records,
 protected paths and names, Guard process loss during active work, and lane
