@@ -65,16 +65,22 @@ impl SiteEntries<'_> {
             .map(|entry| {
                 let entry = entry?;
                 let kind = entry.file_type()?;
+                if kind.is_file() {
+                    self.files += 1;
+                    if self.files > MAX_FILES {
+                        return Err(io::Error::other("site exceeds 20,000 files"));
+                    }
+                }
                 let mut order = entry.file_name().into_encoded_bytes();
                 if kind.is_dir() {
                     order.push(b'/');
                 }
-                Ok((order, entry.path(), kind))
+                Ok((order, entry, kind))
             })
             .collect::<io::Result<Vec<_>>>()?;
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (_, path, kind) in entries {
-            self.visit(&path, kind)?;
+        for (_, entry, kind) in entries {
+            self.visit(&entry.path(), kind)?;
         }
         Ok(())
     }
@@ -87,10 +93,6 @@ impl SiteEntries<'_> {
             return Err(io::Error::other(
                 "site may contain only directories and regular files, without symbolic links",
             ));
-        }
-        self.files += 1;
-        if self.files > MAX_FILES {
-            return Err(io::Error::other("site exceeds 20,000 files"));
         }
         let file = open_regular(path)?;
         let metadata = file.metadata()?;
@@ -116,7 +118,7 @@ impl SiteEntries<'_> {
             .expect("path beneath site root");
         let bytes = relative.as_os_str().as_encoded_bytes();
         self.hash.update([kind]);
-        self.hash.update(bytes.len().to_be_bytes());
+        self.hash.update((bytes.len() as u64).to_be_bytes());
         self.hash.update(bytes);
         self.hash.update(mode.to_be_bytes());
     }

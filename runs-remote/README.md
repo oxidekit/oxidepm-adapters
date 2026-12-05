@@ -43,6 +43,114 @@ failed step ends the run and prints a manual recovery command. That command
 restores the Git checkout. Recover any post-deploy effects or process changes
 separately.
 
+## Docs publish
+
+Use `docs-publish` to send a built documentation folder to an SSH host and
+check the site over HTTP after it goes live. Run lint and build through Runs.
+The publish plan requires a version 1 `runs-summary` with verdict `PASS` from
+each stage. Both summaries must carry the same nonempty `tree_hash`. If the
+publish spec sets `tree`, it must match both.
+
+### Make the proof summaries
+
+This example starts with a tracked `docs/index.html` containing the text
+`Documentation home`. Run it from the project directory. Set each campaign's
+`tree` to the label of the tree being checked and built.
+
+```sh
+tree=$(git rev-parse 'HEAD^{tree}')
+
+cat > docs-lint.toml <<EOF
+name = "docs-lint"
+tree = "$tree"
+
+[[rows]]
+id = "lint"
+argv = ["sh", "-ec", 'test -s docs/index.html && grep -Fq "Documentation home" docs/index.html && echo LINT OK']
+timeout_secs = 30
+pass_line = "^LINT OK$"
+EOF
+
+cat > docs-build.toml <<EOF
+name = "docs-build"
+tree = "$tree"
+
+[[rows]]
+id = "build"
+argv = ["sh", "-ec", 'mkdir -p public && cp docs/index.html public/index.html && echo BUILD OK']
+timeout_secs = 60
+pass_line = "^BUILD OK$"
+EOF
+
+oxidepm runs-campaign start docs-lint.toml &&
+oxidepm runs-campaign start docs-build.toml
+```
+
+For each completed campaign, use the summary path printed by Runs. The files
+live under `runs/summaries/` in the Runs adapter state directory. Copy the two
+JSON files into the project as `lint-summary.json` and `build-summary.json`
+so the publishing adapter can read them under its own grant.
+
+### Plan, request and apply
+
+Save this as `publish.toml` in the project. Use the same value for `tree` as
+in both campaign files, or omit it to require only agreement between the
+summaries.
+
+```toml
+name = "docs"
+host = "docs-host"
+site_dir = "public"
+remote_base = "/srv/www"
+remote_dir = "/srv/www/documentation"
+live_wait_secs = 10
+
+[gates]
+lint_summary = "lint-summary.json"
+build_summary = "build-summary.json"
+
+[[live]]
+url = "https://docs.example.org/"
+expect = "Documentation home"
+status = 200
+```
+
+Use an SSH alias from your own SSH configuration. `site_dir` is a directory
+within the project with regular files and directories, up to 20,000 files
+and 1 GiB. Symbolic links are refused. `remote_dir` is an absolute path
+strictly below the absolute `remote_base`. Its parent must already exist.
+Supply one to ten HTTP or HTTPS checks with URLs that contain no credentials.
+The status defaults to 200. The expected text is a case-sensitive substring
+of the first MiB of the response body. The check makes a direct request with
+redirects disabled. The wait window is 0 to 120 seconds and defaults to 10.
+Checks begin after up to five seconds and retry every five seconds within the
+window. Set the window to zero for an immediate check without retries.
+
+```sh
+oxidepm runs-remote docs-publish publish.toml
+oxidepm runs-remote docs-publish publish.toml --request
+oxidepm approvals approve ID
+oxidepm runs-remote docs-publish publish.toml --approval ID
+```
+
+The default and global `--dry-run` print the site digest, exact commands,
+and live checks offline. Replace `ID` with the value from the request. The
+approval covers the destination, tree label, file list and contents, commands,
+and live checks. Keep the built folder stable through transfer. Changes to
+the approved plan require a new request.
+
+The apply call transfers into `remote_dir.next` with rsync. It clears an
+older real `remote_dir.prev` directory, moves the current site to
+`remote_dir.prev`, and moves `remote_dir.next` into place. If a live check
+fails, the call moves the failed site to `remote_dir.bad` and restores
+`remote_dir.prev` once when present. The run records `FAIL` with
+`rolled_back` on a successful swap back. Move a retained `remote_dir.bad`
+folder aside before trying another publish. An interrupted remote command
+may require inspecting the destination folders before retrying.
+
+Proof: integration-tested against a fake host and a local web server; not
+run against a live site.
+
 ## What the manifest allows
 
 | Grant | Purpose |

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use oxidepm_adapter_proto::text::has_control;
 use oxidepm_adapter_runs::skeleton::valid_campaign;
-use oxidepm_adapter_runs::summary::{Summary, SummaryVerdict};
+use oxidepm_adapter_runs::summary::{Summary, SummaryRowVerdict, SummaryVerdict};
 use oxidepm_adapter_runs_kit::confine::{confine, confine_remote, valid_host};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -98,7 +98,11 @@ impl Spec {
                 .host
                 .rsplit_once('@')
                 .map_or(("", self.host.as_str()), |(user, host)| (user, host));
-            if !host.is_empty() && !user.contains(['@', ':']) && !self.host.starts_with('@') {
+            if !host.is_empty()
+                && !host.starts_with('-')
+                && !user.contains(['@', ':'])
+                && !self.host.starts_with('@')
+            {
                 if !host.contains(':') {
                     return Ok(self.host.clone());
                 }
@@ -164,6 +168,15 @@ fn proof(cwd: &Path, state: &Path, label: &str, path: &str) -> io::Result<String
         || value["version"] != 1
         || serde_json::to_value(&summary)? != value
         || !valid_campaign(&summary.run_id)
+        || summary.rows.iter().any(|row| {
+            row.text.chars().nth(200).is_some()
+                || row.log_sha256.len() != 64
+                || !row
+                    .log_sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || (row.verdict == SummaryRowVerdict::Pass) != row.code.is_none()
+        })
     {
         return Err(refuse("expected a runs-summary version 1 file"));
     }
@@ -185,10 +198,13 @@ fn proof(cwd: &Path, state: &Path, label: &str, path: &str) -> io::Result<String
 }
 
 fn summary_path(cwd: &Path, state: &Path, path: &str) -> io::Result<PathBuf> {
-    let runs = state.with_file_name("runs");
-    let summaries = runs.join("runs/summaries");
-    if Path::new(path).is_absolute() && Path::new(path).starts_with(&summaries) {
-        return local_path(&summaries, path);
+    let local_summaries = state.join("runs/summaries");
+    let runs_summaries = state.with_file_name("runs").join("runs/summaries");
+    let candidate = Path::new(path);
+    for base in [&local_summaries, &runs_summaries] {
+        if candidate.is_absolute() && candidate.starts_with(base) {
+            return local_path(base, path);
+        }
     }
     let local = local_path(cwd, path)?;
     if local.exists() || !Path::new(path).starts_with("runs/summaries") {
@@ -197,10 +213,14 @@ fn summary_path(cwd: &Path, state: &Path, path: &str) -> io::Result<PathBuf> {
     let relative = Path::new(path)
         .strip_prefix("runs/summaries")
         .expect("checked summary path prefix");
-    local_path(
-        &summaries,
-        relative.to_str().expect("summary path is UTF-8"),
-    )
+    let relative = relative.to_str().expect("summary path is UTF-8");
+    if local_summaries.exists() {
+        let local = local_path(&local_summaries, relative)?;
+        if local.exists() {
+            return Ok(local);
+        }
+    }
+    local_path(&runs_summaries, relative)
 }
 
 pub(super) fn local_path(base: &Path, path: &str) -> io::Result<PathBuf> {

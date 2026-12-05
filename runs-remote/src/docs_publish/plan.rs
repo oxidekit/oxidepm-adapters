@@ -149,6 +149,8 @@ impl Commands {
             .and_then(Path::to_str)
             .expect("normalised remote path with a parent");
         let parent = shell_quote(parent);
+        let parent_check = format!("test \"$(cd -P {parent} && pwd -P)\" = {parent}");
+        let ssh = |script: String| Command::ssh(host, format!("{parent_check} && {script}"));
         let source = site
             .path
             .to_str()
@@ -156,16 +158,13 @@ impl Commands {
         let source = format!("{}/", source.trim_end_matches('/'));
         let destination = format!("{}:{}.next/", spec.rsync_host()?, spec.remote_dir);
         Ok(Self {
-            preflight: Command::ssh(
-                host,
-                format!(
-                    "test \"$(cd -P {parent} && pwd -P)\" = {parent} && {} && {} && {} && {}",
-                    absent_or_directory(&dir),
-                    absent_or_directory(&next),
-                    absent_or_directory(&prev),
-                    absent(&bad),
-                ),
-            ),
+            preflight: ssh(format!(
+                "{} && {} && {} && {}",
+                absent_or_directory(&dir),
+                absent_or_directory(&next),
+                absent_or_directory(&prev),
+                absent(&bad),
+            )),
             transfer: Command {
                 program: "rsync",
                 args: [
@@ -185,26 +184,20 @@ impl Commands {
                 .map(str::to_owned)
                 .collect(),
             },
-            clear_previous: Command::ssh(
-                host,
-                format!(
-                    "if {}; then rm -rf -- {prev}; else {}; fi",
-                    directory(&prev),
-                    absent(&prev)
-                ),
-            ),
-            keep_previous: Command::ssh(
-                host,
-                format!(
-                    "if {}; then {} && mv -- {dir} {prev} && printf '%s\\n' kept; else {}; fi",
-                    directory(&dir),
-                    absent(&prev),
-                    absent(&dir),
-                ),
-            ),
-            activate: Command::ssh(host, move_directory(&next, &dir)),
-            quarantine: Command::ssh(host, move_directory(&dir, &bad)),
-            restore: Command::ssh(host, move_directory(&prev, &dir)),
+            clear_previous: ssh(format!(
+                "if {}; then rm -rf -- {prev}; else {}; fi",
+                directory(&prev),
+                absent(&prev)
+            )),
+            keep_previous: ssh(format!(
+                "if {}; then {} && mv -- {dir} {prev} && printf '%s\\n' kept; else {}; fi",
+                directory(&dir),
+                absent(&prev),
+                absent(&dir),
+            )),
+            activate: ssh(move_directory(&next, &dir)),
+            quarantine: ssh(move_directory(&dir, &bad)),
+            restore: ssh(move_directory(&prev, &dir)),
         })
     }
 }
