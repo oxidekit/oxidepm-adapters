@@ -59,13 +59,15 @@ impl Commands {
              sleep {} & timer=$!\n\
              printf 'capture_started\\n'\n\
              launcher_status=0\n\
-             {} {qdest} >&2 || launcher_status=$?\n\
+             {} {qdest} </dev/null >/dev/null 2>&1 || launcher_status=$?\n\
              printf 'launcher:%s\\n' \"$launcher_status\"\n\
              wait \"$timer\" || exit 1\n\
              printf 'waited\\n'\n\
              after=$(dmesg && printf .) || exit 1\n\
+             new=$(printf '%s' \"${{after%.}}\" | tail -n \"+$((lines + 1))\" && printf .) || exit 1\n\
+             unset after\n\
              printf 'capture_ready\\n'\n\
-             printf '%s' \"${{after%.}}\" | tail -n \"+$((lines + 1))\" | head -c {}",
+             printf '%s' \"${{new%.}}\" | head -c {}",
             shell_quote(&spec.log_seconds.to_string()),
             quote_argv(&spec.launcher),
             shell_quote(&LOG_BYTES.to_string()),

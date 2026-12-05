@@ -13,6 +13,15 @@ use super::service::Emit;
 #[async_trait]
 pub trait SshRunner: Sync {
     async fn run(&self, argv: &[String]) -> io::Result<SshOutput>;
+
+    /// Return bounded stdout without sending it to the terminal.
+    async fn capture(&self, argv: &[String], limit: usize) -> io::Result<(Option<i32>, Vec<u8>)> {
+        let output = self.run(argv).await?;
+        if output.stdout.len() > limit {
+            return Err(io::Error::other("SSH capture exceeded its output limit"));
+        }
+        Ok((output.exit_code, output.stdout.into_bytes()))
+    }
 }
 
 pub struct SshOutput {

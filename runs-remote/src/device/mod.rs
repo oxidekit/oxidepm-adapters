@@ -1,7 +1,9 @@
+mod execute;
 mod plan;
 pub(crate) mod process;
 mod spec;
 
+use std::fs::{File, TryLockError};
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -27,7 +29,7 @@ pub(super) fn run(
     ssh: &impl SshRunner,
     tools: &impl PublishRunner,
     host: &dyn HostCall,
-    _state: &Path,
+    state: &Path,
     call: &InvokeParams,
     emit: &mut Emit<'_>,
 ) -> io::Result<InvokeResult> {
@@ -38,6 +40,20 @@ pub(super) fn run(
     let dest = spec.destination()?;
     let package = Package::read(&cwd, &spec)?;
     let commands = Commands::new(&spec, &package, &dest, args.stop)?;
+
+    // Share the lock with other remote deployments, from the fresh preview to the final record.
+    let _lock = if matches!(args.action, Action::Apply(_)) {
+        let lock = File::open(state)?;
+        match lock.try_lock() {
+            Ok(()) => Some(lock),
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::other("another deployment is active"))
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    } else {
+        None
+    };
 
     let plan = Handle::current().block_on(within(deadline, async {
         let mut listing = Listing::default();
@@ -79,7 +95,28 @@ pub(super) fn run(
             emit(OutputStream::Stdout, &approve_command);
             emit(OutputStream::Stdout, &deploy_command);
         }
-        Action::Apply(id) => return Err(invalid(format!("device apply is unavailable for {id}"))),
+        Action::Apply(id) => {
+            if Package::read(&cwd, &spec)? != package {
+                return Err(io::Error::other(
+                    "package_dir changed during the device preview",
+                ));
+            }
+            let resolved = plan.fields["resolved_dest"]
+                .as_str()
+                .expect("resolved destination");
+            return execute::Deployment {
+                ssh,
+                tools,
+                commands: &commands,
+                plan: &plan,
+                state,
+                base: &spec.base,
+                resolved,
+                name: &spec.name,
+                deadline,
+            }
+            .apply(&gate, id, emit);
+        }
     }
     Ok(answer(0, fields))
 }

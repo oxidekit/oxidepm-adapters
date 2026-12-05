@@ -31,6 +31,10 @@ impl SshRunner for Tools {
     async fn run(&self, argv: &[String]) -> io::Result<SshOutput> {
         run_program(&self.ssh, argv).await
     }
+
+    async fn capture(&self, argv: &[String], limit: usize) -> io::Result<(Option<i32>, Vec<u8>)> {
+        device::process::capture(&self.ssh, argv, limit).await
+    }
 }
 
 /// Invoke from a blocking task on a running Tokio runtime.

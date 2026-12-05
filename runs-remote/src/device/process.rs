@@ -9,6 +9,31 @@ use crate::{SshOutput, SshRunner};
 
 pub(super) const LOG_BYTES: usize = 1024 * 1024;
 
+pub(crate) async fn capture(
+    program: &std::path::Path,
+    argv: &[String],
+    limit: usize,
+) -> io::Result<(Option<i32>, Vec<u8>)> {
+    let mut child = Command::new(program)
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child
+        .stdout
+        .take()
+        .expect("piped SSH stdout")
+        .take(limit as u64 + 1);
+    let mut stdout = Vec::new();
+    input.read_to_end(&mut stdout).await?;
+    if stdout.len() > limit {
+        return Err(io::Error::other("device capture exceeded its output limit"));
+    }
+    Ok((child.wait().await?.code(), stdout))
+}
+
 pub(crate) async fn run_listing(
     argv: &[String],
     item: &mut (dyn for<'a> FnMut(&'a [u8]) -> io::Result<()> + Send),
