@@ -61,7 +61,7 @@ fn packet<'a>(rest: &mut &'a [u8]) -> Result<Option<&'a [u8]>, ParseError> {
     Ok(Some(data))
 }
 
-fn valid_ref(name: &str) -> bool {
+pub(crate) fn valid_ref(name: &str) -> bool {
     name.starts_with("refs/")
         && !name.ends_with('.')
         && !name.contains("..")
@@ -76,7 +76,7 @@ fn valid_ref(name: &str) -> bool {
             .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
-fn monitored(name: &str) -> bool {
+pub(crate) fn monitored(name: &str) -> bool {
     name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
 }
 

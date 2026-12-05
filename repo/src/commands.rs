@@ -5,12 +5,13 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::git::Git;
-use crate::{frozen, size};
+use crate::{bundle, frozen, size, BundleOutcome};
 
 pub struct RepoCommands {
     state: PathBuf,
     git: Result<Git, String>,
     operation: Mutex<()>,
+    scratch: Result<(), String>,
 }
 
 impl RepoCommands {
@@ -19,6 +20,7 @@ impl RepoCommands {
             state: state.into(),
             git: Git::new(state),
             operation: Mutex::new(()),
+            scratch: bundle::sweep(state),
         }
     }
 
@@ -54,5 +56,19 @@ impl RepoCommands {
             return Err("repository verdict exceeds the report size limit".into());
         }
         Ok(value)
+    }
+}
+
+impl RepoCommands {
+    pub fn bundle(&self, args: &[&str]) -> BundleOutcome {
+        let operation = self.operation.lock();
+        let git = self.git.as_ref().map_err(Clone::clone).and_then(|git| {
+            operation
+                .as_ref()
+                .map_err(|_| "repository operation interrupted".to_owned())?;
+            self.scratch.as_ref().map_err(Clone::clone)?;
+            Ok(git)
+        });
+        bundle::run(&self.state, git, args)
     }
 }

@@ -3,6 +3,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, FixedOffset};
 use rustix::fs::OFlags;
 use serde::Deserialize;
 
@@ -13,6 +14,7 @@ const CONFIG_CAP: u64 = 128 * 1024;
 pub(crate) struct Config {
     #[serde(rename = "repo")]
     repos: Vec<Repo>,
+    pub handoff: Option<Handoff>,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +29,32 @@ pub(crate) struct Repo {
     #[serde(default)]
     pub ceilings: Vec<Ceiling>,
     pub total_max_lines: Option<u64>,
+    #[serde(default)]
+    pub author_allow: Vec<String>,
+    pub date_min: Option<DateTime<FixedOffset>>,
+    pub date_max: Option<DateTime<FixedOffset>>,
+    #[serde(default = "default_bundle_size")]
+    pub max_bundle_bytes: u64,
+    #[serde(default)]
+    pub bundle_gates: BundleGates,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Handoff {
+    pub dir: PathBuf,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum BundleGates {
+    #[default]
+    Fail,
+    Warn,
+}
+
+fn default_bundle_size() -> u64 {
+    50 * 1024 * 1024
 }
 
 #[derive(Deserialize)]

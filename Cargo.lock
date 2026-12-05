@@ -2124,12 +2124,16 @@ name = "oxidepm-adapter-repo"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "chrono",
+ "oxidepm-adapter-kit",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
+ "oxidepm-core",
  "oxidepm-runtime-testkit",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "toml",

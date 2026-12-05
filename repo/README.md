@@ -68,3 +68,57 @@ filesystem monitors, custom SSH commands and pagers, alternate reference
 commands, promisor remotes, alternate object stores and unsupported Git
 extensions. Each Git command has a 20-second deadline and a combined
 4 MiB output limit.
+
+## Hand-off between machines
+
+Choose an existing hand-off directory. A directory under adapter state uses
+the existing write grant. For a directory elsewhere, add its canonical
+absolute path to `permissions.fs.write` and consent to the updated grant.
+Keep the hand-off directory outside your repositories. It must be writable
+only by its owner. Bundle and digest names can be relative to this directory
+or absolute within it.
+
+Add the receiving policy to the existing `[[repo]]` entry, then add the
+shared hand-off table at the end of the file:
+
+```toml
+author_allow = ["dev@example.org"]
+date_min = "2026-01-01T00:00:00Z"
+date_max = "2026-12-31T23:59:59Z"
+max_bundle_bytes = 52428800
+bundle_gates = "fail"
+
+[handoff]
+dir = "/srv/git-handoff"
+```
+
+1. On the sending machine, run
+   `oxidepm repo bundle create example --range origin/main..main --out change.bundle`.
+   The range must include commits and end at a branch or tag. Creation
+   reports the file size, advertised ref and object ID, and commit count.
+2. Copy `change.bundle` and `change.bundle.sha256` to the receiving machine's
+   hand-off directory.
+3. On the receiving machine, run
+   `oxidepm repo bundle verify example change.bundle`. A failed verdict exits
+   1 and includes a code identifying the first failed check. A verified
+   verdict exits 0.
+4. Fetch remote-tracking refs before using the bundle to prepare a push.
+   The person handling the bundle decides which changes to push.
+
+Verification checks the SHA-256 sidecar and the receiving repository's
+prerequisite commits. It then imports the advertised branches and tags into
+a disposable bare repository under adapter state. It checks the author and
+committer of every introduced commit against exact names or email addresses
+in `author_allow`. The allowlist starts empty. Optional date bounds are
+inclusive. The frozen-path check covers changes introduced by those commits.
+The size check runs on each advertised tip. Set `bundle_gates = "warn"` to
+report frozen-path and line-count failures as warnings. The bundle byte
+limit always applies and defaults to 50 MiB. Git also runs under the daemon's
+file-size and memory limits.
+
+Each request sends an audit note to the daemon. Detailed receipts with the
+repository name, file name, result code and counts live in `bundle-audit/`
+under the adapter's state directory. Verification leaves the receiving
+repository untouched. A matching hash checks the copied bytes. The
+author and committer fields are self-reported, and verification provides
+no content review.

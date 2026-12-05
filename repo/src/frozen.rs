@@ -61,7 +61,7 @@ pub(crate) fn check<'a>(
     let mut violations = Vec::new();
     for path in nul_fields(&output)? {
         checked += 1;
-        if let Some(rule) = config.frozen.iter().find(|rule| glob_matches(rule, path)) {
+        if let Some(rule) = frozen_rule(config, path) {
             violations.push(Violation {
                 path: path.into(),
                 rule,
@@ -75,4 +75,44 @@ pub(crate) fn check<'a>(
         checked,
         range,
     })
+}
+
+/// Check the paths introduced by the supplied commits, including each side of a merge.
+pub(crate) fn introduced(
+    repository: &Repository<'_>,
+    config: &Repo,
+    commits: &[&str],
+) -> Result<bool, String> {
+    if config.frozen.is_empty() {
+        return Ok(false);
+    }
+    let mut input = commits.join("\n");
+    input.push('\n');
+    let output = repository.run(
+        "diff-tree",
+        [
+            "--stdin",
+            "--root",
+            "-m",
+            "-r",
+            "--no-commit-id",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+        ],
+        input.as_bytes(),
+    )?;
+    let mut paths = nul_fields(&output)?;
+    Ok(paths.any(|path| frozen_rule(config, path).is_some()))
+}
+
+fn frozen_rule<'a>(config: &'a Repo, path: &str) -> Option<&'a str> {
+    config
+        .frozen
+        .iter()
+        .find(|rule| glob_matches(rule, path))
+        .map(String::as_str)
 }

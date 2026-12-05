@@ -25,6 +25,12 @@ const FLAGS: &[&str] = &[
     "core.fsmonitor=",
     "-c",
     "core.untrackedCache=false",
+    "-c",
+    "core.commitGraph=false",
+    "-c",
+    "core.multiPackIndex=false",
+    "-c",
+    "fetch.fsckObjects=true",
     "--no-pager",
 ];
 
