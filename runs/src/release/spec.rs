@@ -67,7 +67,7 @@ pub(super) struct Artifacts {
     pub max_bytes: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct KnownRed {
     pub reason: String,
     pub expires: NaiveDate,
@@ -171,7 +171,7 @@ impl Spec {
                 "repository must be a local Git worktree inside the working directory",
             ));
         }
-        let repo_path = repo.path().canonicalize()?;
+        let repo_path = repo.path();
         let dot_git = fs::symlink_metadata(repo_path.join(".git"));
         if !dot_git.is_ok_and(|meta| meta.is_dir() || meta.is_file()) {
             return Err(usage(

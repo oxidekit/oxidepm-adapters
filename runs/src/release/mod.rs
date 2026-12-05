@@ -1,27 +1,35 @@
 //! Check and report on a local release candidate.
 
+mod artifacts;
 mod checks;
 mod evidence;
 mod git;
 mod paths;
+mod report;
+mod scan;
 mod spec;
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use chrono::Utc;
 use oxidepm_adapter_proto::messages::InvokeParams;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::caps::Caps;
 use crate::exec;
+use crate::record::{new_run_id, scope_hash, Identity, Store};
 use crate::verbs::{usage, Reply};
-use checks::{Check, Status};
+use crate::STOPPING;
 use git::Git;
 use spec::Spec;
 
 const VERB: &str = "runs-release";
-const WALL_SECS: u64 = 900;
+// Leave time for the report before the relay deadline.
+const WALL_SECS: u64 = 880;
 const USAGE: &str = "usage: runs-release preflight SPEC";
 const NOTICE: &str = "This check only reports. It does not tag, pu\
 sh, sign or upload.\n";
@@ -37,6 +45,21 @@ enum CheckId {
     FreshClone,
     Scan,
     Artifacts,
+}
+
+impl CheckId {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CleanTree => "clean_tree",
+            Self::Branch => "branch",
+            Self::Version => "version",
+            Self::Changelog => "changelog",
+            Self::Tests => "tests",
+            Self::FreshClone => "fresh_clone",
+            Self::Scan => "scan",
+            Self::Artifacts => "artifacts",
+        }
+    }
 }
 
 const CHECKS: [CheckId; 8] = [
@@ -110,32 +133,55 @@ fn resolve_git(cwd: &Path) -> io::Result<PathBuf> {
 }
 
 fn check_local(state: &Path, cwd: &Path, spec: &Spec) -> io::Result<Reply> {
-    let home = tempfile::tempdir_in(state)?;
-    let program = resolve_git(cwd)?;
+    let started = Instant::now();
+    let state = state.canonicalize()?;
+    let store = Store::open(&state)?;
+    let home = tempfile::tempdir_in(store.dir())?;
+    let program = resolve_git(cwd).ok();
+    let repo = spec.repo.path();
+    let directory = spec.repo.directory()?;
     let git = Git {
-        program: &program,
+        program: program.as_deref(),
+        repo: &repo,
+        directory: &directory,
         home: home.path(),
-        started: Instant::now(),
+        started,
     };
-    let repo = spec.repo.path().canonicalize()?;
-    let snapshot = git.snapshot(&repo).ok();
+    let snapshot = git.snapshot().ok();
     let tree = snapshot
         .as_ref()
-        .and_then(|snapshot| git.entries(&repo, &snapshot.tree).ok());
-    let mut checks = checks::repository(spec, &git, &repo, snapshot.as_ref(), tree.as_ref());
-    checks.push(Check::fail(
-        CheckId::Scan,
-        "scan_incomplete",
-        "the mandatory scan did not run",
-    ));
-    checks.push(Check::skip(
-        CheckId::Artifacts,
-        "artifacts were not checked",
-    ));
-    let ready = checks.iter().all(|check| check.status != Status::Fail);
-    Ok(Reply {
-        exit_code: i32::from(!ready),
-        text: format!("NOT READY\n{NOTICE}"),
-        data: json!({"checks": checks, "readiness": "NOT READY", "verdict": "FAIL"}),
-    })
+        .and_then(|snapshot| git.entries(&snapshot.tree).ok());
+    let (scan_check, scan) = scan::check(&git, &spec.scan, tree.as_ref());
+    let (artifact_check, artifacts) = artifacts::check(spec.artifacts.as_ref(), started);
+    let mut checks = checks::repository(spec, &git, snapshot.as_ref(), tree.as_ref());
+    checks.extend([scan_check, artifact_check]);
+    let today = Utc::now().date_naive();
+    for check in &mut checks {
+        if let Some(known) = spec.known_red.get(&check.id) {
+            check.annotate(known, today);
+        }
+    }
+    let identity = Identity {
+        run_id: new_run_id(),
+        verb: VERB.into(),
+        campaign: spec.name.clone(),
+        scope_hash: scope_hash(VERB, &spec.name, &repo, std::slice::from_ref(&spec.digest)),
+        source_id: snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.commit.as_str().into()),
+        tree_hash: snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.tree.as_str().into()),
+        caps: Caps::new(Some(WALL_SECS), None).map_err(io::Error::other)?,
+    };
+    report::Report::new(&identity, checks, scan, artifacts).save(&state, &store, &identity)
+}
+
+fn check_time(started: Instant) -> io::Result<()> {
+    if STOPPING.load(Ordering::Relaxed) || started.elapsed().as_secs() >= WALL_SECS {
+        return Err(io::Error::other(
+            "preflight stopped or reached its time limit",
+        ));
+    }
+    Ok(())
 }

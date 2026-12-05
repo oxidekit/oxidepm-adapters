@@ -2,7 +2,7 @@ use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{open, openat2, Mode, OFlags, ResolveFlags};
+use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
 
 use crate::verbs::usage;
 
@@ -43,7 +43,11 @@ impl Location {
     }
 
     pub fn path(&self) -> PathBuf {
-        self.root.join(&self.relative)
+        if self.relative == Path::new(".") {
+            self.root.clone()
+        } else {
+            self.root.join(&self.relative)
+        }
     }
 
     pub fn validate(&self, directory: bool) -> io::Result<bool> {
@@ -78,10 +82,12 @@ impl Location {
     }
 
     fn open(&self, flags: OFlags) -> io::Result<File> {
-        let root = open(
+        let root = openat2(
+            CWD,
             &self.root,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
         )?;
         Ok(openat2(
             &root,

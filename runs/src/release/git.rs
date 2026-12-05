@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -63,7 +64,9 @@ pub(super) struct Snapshot {
 }
 
 pub(super) struct Git<'a> {
-    pub program: &'a Path,
+    pub program: Option<&'a Path>,
+    pub repo: &'a Path,
+    pub directory: &'a File,
     pub home: &'a Path,
     pub started: Instant,
 }
@@ -71,6 +74,7 @@ pub(super) struct Git<'a> {
 enum ReadOp<'a> {
     Root,
     Head,
+    Tag(&'a str),
     Tree(&'a Oid),
     Branch,
     ObjectsPath,
@@ -80,6 +84,7 @@ enum ReadOp<'a> {
     IndexFlags,
     Entries(&'a Oid),
     Blob(&'a Oid),
+    Diff(&'a Oid, &'a Oid),
 }
 
 impl ReadOp<'_> {
@@ -91,6 +96,7 @@ impl ReadOp<'_> {
         match self {
             Self::Root => args(&["rev-parse", "--show-toplevel"]),
             Self::Head => resolve("HEAD^{commit}"),
+            Self::Tag(tag) => resolve(&format!("refs/tags/{tag}^{{commit}}")),
             Self::Tree(commit) => resolve(&format!("{}^{{tree}}", commit.as_str())),
             Self::Branch => args(&["rev-parse", "--symbolic-full-name", "HEAD"]),
             Self::ObjectsPath => git_path("objects"),
@@ -106,28 +112,47 @@ impl ReadOp<'_> {
             Self::IndexFlags => args(&["ls-files", "-v", "-z"]),
             Self::Entries(tree) => args(&["ls-tree", "-rlz", "--full-tree", tree.as_str(), "--"]),
             Self::Blob(oid) => args(&["cat-file", "blob", oid.as_str()]),
+            Self::Diff(old, new) => args(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--no-indent-heuristic",
+                "--no-prefix",
+                "--text",
+                "--unified=0",
+                "--inter-hunk-context=0",
+                "--diff-algorithm=myers",
+                "--output-indicator-new=+",
+                "--output-indicator-old=-",
+                "--output-indicator-context= ",
+                old.as_str(),
+                new.as_str(),
+                "--",
+            ]),
         }
     }
 }
 
 impl Git<'_> {
-    pub fn snapshot(&self, repo: &Path) -> io::Result<Snapshot> {
-        if self.path(repo, ReadOp::Root)? != repo {
+    pub fn snapshot(&self) -> io::Result<Snapshot> {
+        if self.path(ReadOp::Root)? != self.repo {
             return Err(io::Error::other("Git opened a different worktree"));
         }
-        let commit = self.id(repo, ReadOp::Head)?;
-        let tree = self.id(repo, ReadOp::Tree(&commit))?;
+        let commit = self.id(ReadOp::Head)?;
+        let tree = self.id(ReadOp::Tree(&commit))?;
         Ok(Snapshot { commit, tree })
     }
 
-    pub fn branch_matches(&self, repo: &Path, expected: &str) -> io::Result<bool> {
-        let actual = self.read(repo, ReadOp::Branch)?;
+    pub fn branch_matches(&self, expected: &str) -> io::Result<bool> {
+        let actual = self.read(ReadOp::Branch)?;
         Ok(actual == format!("refs/heads/{expected}\n").as_bytes())
     }
 
-    pub fn clean(&self, repo: &Path, head: &Oid) -> io::Result<bool> {
-        let projection = StatusRepo::new(self, repo, head)?;
-        let flags = self.run(repo, &ReadOp::IndexFlags.argv(), Some(&projection))?;
+    pub fn clean(&self, head: &Oid) -> io::Result<bool> {
+        let projection = StatusRepo::new(self, head)?;
+        let flags = self.run(&ReadOp::IndexFlags.argv(), Some(&projection))?;
         for entry in nul_records(&flags)? {
             // A hidden worktree change invalidates the cleanliness check.
             let flag = entry
@@ -140,12 +165,12 @@ impl Git<'_> {
             }
         }
         Ok(self
-            .run(repo, &ReadOp::Status.argv(), Some(&projection))?
+            .run(&ReadOp::Status.argv(), Some(&projection))?
             .is_empty())
     }
 
-    pub fn entries(&self, repo: &Path, tree: &Oid) -> io::Result<Tree> {
-        let output = self.read(repo, ReadOp::Entries(tree))?;
+    pub fn entries(&self, tree: &Oid) -> io::Result<Tree> {
+        let output = self.read(ReadOp::Entries(tree))?;
         let mut entries = Tree::new();
         for record in nul_records(&output)? {
             let end = record
@@ -163,25 +188,35 @@ impl Git<'_> {
         Ok(entries)
     }
 
-    pub fn blob(&self, repo: &Path, entry: &Entry) -> io::Result<Vec<u8>> {
-        let bytes = self.read(repo, ReadOp::Blob(&entry.oid))?;
+    pub fn blob(&self, entry: &Entry) -> io::Result<Vec<u8>> {
+        let bytes = self.read(ReadOp::Blob(&entry.oid))?;
         if bytes.len() as u64 != entry.size {
             return Err(io::Error::other("Git returned an unexpected blob size"));
         }
         Ok(bytes)
     }
 
-    fn read(&self, repo: &Path, op: ReadOp<'_>) -> io::Result<Vec<u8>> {
-        self.run(repo, &op.argv(), None)
+    pub fn tag_entries(&self, tag: &str) -> io::Result<Tree> {
+        let commit = self.id(ReadOp::Tag(tag))?;
+        let tree = self.id(ReadOp::Tree(&commit))?;
+        self.entries(&tree)
     }
 
-    fn id(&self, repo: &Path, op: ReadOp<'_>) -> io::Result<Oid> {
-        let output = self.read(repo, op)?;
+    pub fn diff(&self, old: &Oid, new: &Oid) -> io::Result<Vec<u8>> {
+        self.read(ReadOp::Diff(old, new))
+    }
+
+    fn read(&self, op: ReadOp<'_>) -> io::Result<Vec<u8>> {
+        self.run(&op.argv(), None)
+    }
+
+    fn id(&self, op: ReadOp<'_>) -> io::Result<Oid> {
+        let output = self.read(op)?;
         Oid::parse(output.strip_suffix(b"\n").unwrap_or(&output))
     }
 
-    fn path(&self, repo: &Path, op: ReadOp<'_>) -> io::Result<PathBuf> {
-        let output = self.read(repo, op)?;
+    fn path(&self, op: ReadOp<'_>) -> io::Result<PathBuf> {
+        let output = self.read(op)?;
         let path = PathBuf::from(OsString::from_vec(
             output.strip_suffix(b"\n").unwrap_or(&output).into(),
         ));
@@ -191,12 +226,7 @@ impl Git<'_> {
         Ok(path)
     }
 
-    fn run(
-        &self,
-        repo: &Path,
-        argv: &[OsString],
-        status: Option<&StatusRepo>,
-    ) -> io::Result<Vec<u8>> {
+    fn run(&self, argv: &[OsString], status: Option<&StatusRepo>) -> io::Result<Vec<u8>> {
         if !matches!(
             argv.first().and_then(|arg| arg.to_str()),
             Some("rev-parse" | "status" | "ls-files" | "ls-tree" | "cat-file" | "diff")
@@ -208,7 +238,10 @@ impl Git<'_> {
         }
         let left = WALL_SECS.saturating_sub(self.started.elapsed().as_secs());
         let caps = Caps::new(Some(left), None).map_err(io::Error::other)?;
-        let mut command = Command::new(self.program);
+        let program = self
+            .program
+            .ok_or_else(|| io::Error::other("Git is unavailable"))?;
+        let mut command = Command::new(program);
         command
             .args([
                 "--no-pager",
@@ -222,9 +255,7 @@ impl Git<'_> {
                 "maintenance.auto=false",
                 "-c",
                 "gc.auto=0",
-                "-C",
             ])
-            .arg(repo)
             .args(argv)
             .current_dir(self.home)
             .env_clear()
@@ -242,13 +273,17 @@ impl Git<'_> {
         if let Some(status) = status {
             command
                 .env("GIT_DIR", status.dir.path())
-                .env("GIT_WORK_TREE", repo)
+                .env("GIT_WORK_TREE", ".")
                 .env("GIT_OBJECT_DIRECTORY", &status.objects)
                 .env("GIT_INDEX_FILE", &status.index);
         }
-        // SAFETY: setrlimit is async-signal-safe. The limit applies only in the child.
+        let directory = self.directory.as_raw_fd();
+        // SAFETY: both calls are async-signal-safe. The descriptor is open until spawn returns.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                if libc::fchdir(directory) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
                 let limit = libc::rlimit {
                     rlim_cur: OUTPUT_LIMIT,
                     rlim_max: OUTPUT_LIMIT,
@@ -285,7 +320,7 @@ struct StatusRepo {
 }
 
 impl StatusRepo {
-    fn new(git: &Git<'_>, repo: &Path, head: &Oid) -> io::Result<Self> {
+    fn new(git: &Git<'_>, head: &Oid) -> io::Result<Self> {
         let dir = tempfile::tempdir_in(git.home)?;
         fs::create_dir(dir.path().join("refs"))?;
         fs::create_dir(dir.path().join("objects"))?;
@@ -297,7 +332,7 @@ impl StatusRepo {
             )?;
         }
 
-        let exclude = git.path(repo, ReadOp::ExcludePath)?;
+        let exclude = git.path(ReadOp::ExcludePath)?;
         match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -325,8 +360,8 @@ impl StatusRepo {
         }
         Ok(Self {
             dir,
-            index: git.path(repo, ReadOp::IndexPath)?,
-            objects: git.path(repo, ReadOp::ObjectsPath)?,
+            index: git.path(ReadOp::IndexPath)?,
+            objects: git.path(ReadOp::ObjectsPath)?,
         })
     }
 }
@@ -370,4 +405,159 @@ fn parse_entry(header: &[u8], path: &[u8]) -> io::Result<Entry> {
             size.parse().map_err(|_| invalid())?
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admits_only_the_fixed_git_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/git-argv.sh"
+        ));
+        let directory = File::open(dir.path()).unwrap();
+        let git = Git {
+            program: Some(program),
+            repo: dir.path(),
+            directory: &directory,
+            home: dir.path(),
+            started: Instant::now(),
+        };
+        let oid = Oid("a".repeat(40));
+        let old = Oid("b".repeat(40));
+        let reads: [(ReadOp<'_>, &[&str]); 13] = [
+            (ReadOp::Root, &["rev-parse", "--show-toplevel"]),
+            (
+                ReadOp::Head,
+                &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+            ),
+            (
+                ReadOp::Tree(&oid),
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{}^{{tree}}", oid.as_str()),
+                ],
+            ),
+            (
+                ReadOp::Tag("release/base"),
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    "refs/tags/release/base^{commit}",
+                ],
+            ),
+            (
+                ReadOp::Branch,
+                &["rev-parse", "--symbolic-full-name", "HEAD"],
+            ),
+            (
+                ReadOp::ObjectsPath,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "objects",
+                ],
+            ),
+            (
+                ReadOp::IndexPath,
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            ),
+            (
+                ReadOp::ExcludePath,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "info/exclude",
+                ],
+            ),
+            (
+                ReadOp::Status,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--ignore-submodules=all",
+                    "-z",
+                ],
+            ),
+            (ReadOp::IndexFlags, &["ls-files", "-v", "-z"]),
+            (
+                ReadOp::Entries(&oid),
+                &["ls-tree", "-rlz", "--full-tree", oid.as_str(), "--"],
+            ),
+            (ReadOp::Blob(&oid), &["cat-file", "blob", oid.as_str()]),
+            (
+                ReadOp::Diff(&old, &oid),
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--no-renames",
+                    "--no-indent-heuristic",
+                    "--no-prefix",
+                    "--text",
+                    "--unified=0",
+                    "--inter-hunk-context=0",
+                    "--diff-algorithm=myers",
+                    "--output-indicator-new=+",
+                    "--output-indicator-old=-",
+                    "--output-indicator-context= ",
+                    old.as_str(),
+                    oid.as_str(),
+                    "--",
+                ],
+            ),
+        ];
+        for (operation, expected) in reads {
+            let bytes = git.read(operation).unwrap();
+            let args: Vec<_> = nul_records(&bytes)
+                .unwrap()
+                .map(|argument| std::str::from_utf8(argument).unwrap())
+                .collect();
+            assert_eq!(
+                &args[..11],
+                &[
+                    "--no-pager",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.attributesFile=/dev/null",
+                    "-c",
+                    "maintenance.auto=false",
+                    "-c",
+                    "gc.auto=0",
+                ]
+            );
+            assert_eq!(&args[11..], expected);
+        }
+        for invalid in [
+            "push",
+            "tag",
+            "fetch",
+            "remote",
+            "commit",
+            "config",
+            "checkout",
+            "reset",
+            "update-ref",
+            "clone",
+            "pull",
+            "init",
+            "--help",
+        ] {
+            let error = git.run(&[invalid.into()], None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
 }
