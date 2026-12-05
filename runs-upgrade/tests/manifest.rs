@@ -24,7 +24,7 @@ fn manifest_declares_only_the_upgrade_grant() {
     assert_eq!(verb.max_runtime_secs, 3600);
     assert_eq!(
         verb.args_summary,
-        "rolling SPEC [--request | --approval ID] | status NAME"
+        "rolling SPEC [--request | --approval ID] | resume SPEC [--request | --approval ID] | status NAME"
     );
     let grants = manifest.permissions;
     assert_eq!(grants.host.level, HostLevel::Lifecycle);
