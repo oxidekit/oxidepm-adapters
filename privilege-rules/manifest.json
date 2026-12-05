@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "privilege-rules",
-  "version": "0.5.0-rc.4",
+  "version": "0.5.0",
   "kind": "service",
   "summary": "Drafts private rules for operator-selected commands.",
   "protocol": [1],

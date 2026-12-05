@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "ledger",
-  "version": "0.5.0-rc.4",
+  "version": "0.5.0",
   "kind": "service",
   "summary": "Tracks roadmap progress and decisions.",
   "description": "Maintains named roadmaps, decisions and their append-only history in the adapter state directory.",
