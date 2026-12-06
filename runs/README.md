@@ -667,3 +667,55 @@ the saved summary and the daemon confirms the consumed approval.
 `runs-exec` and `runs-campaign` are dangerous verbs because their programs can
 write within the allowed directories. Programs inherit the adapter's network
 and write limits. The adapter starts only if the sandbox can enforce both.
+
+## Proof in containers
+
+With OxidePM core checked out next to this repository, run from the adapters
+checkout on a Linux x86_64 machine with Docker. Use private directories on
+your build disk.
+
+```sh
+runs/tests/container/run.sh /mnt/build-2/oxidepm/home/runs-proof /mnt/build-2/oxidepm/target/runs-proof
+```
+
+Each run prints its results directory and one `PASS`, `FAIL` or `SKIP` line
+per scenario. An aarch64 run uses a cross-compiled build and needs Docker
+Buildx and registered QEMU emulation. The containers use a private daemon
+home, have no Docker socket or external network, and use fixture programs.
+The script imports seven adapters from its test bundle. The smoke matrix
+is a library. Cargo compiles its test harnesses and the same container
+runs them with the fake backend.
+
+The results directory contains `proof-levels.json`, a Markdown copy of
+the proof table, and a version 1 Runs summary for each container that
+reported results. Sandbox capability details are included. `SKIP` with
+a no-enforcement reason means the sandbox denial check could not run.
+A failing scenario ends that container's suite. A group with no passing
+scenario is listed as `not proven` by the container run.
+
+The x86_64 run below used Landlock and seccomp. The cross-compiled aarch64
+run stopped at adapter enablement when the sandbox launcher could not
+start under QEMU. The remote docs-publish and device verbs have fixture
+integration tests in the workspace.
+
+| Group | x86_64 | aarch64 | Still open |
+| --- | --- | --- | --- |
+| Adapter import and enable | container-tested | not proven | — |
+| Runs records, execution and judge | container-tested | not proven | — |
+| Campaign | container-tested | not proven | — |
+| Soak | container-tested | not proven | — |
+| Flaky tests | container-tested | not proven | — |
+| Timing | container-tested | not proven | — |
+| Runs proof | container-tested | not proven | — |
+| Fresh clone | container-tested | not proven | — |
+| Release preflight | container-tested | not proven | — |
+| Remote deploy | container-tested | not proven | owner-seen (real deploy host) |
+| Remote docs publish | not proven | not proven | owner-seen (real docs-publish host) |
+| Remote device | not proven | not proven | owner-seen (real Batocera device) |
+| Rolling upgrade | container-tested | not proven | owner-seen (real service) |
+| Deploy and diff aliases | container-tested | not proven | — |
+| Unreal command and runtime | container-tested | not proven | owner-seen (real Unreal engine) |
+| Unreal package | container-tested | not proven | owner-seen (real Unreal engine and package) |
+| Unreal fixture | container-tested | not proven | owner-seen (real Unreal engine) |
+| Smoke matrix library | container-tested | not proven | owner-seen (real container engine backend) |
+| Sandbox denials | container-tested | not proven | — |
