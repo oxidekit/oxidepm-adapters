@@ -20,15 +20,17 @@ impl Service for Adapter {
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
         let result = if call.verb == "secrets" {
-            self.secrets.invoke(&self.host, &call).await
+            self.secrets.invoke(&self.host, &call, &out).await
         } else {
             Err(Error::InvalidCommand)
         };
         match result {
             Ok(value) => {
                 out.stdout(format!("{value}\n"));
+                // An approved command that failed or timed out fails the verb too.
+                let failed = value.get("exit_code").is_some_and(|code| *code != 0);
                 InvokeResult {
-                    exit_code: 0,
+                    exit_code: i32::from(failed),
                     result: Some(value),
                 }
             }

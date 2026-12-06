@@ -56,6 +56,14 @@ impl State {
         })
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn uid(&self) -> u32 {
+        self.uid
+    }
+
     pub(crate) fn write_private(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
         oxidepm_adapter_kit::state::StateDir::open(&self.path)
             .and_then(|state| state.write_private(name, bytes))

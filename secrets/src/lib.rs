@@ -5,6 +5,7 @@ mod approve;
 mod consume;
 mod decide;
 mod envfile;
+mod exec;
 mod policy;
 mod request;
 mod state;
@@ -17,7 +18,7 @@ use oxidepm_adapter_kit::actor::{require_human, require_live};
 use oxidepm_adapter_kit::approval::{ApprovalClient, ApprovalError};
 use oxidepm_adapter_kit::audit::audit_note;
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams};
-use oxidepm_adapter_sdk::Host;
+use oxidepm_adapter_sdk::{Host, Output};
 use oxidepm_core::approval::{valid_id, ApprovalState};
 use tokio::sync::Mutex;
 
@@ -51,6 +52,10 @@ pub enum Error {
     PolicyChanged,
     AppUnavailable,
     ClaimInProgress,
+    ExecRefused,
+    Backend(BackendError),
+    RunDirectory,
+    StartFailed,
 }
 
 impl Error {
@@ -74,6 +79,10 @@ impl Error {
             Self::PolicyChanged => "policy_changed",
             Self::AppUnavailable => "app_unavailable",
             Self::ClaimInProgress => "claim_in_progress",
+            Self::ExecRefused => "exec_refused",
+            Self::Backend(error) => error.code(),
+            Self::RunDirectory => "run_directory",
+            Self::StartFailed => "start_failed",
         }
     }
 
@@ -109,6 +118,12 @@ impl fmt::Display for Error {
             Self::PolicyChanged => "The policy changed since the request.",
             Self::AppUnavailable => "The app identity could not be checked.",
             Self::ClaimInProgress => "An earlier claim in this request is still being resolved.",
+            Self::ExecRefused => {
+                "The policy command must be an executable file at its resolved absolute path that only root or this user can change."
+            }
+            Self::Backend(error) => return error.fmt(out),
+            Self::RunDirectory => "The private run directory is unavailable.",
+            Self::StartFailed => "The approved command could not be started. The approval was used.",
         })
     }
 }
@@ -160,7 +175,13 @@ impl SecretsService {
         })
     }
 
-    pub async fn invoke(&self, host: &Host, call: &InvokeParams) -> Result<Value, Error> {
+    /// Run a live or approval command. Output of an approved command goes to `out`.
+    pub async fn invoke(
+        &self,
+        host: &Host,
+        call: &InvokeParams,
+        out: &Output,
+    ) -> Result<Value, Error> {
         require_human(&call.actor).map_err(|_| Error::HumanRequired)?;
         let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
         match args.as_slice() {
@@ -187,7 +208,7 @@ impl SecretsService {
         match args.as_slice() {
             ["status"] => flow.status(&uses).await,
             ["request", name, options @ ..] => flow.request(&mut uses, name, options).await,
-            ["use", id] => flow.consume_once(&mut uses, id).await,
+            ["use", id] => flow.consume_once(&mut uses, id, out).await,
             ["cancel", id] => flow.cancel(&mut uses, id).await,
             _ => Err(Error::InvalidCommand),
         }
@@ -226,14 +247,19 @@ fn audit_id(id: &str) -> &str {
 mod tests {
     use oxidepm_adapter_kit::manifest_check::{assert_guarded_manifest, Allowances};
     use oxidepm_adapter_proto::manifest::{Manifest, VerbMode, VerbTier};
-    use oxidepm_adapter_proto::permissions::{HostScope, NetworkMode, SpawnMode};
+    use oxidepm_adapter_proto::permissions::{Enforce, HostScope, NetworkMode, SpawnMode};
 
     #[test]
     fn complete_command_policy_matches_manifest() {
         let manifest = Manifest::parse(include_bytes!("../manifest.json")).unwrap();
+        // The policy names the program an approved run starts, so spawning cannot be limited
+        // to a fixed list and the sandbox cannot report it as enforced.
         assert_guarded_manifest(
             concat!(env!("CARGO_MANIFEST_DIR"), "/manifest.json"),
-            Allowances::default(),
+            Allowances {
+                required_enforcement: &[Enforce::FsRead, Enforce::FsWrite, Enforce::Network],
+                ..Allowances::default()
+            },
         );
         let [verb] = manifest.provides.verbs.as_slice() else {
             panic!("expected one verb")
@@ -249,7 +275,10 @@ mod tests {
         assert_eq!(permissions.fs.read, ["$STATE"]);
         assert_eq!(permissions.fs.write, ["$STATE"]);
         assert_eq!(permissions.network.mode, NetworkMode::None);
-        assert_eq!(permissions.spawn.mode, SpawnMode::None);
+        assert_eq!(permissions.spawn.mode, SpawnMode::Any);
+        assert!(permissions.spawn.names.is_empty());
+        assert!(permissions.env_pass.is_empty());
+        assert!(manifest.description.contains("ANY program"));
         assert!(permissions.events.is_empty());
         assert!(permissions.connect_env_socket.is_empty());
     }

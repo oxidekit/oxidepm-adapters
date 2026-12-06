@@ -76,7 +76,7 @@ impl<'a> Policy<'a> {
             || !document
                 .secret
                 .iter()
-                .all(|(name, entry)| valid_name(name) && entry.valid())
+                .all(|(name, entry)| valid_name(name) && entry.valid() && entry.allowed_exec(state))
         {
             return Err(Error::InvalidPolicy);
         }
@@ -151,6 +151,13 @@ pub(crate) fn valid_name(name: &str) -> bool {
 }
 
 impl Entry {
+    fn allowed_exec(&self, state: &State) -> bool {
+        self.exec
+            .as_ref()
+            .and_then(|argv| argv.first())
+            .is_none_or(|program| crate::exec::allowed_in_policy(state, program))
+    }
+
     fn valid(&self) -> bool {
         let mut selectors = BTreeSet::new();
         !matches!(self.purpose.trim(), "" | "*")

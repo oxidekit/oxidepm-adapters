@@ -2,76 +2,45 @@ mod support;
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use oxidepm_adapter_kit::{scrub::digest_hex, state::StateDir};
-use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env, Run};
+use oxidepm_adapter_kit::scrub::digest_hex;
+use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env};
 use serde_json::{json, Value};
-use support::{assert_confined, enable, import};
+use support::{
+    approval, approve, enable, invoke, program, refused, result, uses, write_policy, write_private,
+    NAME,
+};
 
-const NAME: &str = "secrets";
 const PURPOSE: &str = "Read fixture metadata";
 const POLICY: &str = r#"
 [secret.Build]
 backend = "envfile"
-key = "/fixture/values.env#TOKEN"
+key = "STATE/values.env#TOKEN"
 purpose = "Read fixture metadata"
 apps = ["build-job"]
-exec = ["/opt/fixture", "fixture-argv-marker"]
+exec = ["TRUE", "fixture-argv-marker"]
 ttl_secs = 90
 max_uses = 2
 "#;
 
+/// The policy for this daemon: the value file in its state directory and a standard program
+/// that ignores its input.
+fn policy(env: &Env) -> String {
+    POLICY
+        .replace("STATE", env.adapter_state_dir(NAME).to_str().unwrap())
+        .replace("TRUE", &program("true"))
+}
+
 fn setup() -> Option<Env> {
-    let adapter = Adapter::new(
-        env!("CARGO_MANIFEST_DIR"),
-        env!("CARGO_BIN_EXE_oxidepm-secrets"),
-    );
-    let (env, fingerprint) = import(&adapter);
-    let enabled = enable(&env, NAME, &fingerprint);
-    if !env.rpc(json!({"type": "daemon_status"}))["sandbox"]["landlock_unix_connect"]
-        .as_bool()
-        .unwrap()
-    {
-        assert_ne!(enabled.code, 0, "{}", enabled.all());
-        assert!(
-            enabled
-                .all()
-                .contains("requires the sandbox to enforce network"),
-            "{}",
-            enabled.all()
-        );
-        assert_eq!(support::info(&env, NAME)["enabled"], false);
-        return None;
-    }
-    assert_eq!(enabled.code, 0, "{}", enabled.all());
-    assert_confined(&env, NAME);
-    write_policy(&env, POLICY);
+    let env = support::service()?;
+    write_private(&env, "values.env", b"TOKEN=fixture-sample-value\n");
+    write_policy(&env, &policy(&env));
     Some(env)
-}
-
-fn write_policy(env: &Env, policy: &str) {
-    StateDir::open(env.adapter_state_dir(NAME))
-        .unwrap()
-        .write_private("policy.toml", policy.as_bytes())
-        .unwrap();
-}
-
-fn invoke(env: &Env, args: &[&str]) -> Run {
-    let mut command = vec!["--json", NAME];
-    command.extend_from_slice(args);
-    env.cli_raw(&command)
-}
-
-fn result(run: Run) -> Value {
-    assert_eq!(run.code, 0, "{}", run.all());
-    serde_json::from_str::<Value>(&run.stdout).unwrap()["result"].clone()
 }
 
 #[test]
@@ -91,8 +60,9 @@ fn request_creates_one_approval_bound_to_the_digest() {
     ));
     let id = request["requests"][0]["id"].as_str().unwrap();
     let approval = approval(&env, id);
-    let policy = digest_hex(POLICY.as_bytes());
-    let exec = digest_hex(br#"["/opt/fixture","fixture-argv-marker"]"#);
+    let policy = digest_hex(policy(&env).as_bytes());
+    let exec =
+        digest_hex(&serde_json::to_vec(&[program("true"), "fixture-argv-marker".into()]).unwrap());
     let bound = digest_hex(format!("secrets.use|Build|run|{PURPOSE}|{policy}|{exec}").as_bytes());
     assert_eq!(approval["subject_sha256"], bound);
     assert_eq!(
@@ -134,10 +104,6 @@ fn id(env: &Env, extra: &[&str]) -> String {
         .into()
 }
 
-fn approval(env: &Env, id: &str) -> Value {
-    env.rpc(json!({"type": "approval.show", "id": id}))["approval"].clone()
-}
-
 fn inbox(env: &Env) -> Vec<Value> {
     env.rpc(json!({"type": "approval.list"}))["approvals"]
         .as_array()
@@ -150,64 +116,6 @@ fn status(env: &Env) -> Vec<Value> {
         .as_array()
         .unwrap()
         .clone()
-}
-
-fn uses(env: &Env) -> Value {
-    serde_json::from_slice(&fs::read(env.adapter_state_dir(NAME).join("uses.json")).unwrap())
-        .unwrap()
-}
-
-fn refused(run: Run, code: &str) {
-    assert_ne!(run.code, 0, "{}", run.all());
-    let value: Value = serde_json::from_str(&run.stdout).unwrap();
-    assert_eq!(value["result"]["code"], code, "{}", run.all());
-}
-
-fn approve(env: &Env, id: &str) {
-    let (mut master_fd, mut slave_fd) = (-1, -1);
-    // SAFETY: both output pointers refer to initialized integers.
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        },
-        0
-    );
-    // SAFETY: openpty returned two owned descriptors.
-    let (mut master, slave) =
-        unsafe { (File::from_raw_fd(master_fd), File::from_raw_fd(slave_fd)) };
-    let mut command = Command::new(&core_bins().cli);
-    command
-        .args(["approvals", "approve", id])
-        .env("HOME", &env.home)
-        .env("OXIDEPM_HOME", &env.home)
-        .env_remove("OXIDEPM_ACTOR")
-        .current_dir(env.project())
-        .stdin(Stdio::from(slave.try_clone().unwrap()))
-        .stdout(Stdio::from(slave))
-        .stderr(Stdio::piped());
-    // SAFETY: setsid and ioctl run in the child before exec on its configured stdin.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let child = command.spawn().unwrap();
-    master.write_all(b"approve\n").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 #[test]
@@ -255,10 +163,16 @@ fn approved_request_is_consumed_once_and_counted() {
     let id = id(&env, &[]);
     approve(&env, &id);
     assert_eq!(status(&env)[0]["state"], "approved");
-    let used = result(invoke(&env, &["use", &id]));
+    let mut used = result(invoke(&env, &["use", &id]));
+    assert!(used["duration_ms"].is_u64(), "{used}");
+    used.as_object_mut().unwrap().remove("duration_ms");
     assert_eq!(
         used,
-        json!({"id": id, "name": "Build", "target": "run", "state": "consumed", "use": 1, "total": 1})
+        json!({
+            "id": id, "name": "Build", "target": "run", "state": "consumed", "use": 1, "total": 1,
+            "exit_code": 0, "signal": null, "timed_out": false, "output_bytes": 0,
+            "truncated": false,
+        })
     );
     assert_eq!(approval(&env, &id)["state"], "consumed");
     assert!(status(&env).is_empty());
@@ -304,7 +218,10 @@ fn policy_edit_voids_pending_approvals() {
     let pending = id(&env, &[]);
     let approved = id(&env, &[]);
     approve(&env, &approved);
-    write_policy(&env, &POLICY.replace("ttl_secs = 90", "ttl_secs = 80"));
+    write_policy(
+        &env,
+        &policy(&env).replace("ttl_secs = 90", "ttl_secs = 80"),
+    );
     for id in [&pending, &approved] {
         let run = invoke(&env, &["use", id]);
         assert!(run.all().contains("policy changed since the request"));
@@ -313,7 +230,7 @@ fn policy_edit_voids_pending_approvals() {
     assert_eq!(approval(&env, &pending)["state"], "cancelled");
     assert_eq!(approval(&env, &approved)["state"], "approved");
     assert!(status(&env).is_empty());
-    write_policy(&env, POLICY);
+    write_policy(&env, &policy(&env));
     refused(invoke(&env, &["use", &approved]), "unknown_grant");
 }
 
@@ -379,16 +296,7 @@ fn pending_requests_survive_adapter_and_daemon_restart() {
 #[test]
 fn audit_and_status_never_contain_values_argv_or_purpose_text() {
     let Some(env) = setup() else { return };
-    let state_dir = env.adapter_state_dir(NAME);
-    let source = state_dir.join("fixture.env");
-    StateDir::open(&state_dir)
-        .unwrap()
-        .write_private("fixture.env", b"TOKEN=fixture-value-marker\n")
-        .unwrap();
-    write_policy(
-        &env,
-        &POLICY.replace("/fixture/values.env", source.to_str().unwrap()),
-    );
+    write_private(&env, "values.env", b"TOKEN=fixture-value-marker\n");
     refused(
         invoke(
             &env,
@@ -604,7 +512,7 @@ fn dry_runs_leave_requests_and_approvals_unchanged() {
 #[test]
 fn app_request_binds_the_registered_app_id_and_exact_tags() {
     let Some(env) = setup() else { return };
-    let policy = POLICY.replace("apps = [\"build-job\"]", "apps = [\"@Build\"]");
+    let policy = policy(&env).replace("apps = [\"build-job\"]", "apps = [\"@Build\"]");
     write_policy(&env, &policy);
     let args = [
         "request",
@@ -652,10 +560,7 @@ fn an_interrupted_claim_is_accounted_for_once_after_restart() {
 
     // Restore the durable intent that would remain if the adapter had exited
     // between the daemon's consume and the local accounting write.
-    StateDir::open(env.adapter_state_dir(NAME))
-        .unwrap()
-        .write_private("uses.json", &serde_json::to_vec(&intent).unwrap())
-        .unwrap();
+    write_private(&env, "uses.json", &serde_json::to_vec(&intent).unwrap());
     let _restarted = restart(&env);
     assert!(status(&env).is_empty());
     refused(invoke(&env, &["use", &id]), "unknown_grant");
