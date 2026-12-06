@@ -304,7 +304,7 @@ run_arch() {
             rc=1
         fi
     else
-        printf 'FAIL %s/judge: x86_64 host judge binaries unavailable\n' "$arch"
+        printf 'FAIL %s/verdict: x86_64 host judge binaries unavailable\n' "$arch"
         rc=1
     fi
     return "$rc"

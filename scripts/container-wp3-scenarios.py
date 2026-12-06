@@ -1485,7 +1485,7 @@ def host_judge(work_arch_dir, rules_path, adapters_dir, arch, *flags):
     allow_unenforced = "--allow-unenforced" in flags
     result_file = work_dir / "wp3-result.json"
     if not result_file.is_file():
-        print(f"FAIL {arch}/judge: missing wp3-result.json")
+        print(f"FAIL {arch}/verdict: missing wp3-result.json")
         return 1
     rules_dst = work_dir / "wp3-judge.toml"
     write_file(rules_dst, rules_src.read_bytes(), mode=0o600)
@@ -1501,21 +1501,21 @@ def host_judge(work_arch_dir, rules_path, adapters_dir, arch, *flags):
             )
         except Exception as err:
             first = str(err).splitlines()[0] if str(err) else type(err).__name__
-            print(f"FAIL {arch}/judge: {first}")
+            print(f"FAIL {arch}/verdict: {first}")
             return 1
 
     if payload is None or "result" not in payload:
         first = stderr.strip().splitlines()[0] if stderr.strip() else f"exit {rc}"
-        print(f"FAIL {arch}/judge: {first}")
+        print(f"FAIL {arch}/verdict: {first}")
         return 1
     verdict_doc = payload["result"]
     write_file(work_dir / "judge-result.json", json.dumps(verdict_doc, indent=2) + "\n", mode=0o600)
     verdict = verdict_doc.get("verdict")
     if rc == 0 and verdict == "pass":
-        print(f"PASS {arch}/judge")
+        print(f"PASS {arch}/verdict")
         return 0
     codes = ",".join(r.get("code", "unknown") for r in verdict_doc.get("reasons", [])) or f"exit={rc}"
-    print(f"FAIL {arch}/judge: verdict={verdict} reasons={codes}")
+    print(f"FAIL {arch}/verdict: verdict={verdict} reasons={codes}")
     return 1
 
 
