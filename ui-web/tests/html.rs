@@ -32,11 +32,13 @@ fn asset_path(file: &str) -> PathBuf {
         .join(file)
 }
 
-fn sources() -> impl Iterator<Item = (&'static str, String)> {
-    ASSETS.into_iter().map(|(_, file, _)| {
-        let source = std::fs::read_to_string(asset_path(file))
-            .unwrap_or_else(|error| panic!("could not read {file}: {error}"));
-        (file, source)
+fn sources() -> impl Iterator<Item = (String, String)> {
+    std::fs::read_dir(asset_path("")).unwrap().map(|entry| {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let source = std::fs::read_to_string(entry.path())
+            .unwrap_or_else(|error| panic!("could not read {name}: {error}"));
+        (name, source)
     })
 }
 
@@ -125,10 +127,14 @@ fn assets_have_the_right_types_and_are_not_cached() {
         assert_eq!(reply.status, 200, "{path}");
         assert_eq!(reply.header("content-type"), Some(content_type), "{path}");
         assert_eq!(reply.header("cache-control"), Some("no-store"), "{path}");
-        assert_eq!(
-            reply.body,
-            std::fs::read_to_string(asset_path(file)).unwrap()
-        );
+        let source = std::fs::read_to_string(asset_path(file)).unwrap();
+        let expected = if file == "app.js" {
+            let models = std::fs::read_to_string(asset_path("source-panels.js")).unwrap();
+            format!("{models}\n{source}")
+        } else {
+            source
+        };
+        assert_eq!(reply.body, expected);
     }
 }
 

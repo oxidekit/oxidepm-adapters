@@ -463,10 +463,62 @@ fn the_dashboard_shows_live_lanes_and_records_one_confirmed_answer() {
     tools.wait_for("document.body.innerText.includes('Lane not found.')");
     tools.eval("document.getElementById('back-to-lanes').click()");
 
-    let shots = std::env::var_os("OXIDEPM_BROWSER_SHOTS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env.dir.path().join("shots"));
-    fs::create_dir_all(&shots).unwrap();
+    let shots = std::env::var_os("OXIDEPM_BROWSER_SHOTS_DIR").map(PathBuf::from);
+    if let Some(shots) = &shots {
+        fs::create_dir_all(shots).unwrap();
+    }
+    for (tab, message) in [
+        ("roadmap", "No roadmap data."),
+        (
+            "presence",
+            "No presence data. A presence source is not configured.",
+        ),
+    ] {
+        tools.eval(&format!("document.getElementById('tab-{tab}').click()"));
+        tools.wait_for(&format!(
+            "document.querySelector('#{tab}').innerText.includes({})",
+            json!(message)
+        ));
+    }
+    write_source(&env, "roadmap-release.json", "{}");
+    tools.eval("document.getElementById('tab-roadmap').click()");
+    tools.wait_for(
+        "document.querySelector('#roadmap').innerText.includes('Roadmap data is unavailable.')",
+    );
+    write_source(
+        &env,
+        "presence.json",
+        include_str!("fixtures/presence.json"),
+    );
+    tools.eval("document.getElementById('tab-presence').click()");
+    tools.wait_for("document.querySelector('#presence').innerText.includes('compile-worker')");
+    write_source(
+        &env,
+        "roadmap-release.json",
+        include_str!("../../ledger/tests/golden/export-json.json"),
+    );
+    for (tab, texts) in [
+        (
+            "roadmap",
+            [
+                "Publish the packages",
+                "redrawn: 71% to 43%: The scope was redrawn",
+                "refs:release-1.0",
+            ],
+        ),
+        ("presence", ["build-host", "compile-worker", "Stuck"]),
+    ] {
+        tools.eval(&format!("document.getElementById('tab-{tab}').click()"));
+        tools.wait_for(&format!(
+            "{}.every(text => document.querySelector('#{tab}').innerText.includes(text))",
+            json!(texts)
+        ));
+        assert_eq!(
+            tools.eval("innerWidth === 390 && document.documentElement.scrollWidth <= innerWidth"),
+            true,
+            "{tab} overflows"
+        );
+    }
     for (tab, ready) in [
         ("lanes", "document.body.innerText.includes('browser-three')"),
         ("machine", "document.body.innerText.includes('load_1m')"),
@@ -488,7 +540,9 @@ fn the_dashboard_shows_live_lanes_and_records_one_confirmed_answer() {
                     "{tab} overflows"
                 );
             }
-            tools.screenshot(&shots.join(format!("{tab}-{width}x800.png")));
+            if let Some(shots) = &shots {
+                tools.screenshot(&shots.join(format!("{tab}-{width}x800.png")));
+            }
         }
     }
 

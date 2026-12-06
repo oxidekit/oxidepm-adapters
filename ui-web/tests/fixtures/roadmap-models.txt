@@ -1,0 +1,10 @@
+release · 56% · Road version 2
+redrawn: 71% to 43%: The scope was redrawn
+Build
+Publish the packages | ●●●○○○○○○○ | running | Packages for both architectures | commit refs:release-1.0, gate, decision 12, manifest, commit | 2/5
+Update the release notes | ●●●●●●●●●● | done
+Verify
+Check the release | ○○○○○○○○○○ | open | Stale
+build-host | 700s | Stale
+compile-worker | build-pane | local-model | ab***-*** | 60s | 62% | working | 15s | Stuck
+queue-worker | waiting
