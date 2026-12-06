@@ -198,3 +198,94 @@ fn sentinel_keeps_the_previous_timestamp_when_all_polls_fail() {
     assert_eq!(metadata.modified().unwrap(), previous.modified().unwrap());
     assert_eq!(fs::read_to_string(path).unwrap(), "[]");
 }
+
+const ROADMAP_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/feeders/feed-roadmap.sh");
+
+fn roadmap_fixture(outcomes: &str) -> Fixture {
+    let fixture = Fixture::new(outcomes);
+    let path = fixture.root.path().join("oxidepm");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+[ "$1 $2 $3 $4 $5 $6" = "--json ledger export release --format json" ] || exit 2
+case "$#:$7:$8" in
+    6::) cursor=first ;;
+    8:--after:alpha) cursor=alpha ;;
+    *) exit 2 ;;
+esac
+echo "$cursor" >> "$FIXTURE/calls"
+n=$(wc -l < "$FIXTURE/calls")
+case $(sed -n "${n}p" "$FIXTURE/outcomes") in
+    first)
+        echo '{"exit_code":0,"result":{"schema_version":1,"name":"release","generated_at":1000,"road_version":2,"percent":30,"finished_rows":0,"road_jump":null,"rows":[{"id":"alpha"}],"next_after":"alpha"}}'
+        ;;
+    last)
+        echo '{"exit_code":0,"result":{"schema_version":1,"name":"release","generated_at":1001,"road_version":2,"percent":30,"finished_rows":0,"road_jump":null,"rows":[{"id":"beta"}],"next_after":null}}'
+        ;;
+    repeat)
+        echo '{"exit_code":0,"result":{"schema_version":1,"name":"release","generated_at":1001,"road_version":2,"percent":30,"finished_rows":0,"road_jump":null,"rows":[{"id":"alpha"}],"next_after":"alpha"}}'
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fixture
+}
+
+fn roadmap_file(fixture: &Fixture) -> PathBuf {
+    fixture.machine().with_file_name("roadmap-release.json")
+}
+
+#[test]
+fn roadmap_merges_pages_before_publishing() {
+    let fixture = roadmap_fixture("first\nlast\nfirst\nrepeat\nfail\nfail\n");
+    let path = roadmap_file(&fixture);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "previous export").unwrap();
+    let mut previous = File::open(&path).unwrap();
+    fixture.run_script(ROADMAP_SCRIPT, &["release", "7"]);
+    assert_eq!(
+        fixture.count("calls"),
+        "first\nalpha\nfirst\nalpha\nfirst\nfirst\n"
+    );
+    assert_eq!(fixture.count("sleeps"), "7\n7\n7\n");
+    let metadata = fs::metadata(&path).unwrap();
+    assert_eq!(metadata.mode() & 0o777, 0o600);
+    assert_ne!(metadata.ino(), previous.metadata().unwrap().ino());
+    let mut old = String::new();
+    previous.read_to_string(&mut old).unwrap();
+    assert_eq!(old, "previous export");
+    let data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(data["rows"], json!([{"id":"alpha"},{"id":"beta"}]));
+    assert_eq!(data["generated_at"], 1000);
+    assert!(data["next_after"].is_null());
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn roadmap_keeps_the_previous_file_when_the_later_page_fails() {
+    let fixture = roadmap_fixture("first\nfail\nfirst\nfail\nfirst\nfail\n");
+    let path = roadmap_file(&fixture);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "previous export").unwrap();
+    let old = File::open(&path).unwrap();
+    old.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+
+    let output = fixture.run_script(ROADMAP_SCRIPT, &["release"]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("after three attempts"));
+    assert_eq!(
+        fixture.count("calls"),
+        "first\nalpha\nfirst\nalpha\nfirst\nalpha\n"
+    );
+    assert_eq!(fixture.count("sleeps"), "60\n60\n");
+    let metadata = fs::metadata(&path).unwrap();
+    assert_eq!(metadata.ino(), old.metadata().unwrap().ino());
+    assert_eq!(
+        metadata.modified().unwrap(),
+        old.metadata().unwrap().modified().unwrap()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "previous export");
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+}

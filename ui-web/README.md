@@ -150,7 +150,7 @@ the holds list is empty and valid file data is still served.
 ## Sources and staleness
 
 Write sources under `$OXIDEPM_HOME/adapters/state/ui-web/sources/`, using
-`~/.oxidepm` when `OXIDEPM_HOME` is unset. The reader uses fixed filenames.
+`~/.oxidepm` when `OXIDEPM_HOME` is unset. The reader uses fixed filenames and the roadmap filename pattern below.
 
 | Config table | Filename |
 | --- | --- |
@@ -158,9 +158,11 @@ Write sources under `$OXIDEPM_HOME/adapters/state/ui-web/sources/`, using
 | `sources.agents` | `agents.json` |
 | `sources.items` | `items.json` |
 | `sources.questions` | `questions.jsonl` |
+| `sources.roadmap` | `roadmap-NAME.json` |
+| `sources.presence` | `presence.json` |
 
-In `config.toml`, each source defaults to a 120-second freshness limit and
-accepts 10 to 86400 seconds. For example, configure the machine source as
+In `config.toml`, the source freshness limit defaults to 120 seconds
+(600 for presence) and accepts 10 to 86400 seconds. For example, configure the machine source as
 follows.
 
 ```toml
@@ -170,12 +172,67 @@ stale_after_secs = 60
 
 An available source has `status` set to `ok`. When the file is older than its
 limit, `stale_since` is the file's modification time in RFC 3339. It is null
-for fresh or unavailable files. Source errors are reported in the JSON
-response with HTTP 200.
+for fresh files. Source errors are reported in the JSON response with HTTP 200.
 
 Keep credentials out of source values. The
 [view API reference](docs/VIEW-API.md#source-files) lists file permissions,
 size limits, and writer contracts.
+
+## Roadmap and presence panels
+
+The panels read reports from
+`<OXIDEPM_HOME>/adapters/state/ui-web/sources/`. The web adapter reads
+these files and does not write to them. The existing web access key
+protects all three endpoints.
+
+Each `roadmap-NAME.json` contains the complete [public ledger export][export-schema]
+for that name, with `next_after` set to null. Keep up to eight ledgers in
+the directory. Each file may be up to 192 KiB. The Roadmap tab displays
+public progress, evidence and live readings. `GET /api/roadmap` lists
+the names and percentages. `GET /api/roadmap/NAME` serves one export.
+The `[sources.roadmap]` threshold applies to each file's modification
+time.
+
+Run the roadmap feeder as the OxidePM user with an enabled Ledger
+adapter, `oxidepm` and `jq` on `PATH`. For example, from the `ui-web`
+directory, start it as a managed app with a 60-second interval.
+
+```sh
+oxidepm start feeders/feed-roadmap.sh --name view-feed-roadmap -- release 60
+```
+
+The feeder follows the export cursors and publishes a mode-0600 file by
+atomic rename after all pages arrive. After three consecutive failures
+it exits with status 1 and leaves the last published file to go stale.
+Use the same OxidePM home for the feeder and daemon. See the
+[ledger timer example][export-timer] for running a publisher from a user
+service. Use the paginating feeder for ledgers with more than one export page.
+
+Fleet is the intended producer of [`presence.json`][presence-schema].
+The document has `schema: 1`, `generated_at` in Unix milliseconds and up
+to 16 `hosts`. Each host has a `host` label, an `updated_at` timestamp
+and up to 32 `agents`. An agent reports its label, `state` and `stuck`
+flag. It can include terminal and model labels, an account mask such as
+`ab***-***`, an identity-check timestamp, a meter percentage and a
+last-output timestamp. Labels use ASCII letters, digits and `._:-`.
+Account masks contain up to 24 characters, with at most four consecutive
+letters or digits and no `@`. Store the file with mode 0600. Presence is
+displayed as reported.
+
+`GET /api/presence` includes each host's age and stale flag, and each
+agent's identity-check age when available. The server uses its own
+clock. A host becomes stale when its age exceeds the document's optional
+`stale_after_secs` (30 to 86400). When absent, the host limit comes from
+`[sources.presence]`, which defaults to 600 seconds. The report file's
+`stale_since` uses the configured file limit and its modification time.
+
+A missing report returns `{"status":"unavailable"}`. A rejected report
+uses the reason `bad_shape`. When other ledgers are available, the index
+lists a rejected ledger with its name and unavailable status.
+
+[export-schema]: ../ledger/schemas/ledger-export.schema.json
+[export-timer]: ../ledger/examples/export-timer.md
+[presence-schema]: schemas/presence.schema.json
 
 ## Feeders
 
