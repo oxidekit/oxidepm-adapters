@@ -105,7 +105,7 @@ oxidepm runs-campaign start soak.toml --budget 1000
 ```text
 paused
 campaign nightly paused
-smoke passed 3s - (pgid 6413)
+smoke passed 3s - (pgid 6451)
 soak pending 0s -
 Processes in a new session are not ended by the campaign. Check `oxidepm reap --all --list`.
 spent 3s and 1 units
@@ -123,13 +123,13 @@ oxidepm runs-campaign step nightly --budget 1000
 ```text
 PASS
 campaign nightly passed
-smoke passed 3s - (pgid 6413)
-soak passed 6s - (pgid 6453)
+smoke passed 3s - (pgid 6451)
+soak passed 6s - (pgid 6491)
 Processes in a new session are not ended by the campaign. Check `oxidepm reap --all --list`.
 spent 9s and 2 units
-summary runs/summaries/r1a249c5ebe0-19310001.json
-sha256 0cb5fa92783a106d750020fd6d9b4fd7de5fdcbe3aae5c1759ee720245c2d8c1
-{"kind":"gate","ref":"runs/summaries/r1a249c5ebe0-19310001.json","checksum":"0cb5fa92783a106d750020fd6d9b4fd7de5fdcbe3aae5c1759ee720245c2d8c1"}
+summary runs/summaries/r1a249c7d259-19570001.json
+sha256 e8ee9730a65d99ef3add98b584eca12b7b37bf5d1c9bc36f042300abe6467ccc
+{"kind":"gate","ref":"runs/summaries/r1a249c7d259-19570001.json","checksum":"e8ee9730a65d99ef3add98b584eca12b7b37bf5d1c9bc36f042300abe6467ccc"}
 ```
 
 `report` shows the verdict, each row's seconds and failure code, the units
@@ -145,12 +145,12 @@ oxidepm runs-campaign report nightly
 ```text
 PASS
 campaign nightly passed
-smoke passed 3s - (pgid 6413)
-soak passed 6s - (pgid 6453)
+smoke passed 3s - (pgid 6451)
+soak passed 6s - (pgid 6491)
 Processes in a new session are not ended by the campaign. Check `oxidepm reap --all --list`.
 spent 9s and 2 units
-summary runs/summaries/r1a249c5ebe0-19310001.json
-sha256 0cb5fa92783a106d750020fd6d9b4fd7de5fdcbe3aae5c1759ee720245c2d8c1
+summary runs/summaries/r1a249c7d259-19570001.json
+sha256 e8ee9730a65d99ef3add98b584eca12b7b37bf5d1c9bc36f042300abe6467ccc
 ```
 
 A campaign that covered only some of its declared areas, for example with
@@ -242,8 +242,8 @@ oxidepm runs-soak show nightly-soak
 ```
 
 ```text
-{"seq":2,"t_ms":1796534043590,"rss_bytes":1441792,"fds":null,"disk_bytes":null,"probe_ms":20,"gone":false}
-{"seq":3,"t_ms":1796534044590,"rss_bytes":1441792,"fds":null,"disk_bytes":null,"probe_ms":20,"gone":false}
+{"seq":2,"t_ms":1796534168133,"rss_bytes":1445888,"fds":null,"disk_bytes":null,"probe_ms":20,"gone":false}
+{"seq":3,"t_ms":1796534169133,"rss_bytes":1445888,"fds":null,"disk_bytes":null,"probe_ms":20,"gone":false}
 no alarms
 ```
 

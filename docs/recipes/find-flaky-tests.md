@@ -132,8 +132,8 @@ oxidepm runs-flaky history unit-timing --last 5
 ```
 
 ```text
-1796533978278 20/20 fail
-1796533978768 20/20 pass
+1796534102872 20/20 fail
+1796534103351 20/20 pass
 ```
 
 The complete latest result is `flaky/unit-timing/latest-scan.json` in the private

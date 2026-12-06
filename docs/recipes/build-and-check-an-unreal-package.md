@@ -57,8 +57,8 @@ oxidepm --dry-run unreal-package build --engine /opt/engine-view --project Sampl
 
 ```text
 unreal-package: warning: The BuildCookRun skip flags have only been checked with fixtures and still need verification against a real engine.
-package pkg-1796533975516-9aed48 (dry run)
-archive: /work/unreal-package/.oxidepm/unreal/archives/20261206-051255-COMMIT8
+package pkg-1796534100102-40c15c (dry run)
+archive: /work/unreal-package/.oxidepm/unreal/archives/20261206-051500-COMMIT8
 build: ["/opt/engine-view/Engine/Build/BatchFiles/RunUAT.sh","BuildCookRun
 cook: ["/opt/engine-view/Engine/Build/BatchFiles/RunUAT.sh","BuildCookRun"
 package: ["/opt/engine-view/Engine/Build/BatchFiles/RunUAT.sh","BuildCookR
@@ -80,27 +80,27 @@ oxidepm unreal-package build --engine /opt/engine-view --project SampleGame.upro
 ```
 
 ```text
-package pkg-1796533975533-1135c5
-archive: /work/unreal-package/.oxidepm/unreal/archives/20261206-051255-d9fe011d
+package pkg-1796534100123-32201e
+archive: /work/unreal-package/.oxidepm/unreal/archives/20261206-051500-1438e115
 unreal-package: warning: The BuildCookRun skip flags have only been checked with fixtures and still need verification against a real engine.
 unreal-package: starting build
 build: done
-log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796533975553436220-4538-1.log
+log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796534100142002102-4576-1.log
 unreal-package: starting cook
 cook: done
-log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796533975583053082-4538-3.log
+log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796534100171492214-4576-3.log
 unreal-package: starting package
 package: done
-log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796533975612093769-4538-5.log
-manifest: /work/unreal-package/.oxidepm/unreal/archives/20261206-051255-d9fe011d/package-manifest.json
-{"checksum":"85c6191082cc1d41bbc78315026992ec6aee852557306f26e41f684ce11f3c06","kind":"manifest","ref":"/work/unreal-package/.oxidepm/unreal/archives/20261206-051255-d9fe011d/package-manifest.json"}
+log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796534100201575052-4576-5.log
+manifest: /work/unreal-package/.oxidepm/unreal/archives/20261206-051500-1438e115/package-manifest.json
+{"checksum":"f1549c4749e9cf7fcfef6af243bb492cc42cce54d8a604ebf2d349b54a01ea56","kind":"manifest","ref":"/work/unreal-package/.oxidepm/unreal/archives/20261206-051500-1438e115/package-manifest.json"}
 unreal-package: starting validate
 PASS archive_walk: 1 files, 0 over 64 GiB
 PASS paks: 1 package files
 PASS freshness: package mtime is at least the commit time
 PASS checksums: checksum list is ready
 PASS
-{"checksum":"3a078459d021e0668c4d65d04cb681b312f7b01905045e1f9bf487b056b9f4f2","kind":"manifest","ref":"/work/unreal-package/.oxidepm/unreal/archives/20261206-051255-d9fe011d/SHA256SUMS"}
+{"checksum":"3a078459d021e0668c4d65d04cb681b312f7b01905045e1f9bf487b056b9f4f2","kind":"manifest","ref":"/work/unreal-package/.oxidepm/unreal/archives/20261206-051500-1438e115/SHA256SUMS"}
 ```
 
 A successful package phase writes `package-manifest.json` next to the archived
@@ -133,7 +133,7 @@ PASS paks: 1 package files
 PASS freshness: package mtime is at least the commit time
 PASS checksums: checksum list is ready
 PASS
-{"checksum":"3a078459d021e0668c4d65d04cb681b312f7b01905045e1f9bf487b056b9f4f2","kind":"manifest","ref":"/work/unreal-package/.oxidepm/unreal/archives/20261206-051255-d9fe011d/SHA256SUMS"}
+{"checksum":"3a078459d021e0668c4d65d04cb681b312f7b01905045e1f9bf487b056b9f4f2","kind":"manifest","ref":"/work/unreal-package/.oxidepm/unreal/archives/20261206-051500-1438e115/SHA256SUMS"}
 ```
 
 `verify` also checks completeness. It reports `changed_file`, `missing_file`
@@ -175,20 +175,20 @@ test -z "$(git status --short)" && echo "Config restored, worktree clean"
 ```
 
 ```text
-package pkg-1796533975720-86b3e8
-archive: /work/unreal-package/.oxidepm/unreal/archives/20261206-051255-d9fe011d-sm5low
+package pkg-1796534100314-a867e2
+archive: /work/unreal-package/.oxidepm/unreal/archives/20261206-051500-1438e115-sm5low
 unreal-package: warning: The BuildCookRun skip flags have only been checked with fixtures and still need verification against a real engine.
 unreal-package: starting build
 build: done
-log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796533975763003763-4683-1.log
+log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796534100367742988-4721-1.log
 unreal-package: starting cook
 cook: done
-log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796533975793250011-4683-3.log
+log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796534100396794303-4721-3.log
 unreal-package: starting package
 package: done
-log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796533975823054430-4683-5.log
-manifest: /work/unreal-package/.oxidepm/unreal/archives/20261206-051255-d9fe011d-sm5low/package-manifest.json
-{"checksum":"5394e98556c3548575dec99d89777fae97b055673e3acd0bdc69b467a8fd596e","kind":"manifest","ref":"/work/unreal-package/.oxidepm/unreal/archives/20261206-051255-d9fe011d-sm5low/package-manifest.json"}
+log: /work/unreal-package/.oxidepm/unreal/logs/uat-1796534100425668680-4721-5.log
+manifest: /work/unreal-package/.oxidepm/unreal/archives/20261206-051500-1438e115-sm5low/package-manifest.json
+{"checksum":"625659ee014aaa1bb6e92add72f6487f159d2672fbb3dab0094af87e301dfc3c","kind":"manifest","ref":"/work/unreal-package/.oxidepm/unreal/archives/20261206-051500-1438e115-sm5low/package-manifest.json"}
 unreal-package: starting validate
 shader check: crude (file names and the first 64 KiB of shader and config files); it cannot see inside compressed shader libraries
 PASS archive_walk: 1 files, 0 over 64 GiB
@@ -197,7 +197,7 @@ PASS shader_markers: no selected markers found
 PASS freshness: package mtime is at least the commit time
 PASS checksums: checksum list is ready
 PASS
-{"checksum":"3a078459d021e0668c4d65d04cb681b312f7b01905045e1f9bf487b056b9f4f2","kind":"manifest","ref":"/work/unreal-package/.oxidepm/unreal/archives/20261206-051255-d9fe011d-sm5low/SHA256SUMS"}
+{"checksum":"3a078459d021e0668c4d65d04cb681b312f7b01905045e1f9bf487b056b9f4f2","kind":"manifest","ref":"/work/unreal-package/.oxidepm/unreal/archives/20261206-051500-1438e115-sm5low/SHA256SUMS"}
 Config restored, worktree clean
 ```
 
@@ -233,10 +233,10 @@ oxidepm unreal-package retain plan --archive-root .oxidepm/unreal/archives --kee
 ```
 
 ```text
-kept "20261206-051255-d9fe011d-sm5low" (among the newest packages)
-candidate "20261206-051255-d9fe011d": 5662 bytes, 4 files (outside the newest set, KEEP and NEEDED)
+kept "20261206-051500-1438e115-sm5low" (among the newest packages)
+candidate "20261206-051500-1438e115": 5662 bytes, 4 files (outside the newest set, KEEP and NEEDED)
 total: 1 candidate folders, 5662 bytes
-plan ret-1796533975903-0b6e5e
+plan ret-1796534100509-485fc8
 ```
 
 ```sh
@@ -246,8 +246,8 @@ oxidepm unreal-package retain request PLAN_ID
 ```
 
 ```text
-approval apr_eda72ea7722c70a2b6c91caffdf9fe1b
-oxidepm approvals approve apr_eda72ea7722c70a2b6c91caffdf9fe1b
+approval apr_899141d93669f473643f69d9917097bd
+oxidepm approvals approve apr_899141d93669f473643f69d9917097bd
 ```
 
 ```sh
@@ -257,18 +257,18 @@ oxidepm approvals approve APPROVAL_ID
 ```
 
 ```text
-Approval:    apr_eda72ea7722c70a2b6c91caffdf9fe1b
+Approval:    apr_899141d93669f473643f69d9917097bd
 State:       pending
 Requester:   adapter:unreal (via adapter)
 Kind:        unreal.retention
-Subject:     retention ret-1796533975903-0b6e5e (1 folders, 0.00 GiB)
-SHA-256:     f602b8d8f606e4f7ae46ead3e3abd37edd3ad27dc5c3623c7f4b44a87f5a25e3
+Subject:     retention ret-1796534100509-485fc8 (1 folders, 0.00 GiB)
+SHA-256:     2e2d37992cc2a18477a93a36d9422d41c1a619c1a44819755e3c395cc0de9868
 Purpose:     Delete the package archives in the retention plan
-Created:     2026-12-06T05:12:55.929594420Z
-Expires:     2026-12-06T05:22:55.929594420Z
+Created:     2026-12-06T05:15:00.534681147Z
+Expires:     2026-12-06T05:25:00.534681147Z
 
 Type 'approve' to confirm: approve
-apr_eda72ea7722c70a2b6c91caffdf9fe1b approved
+apr_899141d93669f473643f69d9917097bd approved
 ```
 
 ```sh
@@ -279,8 +279,8 @@ ls .oxidepm/unreal/archives
 ```
 
 ```text
-deleted 20261206-051255-d9fe011d: 5662 bytes, 4 files
-20261206-051255-d9fe011d-sm5low
+deleted 20261206-051500-1438e115: 5662 bytes, 4 files
+20261206-051500-1438e115-sm5low
 ```
 
 ## Compare two packages

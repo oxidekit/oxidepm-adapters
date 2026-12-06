@@ -66,9 +66,9 @@ cp "$state/$(jq -r .result.detail.summary tests-run.json)" tests.json
 ```text
 {
   "state": "passed",
-  "source_id": "770d682ee058b6a749b743c39e1952a05a520cef",
+  "source_id": "8e2b50fea79bcef31fcce8666fda0b56b01c87fc",
   "tree_hash": "d7f64f7ce484ac98fdc9a45eb0731bf0b2337228",
-  "summary": "runs/summaries/r1a249c506c9-14fb0000.json"
+  "summary": "runs/summaries/r1a249c6ed6e-15200000.json"
 }
 ```
 
@@ -116,7 +116,7 @@ cp "$state/$(jq -r .result.summary fresh-run.json)" fresh.json
 ```text
 {
   "verdict": "PASS",
-  "summary": "runs/summaries/r1a249c50724-154b0000.json"
+  "summary": "runs/summaries/r1a249c6edca-15700000.json"
 }
 ```
 
@@ -192,8 +192,8 @@ oxidepm runs-proof run proof.toml
 ```
 
 ```text
-proof r1a249c50851-15810000 PASS (bot-proven)
-{"kind":"gate","ref":"runs/summaries/r1a249c50851-15810000.json","checksum":"5e3c5dab63a4ea249c1394ec18baee5fa0aac06ed4ec1dbeb018390110ee073b"}
+proof r1a249c6eef1-15a60000 PASS (bot-proven)
+{"kind":"gate","ref":"runs/summaries/r1a249c6eef1-15a60000.json","checksum":"6fb5fc5669bf45af040b86b4c1776e5af8bf19b164c8a0e186f05dd547129710"}
 ```
 
 Only a person can record that they saw the proof, through the approval inbox.
@@ -281,7 +281,7 @@ oxidepm runs-release preflight release.toml
 ```
 
 ```text
-release preflight r1a249c50a8a-15d00000 READY
+release preflight r1a249c6f127-15f50000 READY
 clean_tree PASS worktree and index are clean
 branch PASS current branch matches
 version PASS version pattern matched once
@@ -292,8 +292,8 @@ scan PASS the scan found no matches in eligible text
 artifacts PASS artifact sizes and checksums recorded
 tree coverage: 4 of 4 paths scanned, 0 binary, 0 oversized, 0 non-regular, 0 submodules
 diff coverage: 1 of 1 paths scanned, 0 binary, 0 oversized, 0 non-regular, 0 submodules
-report runs/reports/r1a249c50a8a-15d00000.json
-{"kind":"gate","ref":"runs/summaries/r1a249c50a8a-15d00000.json","checksum":"3f4465600c169f0d49cdb3f2e53934395c898984165f1214b99cbe808a65e625"}
+report runs/reports/r1a249c6f127-15f50000.json
+{"kind":"gate","ref":"runs/summaries/r1a249c6f127-15f50000.json","checksum":"b9cb73c55aca2c1c417c11ceb84c92e585580fa8895e841853d7309cdc17214b"}
 This check only reports. It does not tag, push, sign or upload.
 ```
 
@@ -316,7 +316,7 @@ oxidepm runs-release preflight release.toml
 ```
 
 ```text
-release preflight r1a249c50c7f-160d0000 NOT READY
+release preflight r1a249c6f31b-16320000 NOT READY
 clean_tree PASS worktree and index are clean
 branch PASS current branch matches
 version PASS version pattern matched once
@@ -329,8 +329,8 @@ tree coverage: 4 of 4 paths scanned, 0 binary, 0 oversized, 0 non-regular, 0 sub
 diff coverage: 1 of 1 paths scanned, 0 binary, 0 oversized, 0 non-regular, 0 submodules
 notes.txt:1:2
 diff:notes.txt:1:2
-report runs/reports/r1a249c50c7f-160d0000.json
-{"kind":"gate","ref":"runs/summaries/r1a249c50c7f-160d0000.json","checksum":"c8c18757ae7eb17e5591ea9b723bdba28df01608a07f4412a9e13b9ff6ec505d"}
+report runs/reports/r1a249c6f31b-16320000.json
+{"kind":"gate","ref":"runs/summaries/r1a249c6f31b-16320000.json","checksum":"01bf990e26c9a37696fb459e1dc05c6d962b56f4e5fcb7dfdafe7b5b09f0b3be"}
 This check only reports. It does not tag, push, sign or upload.
 ```
 

@@ -71,12 +71,12 @@ oxidepm runs-campaign start docs-lint.toml
 ```text
 PASS
 campaign docs-lint passed
-lint passed 1s - (pgid 5720)
+lint passed 1s - (pgid 5757)
 Processes in a new session are not ended by the campaign. Check `oxidepm reap --all --list`.
 spent 1s and 0 units
-summary runs/summaries/r1a249c50cb4-16540001.json
-sha256 07e306db00fdf94b381c0ff2a3f02a79f567dfa0324eb202344f6bcdd009a88e
-{"kind":"gate","ref":"runs/summaries/r1a249c50cb4-16540001.json","checksum":"07e306db00fdf94b381c0ff2a3f02a79f567dfa0324eb202344f6bcdd009a88e"}
+summary runs/summaries/r1a249c6f34e-16790001.json
+sha256 bbd38d9d31f140289123e62aaf5aed72ceffdff5ba5b6117216517b1e584107d
+{"kind":"gate","ref":"runs/summaries/r1a249c6f34e-16790001.json","checksum":"bbd38d9d31f140289123e62aaf5aed72ceffdff5ba5b6117216517b1e584107d"}
 ```
 
 ```sh
@@ -88,12 +88,12 @@ oxidepm runs-campaign start docs-build.toml
 ```text
 PASS
 campaign docs-build passed
-build passed 1s - (pgid 5760)
+build passed 1s - (pgid 5797)
 Processes in a new session are not ended by the campaign. Check `oxidepm reap --all --list`.
 spent 1s and 0 units
-summary runs/summaries/r1a249c50cf4-167c0001.json
-sha256 ab1e71d35599db5d28514507d868ecfdbdce02df06661749b09a88076aefb059
-{"kind":"gate","ref":"runs/summaries/r1a249c50cf4-167c0001.json","checksum":"ab1e71d35599db5d28514507d868ecfdbdce02df06661749b09a88076aefb059"}
+summary runs/summaries/r1a249c6f390-16a10001.json
+sha256 0ebfb20c1a844fbd04c6c10fac786bdbdbc161ffd4446f8217eb64913898e945
+{"kind":"gate","ref":"runs/summaries/r1a249c6f390-16a10001.json","checksum":"0ebfb20c1a844fbd04c6c10fac786bdbdbc161ffd4446f8217eb64913898e945"}
 ```
 
 Copy the two summaries that Runs wrote into the project, so that the
@@ -162,7 +162,7 @@ Live wait (seconds): 10
 On a failed live check the previous folder is swapped back once when one was present.
 quarantine: {"args":["-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=yes",
 restore: {"args":["-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=yes","-a
-Plan digest: bd3a9c1285029f6d0b83b4f53c23c0f2418f21d8086ae57c48abe5440fe2322f
+Plan digest: ef43c5bf3b943b148cc204e62da971e64ab586f75647c318ef5d175ede2b6a12
 ```
 
 Ask for an approval. It covers the destination, the tree label, the file list
@@ -188,10 +188,10 @@ Live wait (seconds): 10
 On a failed live check the previous folder is swapped back once when one was present.
 quarantine: {"args":["-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=yes",
 restore: {"args":["-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=yes","-a
-Plan digest: bd3a9c1285029f6d0b83b4f53c23c0f2418f21d8086ae57c48abe5440fe2322f
-Approval ID: apr_e2c2d710fb9a27b95497b3b5fe9631f6
-oxidepm approvals approve apr_e2c2d710fb9a27b95497b3b5fe9631f6
-oxidepm runs-remote docs-publish 'publish.toml' --approval apr_e2c2d710fb9a27b95497b3b5fe9631f6
+Plan digest: ef43c5bf3b943b148cc204e62da971e64ab586f75647c318ef5d175ede2b6a12
+Approval ID: apr_51fe52b90e156dbab2f75c29ce856eb2
+oxidepm approvals approve apr_51fe52b90e156dbab2f75c29ce856eb2
+oxidepm runs-remote docs-publish 'publish.toml' --approval apr_51fe52b90e156dbab2f75c29ce856eb2
 ```
 
 ## Approve and apply
