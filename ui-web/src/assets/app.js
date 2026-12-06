@@ -29,6 +29,8 @@ const renderers = new Map([
   ["agents", renderAgents],
   ["items", renderItems],
   ["questions", renderQuestions],
+  ["roadmap", renderRoadmap],
+  ["presence", renderPresence],
 ]);
 const panels = new Map(Array.from(renderers.keys(), name => [
   name,
@@ -651,6 +653,111 @@ function scheduleQuestionDeadline(current, questions) {
   }
 }
 
+async function loadRoadmaps(current) {
+  const index = await apiRequest("/api/roadmap", current);
+  if (index.status !== "ok") return index;
+  const data = await Promise.all(index.data.map(async entry => {
+    if (entry.status === "unavailable") return entry;
+    let report;
+    try {
+      report = await apiRequest("/api/roadmap/" + encodeURIComponent(entry.name), current);
+    } catch {
+      report = { status: "unavailable" };
+    }
+    return { ...report, name: entry.name };
+  }));
+  return { status: "ok", data };
+}
+
+function renderRoadmap(body, envelope) {
+  const model = roadmapModel(envelope);
+  if (model.message) {
+    body.append(empty(model.message));
+    return;
+  }
+  for (const ledger of model.ledgers) {
+    const card = element("article", "card");
+    card.append(element("h2", "", ledger.heading));
+    if (ledger.message) {
+      card.append(notice(ledger.message));
+    } else {
+      sourceNotice(card, { stale_since: ledger.staleSince }, "Roadmap");
+      if (ledger.jump) card.append(notice(ledger.jump));
+      if (!ledger.stages.length) card.append(empty("No roadmap rows."));
+      for (const stage of ledger.stages) {
+        const section = element("section", "source-stage");
+        section.append(element("h3", "", stage.name));
+        const rows = element("ul", "source-rows");
+        for (const row of stage.rows) {
+          const item = element("li", "source-row");
+          const header = element("div", "card-header");
+          const status = element("div", "source-badges");
+          const dots = element("span", "roadmap-dots", row.dots);
+          dots.setAttribute("role", "img");
+          dots.setAttribute("aria-label", row.steps + " of 10 steps");
+          status.append(dots, badge(row.state));
+          if (row.stale) status.append(badge("Stale", "warn"));
+          header.append(element("strong", "", row.title), status);
+          item.append(header);
+          if (row.detail) item.append(element("p", "", row.detail));
+          const readings = element("div", "source-badges");
+          for (const label of row.evidence) readings.append(badge(label));
+          if (row.live) readings.append(element("span", "number", "Live " + row.live));
+          if (row.liveStale) readings.append(badge("Live data stale", "warn"));
+          if (readings.hasChildNodes()) item.append(readings);
+          rows.append(item);
+        }
+        section.append(rows);
+        card.append(section);
+      }
+    }
+    body.append(card);
+  }
+}
+
+function renderPresence(body, envelope) {
+  const model = presenceModel(envelope, envelope.data?.observed_at);
+  if (model.message) {
+    body.append(empty(model.message));
+    return;
+  }
+  sourceNotice(body, { stale_since: model.staleSince }, "Presence");
+  if (!model.hosts.length) body.append(empty("No hosts reported."));
+  for (const host of model.hosts) {
+    const card = element("article", "card");
+    const header = element("div", "card-header");
+    const status = element("div", "source-badges");
+    status.append(element("span", "number", "Updated " + duration(host.age) + " ago"));
+    if (host.stale) status.append(badge("Stale", "warn"));
+    header.append(element("h2", "", host.name), status);
+    card.append(header);
+    const agents = element("ul", "source-rows");
+    for (const agent of host.agents) {
+      const row = element("li", "source-row");
+      const summary = element("div", "card-header");
+      const states = element("div", "source-badges");
+      states.append(badge(agent.state));
+      if (agent.stuck) states.append(badge("Stuck", "warn"));
+      summary.append(element("h3", "", agent.name), states);
+      row.append(summary, details([
+        ["Terminal", agent.terminal],
+        ["Model", agent.model],
+        ["Account", agent.account],
+        ["Identity check age", duration(agent.identityAge)],
+        ["Last output age", duration(agent.outputAge)],
+      ]));
+      if (agent.meter !== null) {
+        const meter = element("div", "presence-meter");
+        meter.append(field("Meter", agent.meter + "%"), bar(agent.meter, 100));
+        row.append(meter);
+      }
+      agents.append(row);
+    }
+    card.append(host.agents.length ? agents : empty("No agents reported."));
+    body.append(card);
+  }
+}
+
 function storedKey() {
   try {
     return window.sessionStorage.getItem(storageKey) ?? "";
@@ -771,7 +878,7 @@ async function refresh(name) {
   current.inFlight.add(name);
   if (!panel.body.hasChildNodes()) panel.status.textContent = "Loading…";
   try {
-    const data = await apiRequest("/api/" + name, current);
+    const data = name === "roadmap" ? await loadRoadmaps(current) : await apiRequest("/api/" + name, current);
     if (current !== session) return;
     if (name === "lanes") current.lanesCachedUntil = performance.now() + laneCacheLifetime;
     const content = document.createDocumentFragment();

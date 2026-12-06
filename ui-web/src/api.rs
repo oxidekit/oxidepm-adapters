@@ -391,7 +391,11 @@ pub fn router(shared: Arc<Shared>) -> Router {
             get(|| async {
                 dashboard_asset(
                     "text/javascript; charset=utf-8",
-                    include_str!("assets/app.js"),
+                    concat!(
+                        include_str!("assets/source-panels.js"),
+                        "\n",
+                        include_str!("assets/app.js")
+                    ),
                 )
             }),
         )
