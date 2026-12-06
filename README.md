@@ -152,6 +152,24 @@ authentication and process controls. It also runs the dashboard smoke test when 
 can be installed, and tests aarch64 when QEMU is registered. The runner prints the path
 to `wp3a-results.json` with the revisions, sandbox capabilities and scenario outcomes.
 
+### Explainer, ledger, artifacts and panels container proof
+
+Run `scripts/container-wp3-test.sh <private-work-directory> <cargo-target-directory>` on
+x86_64 Linux with Docker, Rust, Python 3, `jq` and Landlock ABI 9 or later (run
+`scripts/container-wp3-test.sh --selftest` to validate the scripts and rules without Docker).
+Check out OxidePM alongside this repository as `../oxidepm`. The runner builds locked release
+binaries, packages the local adapter archives, and runs the scenarios in a fresh Debian
+container with `--network none` as an unprivileged user: Explainer against an in-container
+loopback mock model server, Advisor on fixture audit records, Ledger journal/exports/feeders/stage
+sign-off/morning report, Artifacts manifests/protected paths/quarantine/restore, the Judge
+verdict rules, and the Web dashboard roadmap and presence panels. It copies out
+`wp3-result.json` and `wp3-features.json` and runs `oxidepm artifacts judge` against
+`scripts/wp3-judge.toml` to judge the run itself; when `docker buildx` and `qemu-aarch64`
+are enabled it also runs aarch64 (otherwise it prints `aarch64: SKIPPED (no emulation available)`).
+What this proves: **container-tested: the behaviours above ran in a fresh Linux container with
+the real daemon**. What this does not prove: no real model, no real remote host, and no real
+keyring.
+
 ## The notifier
 
 <details>
