@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY bin-${TARGETARCH}/ /usr/local/bin/
 COPY adapters-${TARGETARCH}/ /proof-adapters/
 COPY oxidepm-adapters/scripts/container-wp3-scenarios.py /proof/container-wp3-scenarios.py
+RUN chmod -R a+rX /proof /proof-adapters
 USER proof
 WORKDIR /home/proof
 ENTRYPOINT ["python3", "/proof/container-wp3-scenarios.py", "run"]
