@@ -121,6 +121,10 @@ Plan digest: f57070f1091417d52556265056d11380e5e3867e23281cffd0b3c8c1b135b11e
 ```
 
 Ask for an approval. The request prints an ID. Use it in the next two commands.
+The daemon allows five requests that change something per minute, with a burst of
+ten, for each adapter. If the request ends with `E_RATE_LIMITED`, no approval was
+created: wait a minute and run the same command again. The adapter retries a
+rate-limited restart by itself during a rollout.
 
 ```sh
 # example: upgrade-rollout

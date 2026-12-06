@@ -407,12 +407,19 @@ class Suite(RunsCases, ApprovalCases, UnrealCases):
                         body = re.sub(rf"\b{token}\b", last[key], body)
                 if PAGE_ENGINE in body:
                     body = body.replace(PAGE_ENGINE, str(self.docs_engine(project)))
-                done = subprocess.run(
-                    ["sh", "-ec", body], cwd=project, env=env, text=True, timeout=300,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                )
-                output = done.stdout
                 expect = example["expect"] or {"exit": 0, "check": None}
+                # The daemon limits how often an adapter may ask for a change. A refused single
+                # command changed nothing, so it can run again when the limit has refilled.
+                for attempt in range(12):
+                    done = subprocess.run(
+                        ["sh", "-ec", body], cwd=project, env=env, text=True, timeout=300,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    )
+                    refused = "E_RATE_LIMITED" in done.stdout and body.count("oxidepm ") == 1
+                    if done.returncode == expect["exit"] or not refused:
+                        break
+                    time.sleep(15)
+                output = done.stdout
                 assert done.returncode == expect["exit"], (
                     f"{where}: exit {done.returncode}, the page states {expect['exit']}\n{output}"
                 )
