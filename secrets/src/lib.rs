@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod approve;
+mod confine;
 mod consume;
 mod decide;
 mod envfile;
@@ -55,6 +56,7 @@ pub enum Error {
     ExecRefused,
     Backend(BackendError),
     RunDirectory,
+    Confinement,
     StartFailed,
 }
 
@@ -82,6 +84,7 @@ impl Error {
             Self::ExecRefused => "exec_refused",
             Self::Backend(error) => error.code(),
             Self::RunDirectory => "run_directory",
+            Self::Confinement => "confinement_unavailable",
             Self::StartFailed => "start_failed",
         }
     }
@@ -119,10 +122,13 @@ impl fmt::Display for Error {
             Self::AppUnavailable => "The app identity could not be checked.",
             Self::ClaimInProgress => "An earlier claim in this request is still being resolved.",
             Self::ExecRefused => {
-                "The policy command must be an executable file at its resolved absolute path that only root or this user can change."
+                "The policy command must be a compiled (ELF) executable at its resolved absolute path that only root or this user can change."
             }
             Self::Backend(error) => return error.fmt(out),
             Self::RunDirectory => "The private run directory is unavailable.",
+            Self::Confinement => {
+                "This system cannot confine the approved command, so it was not started. The approval was not used."
+            }
             Self::StartFailed => "The approved command could not be started. The approval was used.",
         })
     }

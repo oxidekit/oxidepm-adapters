@@ -4,6 +4,7 @@ use oxidepm_adapter_sdk::Output;
 use oxidepm_core::approval::ApprovalState;
 use serde_json::{json, Value};
 
+use crate::confine::{Confined, View};
 use crate::decide::{binding_digest, Recipient, KIND};
 use crate::exec::{self, Approved, Outcome, Stream};
 use crate::uses::{Batch, Uses};
@@ -85,11 +86,22 @@ impl Flow<'_> {
             .read_envfile(&batch.name, &entry.purpose, Target::Run)
             .map_err(Error::Backend)?;
         let cwd = exec::fresh_run_dir(self.state).ok_or(Error::RunDirectory)?;
+        // The restrictions are in place before the approval is used, so a kernel that cannot
+        // enforce them leaves it unused.
+        let confined = Confined::new(View {
+            program: program.into(),
+            cwd: cwd.clone(),
+        })
+        .map_err(|_| {
+            exec::clear_run_dir(self.state);
+            Error::Confinement
+        })?;
         let command = Approved {
             program: program.into(),
             args: args.to_vec(),
             cwd,
             limit: Duration::from_secs(entry.ttl_secs.into()).min(exec::MAX_RUN),
+            confined,
         };
         Ok((command, secret))
     }
@@ -112,7 +124,7 @@ impl Flow<'_> {
                 Stream::Stderr => sink.stderr(text),
             };
             // The value is cleared when `secret` is dropped at the end of this closure.
-            exec::run(&command, &secret, &mut show)
+            exec::run(command, &secret, &mut show)
         })
         .await;
         exec::clear_run_dir(self.state);

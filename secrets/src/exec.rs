@@ -2,7 +2,8 @@
 //!
 //! The value is written to the stdin pipe of the exact policy argv and nowhere else: not to
 //! argv, the environment, a file or any record. Output is shown only after every occurrence of
-//! the value, and of each line of a multi-line value, has been replaced.
+//! the value, and of each line of a multi-line value, has been replaced. The command runs
+//! confined (see [`crate::confine`]) in a private working directory of its own.
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{ErrorKind, Read, Write};
@@ -17,6 +18,7 @@ use oxidepm_adapter_kit::scrub::clean_line;
 use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
 use zeroize::Zeroizing;
 
+use crate::confine::{self, Confined};
 use crate::{Secret, State};
 
 /// The longest an approved command may run, whatever the policy TTL.
@@ -47,7 +49,8 @@ pub(crate) fn allowed_in_policy(state: &State, program: &str) -> bool {
 }
 
 /// Whether `program` can be started now: it resolves to itself (no links), is an executable
-/// regular file, and neither it nor a directory above it can be replaced by another user.
+/// regular file in ELF format, and neither it nor a directory above it can be replaced by
+/// another user.
 pub(crate) fn runnable(state: &State, program: &str) -> bool {
     let path = Path::new(program);
     let Ok(real) = fs::canonicalize(path) else {
@@ -58,6 +61,8 @@ pub(crate) fn runnable(state: &State, program: &str) -> bool {
         && trusted(&real, state.uid())
         && fs::metadata(&real)
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        && confine::elf_loader(&real)
+            .is_ok_and(|loader| loader.is_none_or(|loader| trusted(&loader, state.uid())))
 }
 
 fn outside_private_places(state: &Path, path: &Path) -> bool {
@@ -77,16 +82,27 @@ fn trusted(real: &Path, uid: u32) -> bool {
     })
 }
 
-/// An empty private working directory, recreated for each run.
+/// An empty private working directory with a random name, made for each run inside the
+/// adapter's run directory. Whatever an earlier run left there is removed first.
 pub(crate) fn fresh_run_dir(state: &State) -> Option<PathBuf> {
-    let dir = state.path().join(RUN_DIR);
+    let runs = state.path().join(RUN_DIR);
     clear_run_dir(state);
-    DirBuilder::new().mode(0o700).create(&dir).ok()?;
-    fs::set_permissions(&dir, Permissions::from_mode(0o700)).ok()?;
-    let meta = fs::symlink_metadata(&dir).ok()?;
-    let empty = fs::read_dir(&dir).ok()?.next().is_none();
-    (meta.is_dir() && meta.uid() == state.uid() && meta.mode() & 0o7777 == 0o700 && empty)
-        .then_some(dir)
+    private_dir(&runs, state.uid())?;
+    let mut random = [0u8; 16];
+    rustix::rand::getrandom(&mut random, rustix::rand::GetRandomFlags::empty()).ok()?;
+    let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let dir = runs.join(name);
+    private_dir(&dir, state.uid())?;
+    Some(dir)
+}
+
+/// Create `dir` with mode 0700 and check that it is a new empty directory of `uid`.
+fn private_dir(dir: &Path, uid: u32) -> Option<()> {
+    DirBuilder::new().mode(0o700).create(dir).ok()?;
+    fs::set_permissions(dir, Permissions::from_mode(0o700)).ok()?;
+    let meta = fs::symlink_metadata(dir).ok()?;
+    let empty = fs::read_dir(dir).ok()?.next().is_none();
+    (meta.is_dir() && meta.uid() == uid && meta.mode() & 0o7777 == 0o700 && empty).then_some(())
 }
 
 /// Remove whatever a command left in its working directory.
@@ -114,6 +130,8 @@ pub(crate) struct Approved {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub limit: Duration,
+    /// The thread, already restricted, that starts the command.
+    pub confined: Confined,
 }
 
 #[derive(Debug, Default)]
@@ -128,11 +146,12 @@ pub(crate) struct Outcome {
 
 /// Start the command, give it the value and wait for it. `Err` means it did not start.
 pub(crate) fn run(
-    command: &Approved,
+    command: Approved,
     secret: &Secret,
     show: &mut dyn FnMut(Stream, String),
 ) -> std::io::Result<Outcome> {
-    let mut child = Command::new(&command.program)
+    let mut start = Command::new(&command.program);
+    start
         .args(&command.args)
         .current_dir(&command.cwd)
         .env_clear()
@@ -141,8 +160,8 @@ pub(crate) fn run(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()?;
+        .process_group(0);
+    let mut child = command.confined.spawn(start)?;
     let started = Instant::now();
     let group = Pid::from_child(&child);
     let mut stdin = child.stdin.take();
