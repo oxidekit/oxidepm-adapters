@@ -106,7 +106,7 @@ impl State {
         if meta.len() > byte_limit as u64 {
             return Err(ReadError::TooLarge);
         }
-        let mut bytes = Zeroizing::new(Vec::new());
+        let mut bytes = Zeroizing::new(Vec::with_capacity(byte_limit + 1));
         file.take((byte_limit + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| ReadError::File)?;

@@ -2295,6 +2295,7 @@ version = "0.5.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "libc",
  "oxidepm-adapter-kit",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",

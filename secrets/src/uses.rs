@@ -58,7 +58,8 @@ impl Uses {
                     || !is_sha256_hex(&batch.digest)
                     || !(1..=1_000).contains(&batch.total)
                     || batch.grants.is_empty()
-                    || batch.grants.len() as u32 + batch.used > batch.total
+                    || batch.used > batch.total
+                    || batch.grants.len() > (batch.total - batch.used) as usize
                     || batch.grants.iter().filter(|grant| grant.claiming).count() > 1
                     || batch
                         .grants
