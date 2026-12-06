@@ -6,9 +6,10 @@
 //!
 //! The command may read the system library directories and its own program file, execute only
 //! its program and the program's ELF loader, and write only its private working directory. It
-//! cannot create a socket of any family, trace a process or read another process's memory, and it
-//! cannot signal or reach processes outside its own group of restrictions. It can still start
-//! copies of its own program; the time limit and the group kill end them.
+//! cannot create a socket of any family, trace a process or read another process's memory. On a
+//! kernel with Landlock ABI 6 or newer it also cannot signal processes outside its own group of
+//! restrictions. It can still start copies of its own program; the time limit and the group kill
+//! end them.
 
 use std::fs::File;
 use std::io;
@@ -24,9 +25,9 @@ use landlock::{
 };
 use seccompiler::{sock_filter, BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
 
-/// The Landlock ABI whose rights are all handled. The adapter is only enabled where the kernel
-/// has pathname socket rules, which came with this ABI.
-const ABI_REQUIRED: ABI = ABI::V9;
+/// The newest Landlock ABI whose rights are asked for. A kernel with an older ABI enforces the
+/// rights it has, as long as it has every right in [`required_fs`].
+const ABI_NEWEST: ABI = ABI::V9;
 
 /// Files every dynamically linked program reads while it starts.
 const LOADER_READ: &[&str] = &[
@@ -102,9 +103,15 @@ pub(crate) struct Confined {
 }
 
 impl Confined {
-    /// Start the thread and restrict it. `Err` when the kernel cannot enforce every restriction;
-    /// nothing runs then.
+    /// Start the thread and restrict it. `Err` when the kernel cannot enforce the file
+    /// restrictions or the seccomp filter; nothing runs then.
     pub(crate) fn new(view: View) -> Result<Self, String> {
+        Self::targeting(view, ABI_NEWEST)
+    }
+
+    /// As [`Confined::new`], asking for no right newer than `target`. Tests pass an older ABI to
+    /// take the path that a kernel with that ABI takes.
+    fn targeting(view: View, target: ABI) -> Result<Self, String> {
         let loader = elf_loader(&view.program).map_err(|error| error.to_string())?;
         let (ready_tx, ready) = mpsc::sync_channel(1);
         let (start, start_rx) = mpsc::sync_channel::<Command>(1);
@@ -112,7 +119,7 @@ impl Confined {
         let thread = thread::Builder::new()
             .name("secrets-command".into())
             .spawn(move || {
-                let restricted = restrict(&view, loader.as_deref());
+                let restricted = restrict(&view, loader.as_deref(), target);
                 let failed = restricted.is_err();
                 let _ = ready_tx.send(restricted);
                 if failed {
@@ -145,17 +152,32 @@ impl Confined {
     }
 }
 
+/// The filesystem rights that decide what the command may read, execute and write, truncation
+/// included. They all came with Landlock ABI 3 (Linux 6.2). A kernel that cannot enforce every one
+/// of them does not run the command.
+///
+/// Rights from newer ABIs are asked for only where the kernel has them: TCP (ABI 4), ioctl on
+/// devices (ABI 5), abstract unix sockets and signals (ABI 6) and connecting to a pathname unix
+/// socket (ABI 9). Without them the command reaches no more sockets, because the seccomp filter
+/// stops it creating any. Before ABI 6 it can signal other processes of the same user.
+fn required_fs() -> BitFlags<AccessFs> {
+    AccessFs::from_all(ABI::V3)
+}
+
 /// Restrict the calling thread, and only it.
-fn restrict(view: &View, loader: Option<&Path>) -> Result<(), String> {
-    landlock(view, loader)?;
+fn restrict(view: &View, loader: Option<&Path>, target: ABI) -> Result<(), String> {
+    landlock(view, loader, target)?;
     seccomp()
 }
 
-fn landlock(view: &View, loader: Option<&Path>) -> Result<(), String> {
+fn landlock(view: &View, loader: Option<&Path>, target: ABI) -> Result<(), String> {
     let error = |what: &str, cause: &dyn std::fmt::Display| format!("landlock: {what}: {cause}");
+    let handled = required_fs() | AccessFs::from_all(target);
     let read = AccessFs::ReadFile | AccessFs::ReadDir;
     let execute = AccessFs::ReadFile | AccessFs::Execute;
-    let write = AccessFs::from_write(ABI_REQUIRED) | read;
+    // Connecting to a socket is never allowed, not even in the working directory.
+    let mut write = AccessFs::from_write(ABI::V3) | AccessFs::from_write(target) | read;
+    write.remove(AccessFs::ResolveUnix);
     let mut rules: Vec<(PathBuf, BitFlags<AccessFs>, bool)> = LOADER_READ
         .iter()
         .map(|path| (PathBuf::from(path), read, false))
@@ -173,12 +195,25 @@ fn landlock(view: &View, loader: Option<&Path>) -> Result<(), String> {
 
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(AccessFs::from_all(ABI_REQUIRED))
+        .handle_access(required_fs())
         .map_err(|cause| error("cannot handle the filesystem rights", &cause))?
-        .handle_access(AccessNet::from_all(ABI_REQUIRED))
-        .map_err(|cause| error("cannot handle the network rights", &cause))?
-        .scope(Scope::AbstractUnixSocket | Scope::Signal)
-        .map_err(|cause| error("cannot scope sockets and signals", &cause))?
+        // Newer rights only where the kernel has them.
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(handled)
+        .map_err(|cause| error("cannot handle the newer filesystem rights", &cause))?;
+    let network = AccessNet::from_all(target);
+    if !network.is_empty() {
+        ruleset = ruleset
+            .handle_access(network)
+            .map_err(|cause| error("cannot handle the network rights", &cause))?;
+    }
+    let scopes = Scope::from_all(target);
+    if !scopes.is_empty() {
+        ruleset = ruleset
+            .scope(scopes)
+            .map_err(|cause| error("cannot scope sockets and signals", &cause))?;
+    }
+    let mut ruleset = ruleset
         .create()
         .map_err(|cause| error("cannot create the ruleset", &cause))?;
     for (path, access, required) in rules {
@@ -188,11 +223,12 @@ fn landlock(view: &View, loader: Option<&Path>) -> Result<(), String> {
             Err(_) if !required => continue,
             Err(cause) => return Err(error(&format!("cannot open {}", path.display()), &cause)),
         };
-        // A rule on a file may hold only the rights that apply to files.
+        // A rule may hold only handled rights, and on a file only those that apply to files.
+        let access = access & handled;
         let access = if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
             access
         } else {
-            access & AccessFs::from_file(ABI_REQUIRED)
+            access & AccessFs::from_file(ABI_NEWEST)
         };
         ruleset = ruleset
             .add_rule(PathBeneath::new(fd, access))
@@ -201,7 +237,14 @@ fn landlock(view: &View, loader: Option<&Path>) -> Result<(), String> {
     let status = ruleset
         .restrict_self()
         .map_err(|cause| error("cannot restrict the thread", &cause))?;
-    if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
+    // The required rights were a hard requirement above. Anything else asked for may be missing
+    // only where the kernel is older than the target.
+    let enforced = match status.ruleset {
+        RulesetStatus::FullyEnforced => true,
+        RulesetStatus::PartiallyEnforced => ABI::from(status.landlock) < target,
+        _ => false,
+    };
+    if !enforced || !status.no_new_privs {
         return Err("landlock: the kernel does not enforce every restriction".into());
     }
     Ok(())
@@ -333,6 +376,155 @@ mod tests {
         assert_eq!(std::fs::read(cwd.join("inside")).unwrap(), b"inside\n");
         // This thread was not restricted.
         assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+    }
+
+    /// `program` confined for each Landlock ABI a kernel may offer, and once unconfined (`None`),
+    /// each with a new working directory under `dir`.
+    fn each_confinement(program: &Path, dir: &Path) -> Vec<(String, PathBuf, Option<Confined>)> {
+        let mut runs = Vec::new();
+        for (index, target) in [None, Some(ABI::V3), Some(ABI::V8), Some(ABI_NEWEST)]
+            .into_iter()
+            .enumerate()
+        {
+            let cwd = dir.join(format!("cwd-{index}"));
+            std::fs::create_dir(&cwd).unwrap();
+            let view = || View {
+                program: program.to_path_buf(),
+                cwd: cwd.clone(),
+            };
+            let (name, confined) = match target {
+                None => ("unconfined".to_string(), None),
+                Some(ABI_NEWEST) => ("the newest ABI".to_string(), Some(Confined::new(view()))),
+                Some(target) => (
+                    format!("{target:?}"),
+                    Some(Confined::targeting(view(), target)),
+                ),
+            };
+            let confined =
+                confined.map(|result| result.unwrap_or_else(|error| panic!("{name}: {error}")));
+            runs.push((name, cwd, confined));
+        }
+        runs
+    }
+
+    fn run(confined: Option<Confined>, mut command: Command) -> String {
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let child = match confined {
+            Some(confined) => confined.spawn(command),
+            None => command.spawn(),
+        };
+        let output = child.unwrap().wait_with_output().unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn the_rights_that_must_be_enforced_exist_on_older_kernels() {
+        let required = required_fs();
+        for right in [
+            AccessFs::ReadFile,
+            AccessFs::ReadDir,
+            AccessFs::Execute,
+            AccessFs::WriteFile,
+            AccessFs::Truncate,
+            AccessFs::RemoveFile,
+            AccessFs::RemoveDir,
+            AccessFs::MakeReg,
+            AccessFs::MakeDir,
+            AccessFs::MakeSym,
+            AccessFs::MakeSock,
+            AccessFs::MakeFifo,
+            AccessFs::MakeChar,
+            AccessFs::MakeBlock,
+            AccessFs::Refer,
+        ] {
+            assert!(required.contains(right), "{right:?} is not required");
+        }
+        // A kernel without pathname socket rules can still confine a command.
+        assert!(AccessFs::from_all(ABI::V3).contains(required));
+        assert!(AccessFs::from_all(ABI::V8).contains(required));
+    }
+
+    #[test]
+    fn a_command_confined_for_an_older_kernel_runs_in_its_view_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, b"outside").unwrap();
+        let bash = std::fs::canonicalize("/bin/bash").unwrap();
+        let other = std::fs::canonicalize("/usr/bin/true").unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port().to_string();
+        let script = r#"
+            echo inside > inside && echo wrote-inside
+            if x=$(< "$1"); then echo read-outside; fi
+            if { echo new > "$2"; } 2>/dev/null; then echo wrote-outside; fi
+            if "$3" 2>/dev/null; then echo ran-other; fi
+            if { : 3<>"/dev/tcp/127.0.0.1/$4"; } 2>/dev/null; then echo socket; fi
+            echo done"#;
+        for (name, cwd, confined) in each_confinement(&bash, dir.path()) {
+            let _ = std::fs::remove_file(dir.path().join("new"));
+            let mut command = Command::new(&bash);
+            command
+                .args(["-c", script, "probe"])
+                .arg(&outside)
+                .arg(dir.path().join("new"))
+                .arg(&other)
+                .arg(&port)
+                .current_dir(&cwd);
+            let expected = if confined.is_some() {
+                "wrote-inside\ndone\n"
+            } else {
+                "wrote-inside\nread-outside\nwrote-outside\nran-other\nsocket\ndone\n"
+            };
+            assert_eq!(run(confined, command), expected, "{name}");
+            assert_eq!(std::fs::read(cwd.join("inside")).unwrap(), b"inside\n");
+        }
+        // This thread was not restricted.
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn on_an_older_kernel_the_command_still_cannot_open_a_socket() {
+        let Ok(python) = std::fs::canonicalize("/usr/bin/python3") else {
+            eprintln!("skipped: this system has no /usr/bin/python3");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listening");
+        let _unix = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port().to_string();
+        let script = r#"
+import socket, sys
+def attempt(name, make):
+    try:
+        make()
+        print(name, "open")
+    except PermissionError:
+        print(name, "denied")
+    except OSError as error:
+        print(name, "error", error.errno)
+def unix():
+    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).connect(sys.argv[1])
+attempt("unix", unix)
+attempt("pair", socket.socketpair)
+attempt("tcp", lambda: socket.create_connection(("127.0.0.1", int(sys.argv[2]))))
+"#;
+        for (name, cwd, confined) in each_confinement(&python, dir.path()) {
+            let mut command = Command::new(&python);
+            command
+                .args(["-I", "-c", script])
+                .arg(&path)
+                .arg(&port)
+                .current_dir(&cwd);
+            let expected = if confined.is_some() {
+                "unix denied\npair denied\ntcp denied\n"
+            } else {
+                "unix open\npair open\ntcp open\n"
+            };
+            assert_eq!(run(confined, command), expected, "{name}");
+        }
     }
 
     #[test]
