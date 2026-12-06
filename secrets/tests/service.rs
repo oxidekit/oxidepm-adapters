@@ -38,6 +38,10 @@ fn real_manifest_starts_disabled_requires_consent_and_obeys_reported_enforcement
     );
     // The grant prompt names the program grant as broad and explains it.
     let prompt = &no_consent.stdout;
+    assert!(
+        prompt.contains("policy, not a wall while agents run as the same user"),
+        "{prompt}"
+    );
     assert!(prompt.contains("ANY program.  [BROAD]"), "{prompt}");
     assert!(
         prompt.contains("this adapter may start ANY program"),

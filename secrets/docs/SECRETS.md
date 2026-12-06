@@ -1,0 +1,66 @@
+# Secrets adapter: policy, not a wall
+
+This adapter is policy, not a wall while agents run as the same user. What it
+does give you is human-only approvals, an audit trail, secret values kept out
+of argv, environment and logs, and confinement of each approved command.
+
+Linux only.
+
+## Why it is policy, not a wall
+
+When an agent or tool runs under your own Linux user account, the operating
+system grants that process the same file and socket permissions you have.
+Without OS-level user separation, a same-user process that does not declare an
+agent identity can open files in the adapter state directory, edit
+`policy.toml`, and call the daemon's human socket directly.
+
+By contrast, a process that declares `OXIDEPM_ACTOR=ai:...` (or uses the agent
+socket) is refused by OxidePM's policy gate for every secrets verb.
+
+## Same-user demonstration
+
+The integration test suite (`secrets/tests/limit.rs`, integration-tested
+against a real daemon fixture) demonstrates both halves of this boundary:
+
+1. A plain same-user process that declares no agent identity reads the envfile
+   value directly with no approval in the inbox, reads and edits `policy.toml`,
+   and runs `oxidepm secrets status` as a person, seeing the updated policy
+   digest.
+2. The same process declaring `OXIDEPM_ACTOR=ai:demo` is refused by every
+   secrets verb (`status`, `list`, `policy check`, `request`, `use`, `cancel`,
+   `rotate`, and `rotate-apply`), leaving the envfile and approvals unchanged.
+
+Observed test output (`cargo test -p oxidepm-adapter-secrets --test limit -- --nocapture --test-threads=1`):
+
+```text
+test same_user_process_declaring_ai_actor_is_refused_by_every_secrets_verb ... ai:demo status -> refused (exit 1)
+ai:demo list -> refused (exit 1)
+ai:demo policy check -> refused (exit 1)
+ai:demo request -> refused (exit 1)
+ai:demo use -> refused (exit 1)
+ai:demo cancel -> refused (exit 1)
+ai:demo rotate -> refused (exit 1)
+ai:demo rotate-apply -> refused (exit 1)
+ok
+test same_user_process_without_agent_identity_can_read_secret_edit_policy_and_run_status ... envfile_read=TOKEN=demo-same-user-value-0001
+policy_edited=yes
+status_exit=0
+status_policy_matches_edit=yes
+ok
+```
+
+## Real separation
+
+This adapter does not provide real user-level secret isolation. Enforcing a
+hard boundary between untrusted agents and stored secrets would require:
+
+- A broker running under its own dedicated Linux user account (separate UID)
+  so same-user agent processes cannot read its memory, files, or sockets.
+- A passphrase-protected key held only by that broker process, never readable
+  directly by the agent's user account.
+- An agent sandbox that explicitly denies access to the secret store path and
+  to the broker's private files.
+- Touch-to-approve (or an equivalent out-of-band hardware confirmation path)
+  for high-risk secrets so a same-session process cannot forge confirmation.
+
+None of those mechanisms are provided by this adapter.

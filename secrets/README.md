@@ -1,5 +1,11 @@
 # Secret policy
 
+This adapter is policy, not a wall while agents run as the same user. It gives
+you human-only approvals, an audit trail, secret values kept out of argv,
+environment and logs, and confinement of each approved command. See
+[docs/SECRETS.md](docs/SECRETS.md) for the same-user demonstration and what
+real separation would require.
+
 ## What the manifest allows
 
 The adapter may start ANY program in the system directories (`/usr`,
