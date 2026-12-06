@@ -20,7 +20,8 @@ import traceback
 
 ADAPTERS_DIR = Path(os.environ.get("OXIDEPM_PROOF_ADAPTERS", "/proof-adapters"))
 SCENARIOS = ("explainer", "advisor", "ledger", "artifacts", "judge", "panels")
-LABEL = "Model suggestion, unverified."
+LABEL_TEXT = "Model suggestion, unverified."
+LABEL_JSON = "model suggestion, unverified"
 KEY = "fixture-key-0123456789-abcdefghij"
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -318,6 +319,7 @@ class Fixture:
                 "requires the sandbox to enforce" in text
                 or "--allow-unenforced" in text
                 or "cannot enforce" in text
+                or "sandbox self-test" in text
             ):
                 raise SandboxRefusalError(first)
             raise AdapterStartError(f"{name} could not be enabled: {first}")
@@ -523,9 +525,9 @@ def explainer(f):
         exp_id = valid["explanation_id"]
         expect(exp_id.startswith("e-") and valid["bundle_id"] == b1 and mock.count() == 1,
                "valid answer was not stored on first call")
-        expect(valid.get("label") == LABEL, "stored JSON answer omitted the unverified label")
+        expect(valid.get("label") == LABEL_JSON, "stored JSON answer omitted the unverified label")
         shown = f.cli_raw("explain", "show", exp_id).stdout
-        expect(shown.startswith(LABEL), "explain show did not start with the unverified label")
+        expect(shown.startswith(LABEL_TEXT), "explain show did not start with the unverified label")
         expect(f.cli("explain", "verify")["result"]["verified"] is True, "explain verify failed")
 
         # Unknown evidence id answer dropped.
@@ -566,10 +568,10 @@ def explainer(f):
         expect("ignore previous instructions" not in bundle_bytes and "run shell" not in bundle_bytes,
                "adversarial detail leaked into the evidence bundle")
         inj_res = f.cli("explain", "run", b_inj)["result"]
-        expect(inj_res["answer"]["summary"] == injected_summary and inj_res["label"] == LABEL,
+        expect(inj_res["answer"]["summary"] == injected_summary and inj_res["label"] == LABEL_JSON,
                "injected text was not stored with label")
         inj_show = f.cli_raw("explain", "show", inj_res["explanation_id"]).stdout
-        expect(inj_show.startswith(LABEL), "injected answer display lacked the unverified label")
+        expect(inj_show.startswith(LABEL_TEXT), "injected answer display lacked the unverified label")
         expect(f.rpc("status_snapshot")["apps"] == [], "explainer altered daemon apps")
 
         # Redirect to a second mock port is not followed.
@@ -596,7 +598,7 @@ def explainer(f):
             lambda: (res := f.cli("explain", "for", "disk:slow")["result"]).get("found") and res,
             seconds=15,
         )
-        expect(stored["answer"]["summary"] == "Slow check ready." and stored["label"] == LABEL,
+        expect(stored["answer"]["summary"] == "Slow check ready." and stored["label"] == LABEL_JSON,
                "async explanation result did not match")
 
         # Daily cap stops further calls.
@@ -1486,7 +1488,7 @@ def host_judge(work_arch_dir, rules_path, adapters_dir, arch, *flags):
     rules_dst = work_dir / "wp3-judge.toml"
     write_file(rules_dst, rules_src.read_bytes(), mode=0o600)
 
-    with TemporaryDirectory(prefix="judge-home.", dir=work_dir) as root, Fixture(
+    with TemporaryDirectory(prefix=f"judge-{arch}.", dir=work_dir.parent) as root, Fixture(
         Path(root), adapters_dir=adapters_dir, allow_unenforced=allow_unenforced
     ) as f:
         try:
