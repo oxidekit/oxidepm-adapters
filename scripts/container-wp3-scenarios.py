@@ -1360,30 +1360,32 @@ def build_run_result(*, started, finished, exit_code, passed, failed, errors, sk
 
 
 def run_one_scenario(name, work_dir, *, allow_unenforced=False, require_panels=False):
-    with TemporaryDirectory(prefix=f"{name}.", dir=work_dir) as root, Fixture(
-        Path(root), allow_unenforced=allow_unenforced
-    ) as f:
-        try:
-            f.start_daemon()
-            if name == "panels":
-                panels(f, require_panels=require_panels)
-            else:
-                globals()[name](f)
-        except ScenarioSkipped as err:
-            return "skipped", str(err), f.surviving_children()
-        except SandboxRefusalError as err:
-            return "sandbox_refused", str(err), f.surviving_children()
-        except Exception as err:
-            first = str(err).splitlines()[0] if str(err) else type(err).__name__
-            traceback.print_exc()
-            for log in (f.daemon_log, f.stderr):
-                if log.exists():
-                    print(log.read_text(errors="replace"), file=sys.stderr)
-            for log in (f.home / "adapter-logs").rglob("stderr*"):
-                if log.is_file():
-                    print(log.read_text(errors="replace"), file=sys.stderr)
-            return "failed", first, f.surviving_children()
-        return "passed", None, f.surviving_children()
+    outcome = "passed"
+    detail = None
+    with TemporaryDirectory(prefix=f"{name}.", dir=work_dir) as root:
+        with Fixture(Path(root), allow_unenforced=allow_unenforced) as f:
+            try:
+                f.start_daemon()
+                if name == "panels":
+                    panels(f, require_panels=require_panels)
+                else:
+                    globals()[name](f)
+            except ScenarioSkipped as err:
+                outcome, detail = "skipped", str(err)
+            except SandboxRefusalError as err:
+                outcome, detail = "sandbox_refused", str(err)
+            except Exception as err:
+                first = str(err).splitlines()[0] if str(err) else type(err).__name__
+                traceback.print_exc()
+                for log in (f.daemon_log, f.stderr):
+                    if log.exists():
+                        print(log.read_text(errors="replace"), file=sys.stderr)
+                for log in (f.home / "adapter-logs").rglob("stderr*"):
+                    if log.is_file():
+                        print(log.read_text(errors="replace"), file=sys.stderr)
+                outcome, detail = "failed", first
+        survivors = f.surviving_children()
+    return outcome, detail, survivors
 
 
 def container_main(arch, *flags):
