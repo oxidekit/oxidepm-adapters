@@ -80,10 +80,10 @@ impl Source {
         }
     }
 
-    fn default_stale_after_secs(self) -> u64 {
+    pub(crate) fn default_stale_after_secs(self) -> u64 {
         match self {
             Self::Presence => 600,
-            _ => crate::config::SourceConfig::default().stale_after_secs,
+            _ => 120,
         }
     }
 }

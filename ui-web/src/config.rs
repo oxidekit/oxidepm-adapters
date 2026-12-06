@@ -66,18 +66,15 @@ impl Default for LanesConfig {
 
 pub type SourcesConfig = BTreeMap<Source, SourceConfig>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceConfig {
     pub stale_after_secs: u64,
 }
 
-impl Default for SourceConfig {
-    fn default() -> Self {
-        Self {
-            stale_after_secs: 120,
-        }
-    }
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileSource {
+    stale_after_secs: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -96,7 +93,7 @@ struct File {
     #[serde(default)]
     lanes: LanesConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    sources: SourcesConfig,
+    sources: BTreeMap<Source, FileSource>,
 }
 
 /// The configuration in `path`; `None` when there is no such file.
@@ -181,13 +178,18 @@ pub fn parse(text: &str) -> Result<Config, String> {
             return Err(format!("lanes.{name} must be between 30 and 86400 seconds"));
         }
     }
-    for (source, config) in &file.sources {
-        if !(10..=86_400).contains(&config.stale_after_secs) {
+    let mut sources = SourcesConfig::new();
+    for (source, config) in file.sources {
+        let stale_after_secs = config
+            .stale_after_secs
+            .unwrap_or_else(|| source.default_stale_after_secs());
+        if !(10..=86_400).contains(&stale_after_secs) {
             return Err(format!(
                 "sources.{}.stale_after_secs must be between 10 and 86400 seconds",
                 source.name()
             ));
         }
+        sources.insert(source, SourceConfig { stale_after_secs });
     }
     Ok(Config {
         listen,
@@ -196,7 +198,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         allowed_hosts,
         controls: file.controls,
         lanes: file.lanes,
-        sources: file.sources,
+        sources,
     })
 }
 
@@ -209,7 +211,18 @@ pub fn render(config: &Config) -> String {
         allowed_hosts: config.allowed_hosts.clone(),
         controls: config.controls,
         lanes: config.lanes,
-        sources: config.sources.clone(),
+        sources: config
+            .sources
+            .iter()
+            .map(|(&source, config)| {
+                (
+                    source,
+                    FileSource {
+                        stale_after_secs: Some(config.stale_after_secs),
+                    },
+                )
+            })
+            .collect(),
     };
     let body = toml::to_string(&file).unwrap_or_default();
     format!(
@@ -345,13 +358,15 @@ mod tests {
     fn source_thresholds_accept_only_known_sources_and_valid_intervals() {
         let config = parse(
             "[sources.machine]\n[sources.agents]\nstale_after_secs = 10\n\
-             [sources.items]\nstale_after_secs = 86400\n[sources.questions]\n",
+             [sources.items]\nstale_after_secs = 86400\n[sources.questions]\n[sources.roadmap]\n[sources.presence]\n",
         )
         .unwrap();
         assert_eq!(config.sources[&Source::Machine].stale_after_secs, 120);
         assert_eq!(config.sources[&Source::Agents].stale_after_secs, 10);
         assert_eq!(config.sources[&Source::Items].stale_after_secs, 86_400);
         assert_eq!(config.sources[&Source::Questions].stale_after_secs, 120);
+        assert_eq!(config.sources[&Source::Roadmap].stale_after_secs, 120);
+        assert_eq!(config.sources[&Source::Presence].stale_after_secs, 600);
         for setting in [
             "[sources.other]\n",
             "[sources.machine]\npath = 'elsewhere.json'\n",
