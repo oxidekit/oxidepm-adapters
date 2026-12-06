@@ -467,3 +467,9 @@ rule kind over a rolling minute. `bar_top_items` accepts 1 through 20 items.
 `oxidepm sentinel bar` prints the feed as one line of JSON. With `--json`, the
 document is the command result. Widgets can read the feed directly with
 `cat` or `jq` to avoid the daemon round trip. [Omarchy and Waybar setup](docs/omarchy-command-widget.md)
+
+## Reference
+
+See the [Sentinel reference](../docs/recipes/sentinel.md) and the
+[Run an agent fleet safely](../docs/recipes/agent-fleet.md) walkthrough for a
+short command summary and worked example.

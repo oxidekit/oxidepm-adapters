@@ -260,3 +260,9 @@ oxidepm start feeders/feed-sentinel.sh --name view-feed-sentinel
 
 It publishes `items.json` every 10 seconds by default and uses the same
 failure handling as the Guard feeder.
+
+## Reference
+
+See the [View dashboard panels reference](../docs/recipes/view.md) and the
+[Run an agent fleet safely](../docs/recipes/agent-fleet.md) walkthrough for a
+short command summary and worked example.

@@ -250,3 +250,9 @@ together. The real usage replaces the estimate when the server reports it. The s
 items is explained at most once per cooldown. An explanation is kept per bundle id, so asking
 again for the same bundle costs nothing. A bundle with no items is never sent. Only one synchronous
 model run may be in progress at a time.
+
+## Reference
+
+See the [Explainer reference](../docs/recipes/explainer.md) and the
+[Run an agent fleet safely](../docs/recipes/agent-fleet.md) walkthrough for a
+short command summary and worked example.

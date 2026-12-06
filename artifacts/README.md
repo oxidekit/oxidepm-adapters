@@ -323,3 +323,9 @@ Machine proof classes are ordered `bot-proven`, `compiled`, `unit`,
 `integration`, `container`. The judge can keep or lower the stated class.
 A result claiming `player-seen` or `owner-seen` receives an inconclusive
 verdict with `human_proof_class_not_judged` and a null proof class.
+
+## Reference
+
+See the [Artifacts reference](../docs/recipes/artifacts.md) and the
+[Run an agent fleet safely](../docs/recipes/agent-fleet.md) walkthrough for a
+short command summary and worked example.

@@ -572,3 +572,9 @@ Ledger reads replay history under the lock. If the journal is ahead of the
 snapshot, the next write refreshes the snapshot. A temporary staged line lets a
 writer finish an interrupted append when the fragment matches that line.
 `verify` reports an incomplete line until the append is recovered.
+
+## Reference
+
+See the [Ledger reference](../docs/recipes/ledger.md) and the
+[Run an agent fleet safely](../docs/recipes/agent-fleet.md) walkthrough for a
+short command summary and worked example.
