@@ -8,7 +8,10 @@ use crate::{Error, Flow};
 impl Flow<'_> {
     pub async fn consume_once(&self, uses: &mut Uses, id: &str) -> Result<Value, Error> {
         let result = self.claim(uses, id).await;
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error, Error::UsesFile | Error::PolicyChanged))
+        {
             self.record(
                 uses,
                 format!("use refused (approval {})", crate::audit_id(id)),

@@ -25,6 +25,13 @@ impl Recipient {
         }
     }
 
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Self::App { .. } => "app",
+            Self::Run => "run",
+        }
+    }
+
     pub fn valid(&self) -> bool {
         match self {
             Self::App { name, id } => check_app_name(name).is_ok() && *id != Some(0),

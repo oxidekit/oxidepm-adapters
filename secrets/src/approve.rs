@@ -61,7 +61,10 @@ impl Flow<'_> {
 
     pub async fn cancel(&self, uses: &mut Uses, id: &str) -> Result<Value, Error> {
         let result = self.cancel_grant(uses, id).await;
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|error| *error != Error::UsesFile)
+        {
             self.record(
                 uses,
                 format!("cancel refused (approval {})", crate::audit_id(id)),
@@ -86,56 +89,40 @@ impl Flow<'_> {
         self.record(uses, note).await?;
         // The inbox only cancels pending approvals. The durable revocation also
         // covers an already approved ID or an approval racing this cancellation.
-        let inbox_state = if approval.state == ApprovalState::Pending {
-            self.approvals
-                .cancel(id)
-                .await
-                .ok()
-                .map_or(approval.state, |row| row.state)
-        } else {
-            approval.state
-        };
-        Ok(json!({ "id": id, "state": "cancelled", "inbox_state": inbox_state }))
+        let inbox_cancelled =
+            approval.state == ApprovalState::Pending && self.approvals.cancel(id).await.is_ok();
+        Ok(json!({ "id": id, "state": "cancelled", "inbox_cancelled": inbox_cancelled }))
     }
 
-    pub async fn status(&self, uses: &mut Uses, dry_run: bool) -> Result<Value, Error> {
+    pub async fn status(&self, uses: &Uses) -> Result<Value, Error> {
         let policy = Policy::load(self.state)?;
         let mut approvals = BTreeMap::new();
         if !uses.batches.is_empty() {
+            // Read pending first so approvals found later take precedence.
             for state in [ApprovalState::Pending, ApprovalState::Approved] {
                 self.list_active(state, &mut approvals).await?;
             }
         }
         let mut requests = Vec::new();
-        let mut changed = false;
-        for batch in &mut uses.batches {
-            let grants = std::mem::take(&mut batch.grants);
-            batch.grants = grants
-                .into_iter()
-                .filter(|grant| {
-                    if let Some(approval) = approvals
-                        .get(&grant.id)
-                        .filter(|approval| batch.matches(grant, approval))
-                    {
-                        requests.push(json!({
-                            "id": grant.id,
-                            "name": batch.name,
-                            "target": batch.target.label(),
-                            "state": approval.state,
-                            "expires_at": grant.expires,
-                        }));
-                        true
-                    } else {
-                        changed |= !grant.claiming;
-                        grant.claiming
-                    }
-                })
-                .collect();
+        for batch in &uses.batches {
+            for grant in &batch.grants {
+                if let Some(approval) = approvals
+                    .get(&grant.id)
+                    .filter(|approval| batch.matches(grant, approval))
+                {
+                    requests.push(json!({
+                        "id": grant.id,
+                        "name": batch.name,
+                        "target": batch.target.label(),
+                        "mode": batch.target.mode(),
+                        "state": approval.state,
+                        "expires_at": grant.expires,
+                    }));
+                }
+            }
         }
-        uses.batches.retain(|batch| !batch.grants.is_empty());
-        if changed && !dry_run {
-            uses.save(self.state)?;
-        }
+        // Approval decisions can move rows between pages. An omitted row
+        // must not revoke a grant. Local expiry handles durable cleanup.
         Ok(
             json!({ "policy_sha256": policy.digest(), "entries": policy.count(), "requests": requests }),
         )

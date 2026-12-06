@@ -185,7 +185,7 @@ impl SecretsService {
             uses.save(state)?;
         }
         match args.as_slice() {
-            ["status"] => flow.status(&mut uses, call.dry_run).await,
+            ["status"] => flow.status(&uses).await,
             ["request", name, options @ ..] => flow.request(&mut uses, name, options).await,
             ["use", id] => flow.consume_once(&mut uses, id).await,
             ["cancel", id] => flow.cancel(&mut uses, id).await,
@@ -203,15 +203,9 @@ pub(crate) struct Flow<'a> {
 impl Flow<'_> {
     async fn record(&self, uses: &mut Uses, note: String) -> Result<(), Error> {
         uses.note(note.clone());
-        if let Err(error) = uses.save(self.state) {
-            if let Ok(saved) = Uses::load(self.state) {
-                *uses = saved;
-            }
-            self.notify(&note).await;
-            return Err(error);
-        }
+        let saved = uses.save(self.state);
         self.notify(&note).await;
-        Ok(())
+        saved
     }
 
     async fn notify(&self, note: &str) {

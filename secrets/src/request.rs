@@ -74,6 +74,11 @@ impl Flow<'_> {
     ) -> Result<Value, Error> {
         match self.create_requests(uses, name, args).await {
             Ok(value) => Ok(value),
+            Err(Error::UsesFile) => {
+                self.notify(&format!("request denied: {}", audit_name(name)))
+                    .await;
+                Err(Error::UsesFile)
+            }
             Err(error) => {
                 self.record(uses, format!("request denied: {}", audit_name(name)))
                     .await?;
@@ -167,7 +172,6 @@ impl Flow<'_> {
         }
         if let Err(error) = uses.save(self.state) {
             let batch = uses.batches.pop().expect("batch was just added");
-            let _ = Uses::load(self.state).map(|saved| *uses = saved);
             for grant in batch.grants {
                 let _ = self.approvals.cancel(&grant.id).await;
             }
