@@ -27,14 +27,16 @@ done
 work=$(mktemp -d "$work_dir/runs.XXXXXXXX")
 suffix=${work##*.}
 suffix=${suffix,,}
-context=$work/context
+context=$(mktemp -d "$target_dir/runs-context.XXXXXXXX")
+trap 'rm -rf -- "$context"' EXIT
 export CARGO_TARGET_DIR=$target_dir CARGO_BUILD_JOBS=8 CARGO_INCREMENTAL=0
 export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
 export TMPDIR=${TMPDIR:-$work/tmp}
 mkdir -p -- "$TMPDIR"
 unset OXIDEPM_HOME OXIDEPM_SOCKET OXIDEPM_ACTOR OXIDEPM_TEST_LANDLOCK_ABI
 
-scenarios=(enable)
+scenario_names=$(PYTHONDONTWRITEBYTECODE=1 python3 "$root/runs/tests/container/results.py" names)
+mapfile -t scenarios <<< "$scenario_names"
 build_lock=()
 if [[ -n ${OXIDEPM_CONTAINER_BUILD_LOCK:-} ]]; then
     build_lock=(flock -o "$OXIDEPM_CONTAINER_BUILD_LOCK")
@@ -53,8 +55,11 @@ prepare_context() {
     copy_tracked "$core" "$context/oxidepm" Cargo.toml Cargo.lock crates || return
     copy_tracked "$root" "$context/oxidepm-adapters" Cargo.toml Cargo.lock '*/Cargo.toml' '*/src/*' \
         '*/tests/*' '*/examples/*' '*/schemas/*' '*/fixtures/*' '*/assets/*' '*/templates/*' \
-        '*/manifest.json' '*/README.md' '*/build.rs' || return
-    install -m 0644 -t "$context/proof" "$root/runs/tests/container/"{scenarios.py,fake-ssh.c} || return
+        '*/manifest.json' '*/README.md' '*/build.rs' \
+        ':!runs/tests/container/**' ':!unreal/tests/container/**' || return
+    install -m 0644 -t "$context/proof" "$root/runs/tests/container/"{scenarios.py,fake-ssh.c,run_cases.py,approval_cases.py,results.py} || return
+    install -m 0644 "$root/unreal/tests/container/scenarios.py" "$context/proof/unreal_cases.py" || return
+    install -m 0644 "$root/runs/README.md" "$context/proof/runs-readme.md" || return
 
     offline=false
     if (cd "$context/cargo-cache" &&
@@ -91,6 +96,8 @@ run_container() (
     id=$(docker create --platform "linux/$platform" --name "$name" --label "oxidepm.lane=$lane" \
         --init --network none "$name" "$arch") || return
     timeout --kill-after=10s 600s docker start --attach "$id" || rc=$?
+    mkdir -p "$work/$arch"
+    docker cp "$id:/home/proof/results/." "$work/$arch/" || rc=1
     return "$rc"
 )
 
@@ -134,9 +141,11 @@ main() {
         fi
         report_results "$arch" "$log" || rc=1
         if [[ $rc != 0 ]]; then
-            return "$rc"
+            break
         fi
     done
+    PYTHONDONTWRITEBYTECODE=1 python3 "$root/runs/tests/container/results.py" "$work" || rc=1
+    return "$rc"
 }
 
 main 2>&1 | tee "$work/results.log"

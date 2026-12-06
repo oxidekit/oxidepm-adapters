@@ -66,6 +66,7 @@ COPY oxidepm-adapters/runs/schemas/ /tests/schemas/
 COPY oxidepm-adapters/unreal/examples/ /tests/unreal-examples/
 COPY oxidepm-adapters/runs/tests/fixtures/ /tests/runs-fixtures/
 COPY oxidepm-adapters/unreal/tests/fixtures/ /tests/unreal-fixtures/
+RUN chmod -R a+rX /tests
 USER proof
 WORKDIR /home/proof
 ENTRYPOINT ["python3", "/tests/scenarios.py"]
