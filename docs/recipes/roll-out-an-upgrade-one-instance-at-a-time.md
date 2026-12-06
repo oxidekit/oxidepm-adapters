@@ -62,8 +62,8 @@ oxidepm start apps.toml
 ```
 
 ```text
-✓ Started worker-east (id: 1)
-✓ Started worker-west (id: 2)
+✓ Started worker-east (id: 5)
+✓ Started worker-west (id: 6)
 
 Started 2 apps
 ```
@@ -117,7 +117,7 @@ upgrade workers to ebbb9ea8 (2 instances)
 Plan only. Gate timeout 30s. Stability window 3s. Stops at the first failure.
 worker-east: replace "/work/upgrade-rollout/east/worker" from "/work/upgrade-rollout/dist/worker" (old SHA-256 9f800f6361e2052f4635b1f61064287038ef9a0a10bd822660047bed6c89f590, gate: process-only)
 worker-west: replace "/work/upgrade-rollout/west/worker" from "/work/upgrade-rollout/dist/worker" (old SHA-256 9f800f6361e2052f4635b1f61064287038ef9a0a10bd822660047bed6c89f590, gate: process-only)
-Plan digest: f57070f1091417d52556265056d11380e5e3867e23281cffd0b3c8c1b135b11e
+Plan digest: 83705a40824176d66b1e9e3ef461e8c1aa971039a9307dddd5bb85599baaf3fd
 ```
 
 Ask for an approval. The request prints an ID. Use it in the next two commands.
@@ -137,9 +137,9 @@ upgrade workers to ebbb9ea8 (2 instances)
 Plan only. Gate timeout 30s. Stability window 3s. Stops at the first failure.
 worker-east: replace "/work/upgrade-rollout/east/worker" from "/work/upgrade-rollout/dist/worker" (old SHA-256 9f800f6361e2052f4635b1f61064287038ef9a0a10bd822660047bed6c89f590, gate: process-only)
 worker-west: replace "/work/upgrade-rollout/west/worker" from "/work/upgrade-rollout/dist/worker" (old SHA-256 9f800f6361e2052f4635b1f61064287038ef9a0a10bd822660047bed6c89f590, gate: process-only)
-Plan digest: f57070f1091417d52556265056d11380e5e3867e23281cffd0b3c8c1b135b11e
-Approval ID: apr_2021a03652278d0abccce96c089b994b
-oxidepm approvals approve apr_2021a03652278d0abccce96c089b994b
+Plan digest: 83705a40824176d66b1e9e3ef461e8c1aa971039a9307dddd5bb85599baaf3fd
+Approval ID: apr_a9ac6c5263fd41d16ee3511f956c790d
+oxidepm approvals approve apr_a9ac6c5263fd41d16ee3511f956c790d
 ```
 
 Approve in a terminal. Piped input cannot confirm an approval. The approval
@@ -153,18 +153,18 @@ oxidepm approvals approve APPROVAL_ID
 ```
 
 ```text
-Approval:    apr_2021a03652278d0abccce96c089b994b
+Approval:    apr_a9ac6c5263fd41d16ee3511f956c790d
 State:       pending
 Requester:   adapter:runs-upgrade (via adapter)
 Kind:        runs.upgrade
 Subject:     upgrade workers to ebbb9ea8 (2 instances)
-SHA-256:     f57070f1091417d52556265056d11380e5e3867e23281cffd0b3c8c1b135b11e
+SHA-256:     83705a40824176d66b1e9e3ef461e8c1aa971039a9307dddd5bb85599baaf3fd
 Purpose:     Approve the rolling replacement of the listed files and restart of the opted-in apps.
-Created:     2026-12-06T04:37:30.430679685Z
-Expires:     2026-12-06T04:47:30.430679685Z
+Created:     2026-12-06T05:13:00.572164276Z
+Expires:     2026-12-06T05:23:00.572164276Z
 
 Type 'approve' to confirm: approve
-apr_2021a03652278d0abccce96c089b994b approved
+apr_a9ac6c5263fd41d16ee3511f956c790d approved
 ```
 
 Apply the approved plan from the same directory. The adapter rebuilds the plan
@@ -249,9 +249,9 @@ upgrade workers-broken to eabe61fe (2 instances)
 Plan only. Gate timeout 30s. Stability window 3s. Stops at the first failure.
 worker-east: replace "/work/upgrade-rollout/east/worker" from "/work/upgrade-rollout/dist/worker-broken" (old SHA-256 ebbb9ea8fa01ecb396d8b9e24bed64bc4598e65ee31791ed3e5797e2a928d579, gate: process-only)
 worker-west: replace "/work/upgrade-rollout/west/worker" from "/work/upgrade-rollout/dist/worker-broken" (old SHA-256 ebbb9ea8fa01ecb396d8b9e24bed64bc4598e65ee31791ed3e5797e2a928d579, gate: process-only)
-Plan digest: 2e0ce1ca7f0e330bb9f70ef6dd7b4ba0a5b868bc28872a6732893380435cbe04
-Approval ID: apr_e80cc24e76451f0c7126e83d8b6d2528
-oxidepm approvals approve apr_e80cc24e76451f0c7126e83d8b6d2528
+Plan digest: 81f7fe3d4d266a61a9e3291b10e3df47c216ee27f3d6d293a2a89bef343e315c
+Approval ID: apr_88105fa218fb52f7718108dad90636a8
+oxidepm approvals approve apr_88105fa218fb52f7718108dad90636a8
 ```
 
 ```sh
@@ -261,18 +261,18 @@ oxidepm approvals approve APPROVAL_ID
 ```
 
 ```text
-Approval:    apr_e80cc24e76451f0c7126e83d8b6d2528
+Approval:    apr_88105fa218fb52f7718108dad90636a8
 State:       pending
 Requester:   adapter:runs-upgrade (via adapter)
 Kind:        runs.upgrade
 Subject:     upgrade workers-broken to eabe61fe (2 instances)
-SHA-256:     2e0ce1ca7f0e330bb9f70ef6dd7b4ba0a5b868bc28872a6732893380435cbe04
+SHA-256:     81f7fe3d4d266a61a9e3291b10e3df47c216ee27f3d6d293a2a89bef343e315c
 Purpose:     Approve the rolling replacement of the listed files and restart of the opted-in apps.
-Created:     2026-12-06T04:37:36.846882823Z
-Expires:     2026-12-06T04:47:36.846882823Z
+Created:     2026-12-06T05:13:21.991916673Z
+Expires:     2026-12-06T05:23:21.991916673Z
 
 Type 'approve' to confirm: approve
-apr_e80cc24e76451f0c7126e83d8b6d2528 approved
+apr_88105fa218fb52f7718108dad90636a8 approved
 ```
 
 The first failed gate ends the rollout. The adapter restores the previous file

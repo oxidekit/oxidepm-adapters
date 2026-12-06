@@ -105,7 +105,7 @@ oxidepm runs-campaign start soak.toml --budget 1000
 ```text
 paused
 campaign nightly paused
-smoke passed 3s - (pgid 3244)
+smoke passed 3s - (pgid 6413)
 soak pending 0s -
 Processes in a new session are not ended by the campaign. Check `oxidepm reap --all --list`.
 spent 3s and 1 units
@@ -123,13 +123,13 @@ oxidepm runs-campaign step nightly --budget 1000
 ```text
 PASS
 campaign nightly passed
-smoke passed 3s - (pgid 3244)
-soak passed 6s - (pgid 3284)
+smoke passed 3s - (pgid 6413)
+soak passed 6s - (pgid 6453)
 Processes in a new session are not ended by the campaign. Check `oxidepm reap --all --list`.
 spent 9s and 2 units
-summary runs/summaries/r1a249a5308a-0cd00001.json
-sha256 da406bc612df467edd4f62cced2afc538de5cd638d0a1210155055d57423dff2
-{"kind":"gate","ref":"runs/summaries/r1a249a5308a-0cd00001.json","checksum":"da406bc612df467edd4f62cced2afc538de5cd638d0a1210155055d57423dff2"}
+summary runs/summaries/r1a249c5ebe0-19310001.json
+sha256 0cb5fa92783a106d750020fd6d9b4fd7de5fdcbe3aae5c1759ee720245c2d8c1
+{"kind":"gate","ref":"runs/summaries/r1a249c5ebe0-19310001.json","checksum":"0cb5fa92783a106d750020fd6d9b4fd7de5fdcbe3aae5c1759ee720245c2d8c1"}
 ```
 
 `report` shows the verdict, each row's seconds and failure code, the units
@@ -145,12 +145,12 @@ oxidepm runs-campaign report nightly
 ```text
 PASS
 campaign nightly passed
-smoke passed 3s - (pgid 3244)
-soak passed 6s - (pgid 3284)
+smoke passed 3s - (pgid 6413)
+soak passed 6s - (pgid 6453)
 Processes in a new session are not ended by the campaign. Check `oxidepm reap --all --list`.
 spent 9s and 2 units
-summary runs/summaries/r1a249a5308a-0cd00001.json
-sha256 da406bc612df467edd4f62cced2afc538de5cd638d0a1210155055d57423dff2
+summary runs/summaries/r1a249c5ebe0-19310001.json
+sha256 0cb5fa92783a106d750020fd6d9b4fd7de5fdcbe3aae5c1759ee720245c2d8c1
 ```
 
 A campaign that covered only some of its declared areas, for example with
@@ -218,15 +218,15 @@ oxidepm start worker.toml
 mkdir results
 printf '#!/bin/sh\nexit 0\n' > local-check
 chmod +x local-check
-oxidepm runs-soak watch nightly --app worker --disk-dir results \
+oxidepm runs-soak watch nightly-soak --app worker --disk-dir results \
   --slice 3 --interval 1 --max-rss-mib 512 -- ./local-check
 ```
 
 ```text
-✓ Started worker (id: 3)
+✓ Started worker (id: 7)
 
 Started 1 apps
-soak nightly: 3 samples
+soak nightly-soak: 3 samples
 ```
 
 A real slice defaults to 3000 seconds with a 30-second interval. Read the
@@ -237,13 +237,13 @@ taken, like the first memory reading of a new app, is null too.
 ```sh
 # example: soak-watch
 # expect: exit 0, text no alarms
-oxidepm runs-soak series nightly --last 2
-oxidepm runs-soak show nightly
+oxidepm runs-soak series nightly-soak --last 2
+oxidepm runs-soak show nightly-soak
 ```
 
 ```text
-{"seq":2,"t_ms":1796531898514,"rss_bytes":null,"fds":null,"disk_bytes":null,"probe_ms":20,"gone":false}
-{"seq":3,"t_ms":1796531899514,"rss_bytes":1708032,"fds":null,"disk_bytes":null,"probe_ms":20,"gone":false}
+{"seq":2,"t_ms":1796534043590,"rss_bytes":1441792,"fds":null,"disk_bytes":null,"probe_ms":20,"gone":false}
+{"seq":3,"t_ms":1796534044590,"rss_bytes":1441792,"fds":null,"disk_bytes":null,"probe_ms":20,"gone":false}
 no alarms
 ```
 

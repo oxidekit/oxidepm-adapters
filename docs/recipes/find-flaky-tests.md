@@ -50,11 +50,11 @@ each run and a 3000-second budget in total. Change them with `--runs`,
 ```sh
 # example: flaky-scan
 # expect: exit 0, text dry run
-oxidepm --dry-run runs-flaky scan timing --runs 20 -- ./run-timing-test
+oxidepm --dry-run runs-flaky scan unit-timing --runs 20 -- ./run-timing-test
 ```
 
 ```text
-dry run: would run the command up to 20 times for timing
+dry run: would run the command up to 20 times for unit-timing
 ```
 
 A scan fails, with exit code 1, when a test fails without an excuse, when the
@@ -63,11 +63,11 @@ command errors, or when the scan is incomplete.
 ```sh
 # example: flaky-scan
 # expect: exit 1, verdict flaky
-oxidepm runs-flaky scan timing --runs 20 -- ./run-timing-test
+oxidepm runs-flaky scan unit-timing --runs 20 -- ./run-timing-test
 ```
 
 ```text
-scan timing: completed 20 of 20 runs, 0 unparsed
+scan unit-timing: completed 20 of 20 runs, 0 unparsed
 sample flaky 70.0% failed on runs [2, 5, 9, 12, 15, 19]
 ```
 
@@ -87,7 +87,7 @@ the entry is shown in the scan and no longer excuses the failure.
 ```sh
 # example: flaky-scan
 # expect: exit 0, text saved known test
-oxidepm runs-flaky known add timing sample \
+oxidepm runs-flaky known add unit-timing sample \
   --reason "Timing test is noisy on shared runners" \
   --expires "$(date -u -d '+30 days' +%F)"
 ```
@@ -99,7 +99,7 @@ saved known test
 ```sh
 # example: flaky-scan
 # expect: exit 0, text Timing test is noisy
-oxidepm runs-flaky known list timing
+oxidepm runs-flaky known list unit-timing
 ```
 
 ```text
@@ -112,31 +112,31 @@ Scan again. The stand-in starts counting again, so the same runs fail.
 # example: flaky-scan
 # expect: exit 0, verdict excused
 rm counter
-oxidepm runs-flaky scan timing --runs 20 -- ./run-timing-test
+oxidepm runs-flaky scan unit-timing --runs 20 -- ./run-timing-test
 ```
 
 ```text
-scan timing: completed 20 of 20 runs, 0 unparsed
+scan unit-timing: completed 20 of 20 runs, 0 unparsed
 sample excused 70.0% failed on runs [2, 5, 9, 12, 15, 19]
 ```
 
 List the recent scans with `history`. Each line has the scan time in Unix
 milliseconds, the runs completed out of the runs requested, and `pass`, `fail`
 or `incomplete`. The excused scan is a `pass`. Remove an entry with
-`oxidepm runs-flaky known remove timing sample` when the test is fixed.
+`oxidepm runs-flaky known remove unit-timing sample` when the test is fixed.
 
 ```sh
 # example: flaky-scan
 # expect: exit 0, text 20/20
-oxidepm runs-flaky history timing --last 5
+oxidepm runs-flaky history unit-timing --last 5
 ```
 
 ```text
-1796531848133 20/20 fail
-1796531848620 20/20 pass
+1796533978278 20/20 fail
+1796533978768 20/20 pass
 ```
 
-The complete latest result is `flaky/timing/latest-scan.json` in the private
+The complete latest result is `flaky/unit-timing/latest-scan.json` in the private
 adapter state directory. History keeps 200 scans.
 
 ## What is proven
