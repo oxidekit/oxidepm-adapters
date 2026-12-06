@@ -422,16 +422,16 @@ fn shell_metacharacters_in_policy_argv_are_inert() {
 }
 
 #[test]
-fn time_limit_kills_the_group_and_leftovers() {
+fn time_limit_ends_the_command_group_and_its_background_processes() {
     // The command ignores the polite signal, so the group is ended after the grace period.
-    let stubborn = r#"trap '' TERM; sleep 120 & echo "leftover $!"; cat > /dev/null; while :; do sleep 1; done"#;
+    let stubborn = r#"trap '' TERM; sleep 120 & echo "background $!"; cat > /dev/null; while :; do sleep 1; done"#;
     let Some(env) = setup("limit-value-marker", &sh(stubborn), 8) else {
         return;
     };
-    let leftover = |run: &Run| -> u32 {
+    let background = |run: &Run| -> u32 {
         run.stdout
             .lines()
-            .find_map(|line| line.strip_prefix("leftover "))
+            .find_map(|line| line.strip_prefix("background "))
             .unwrap_or_else(|| panic!("{}", run.all()))
             .parse()
             .unwrap()
@@ -447,7 +447,7 @@ fn time_limit_kills_the_group_and_leftovers() {
     let duration = used["duration_ms"].as_u64().unwrap();
     assert!((10_000..17_000).contains(&duration), "{duration}");
     assert!(elapsed >= Duration::from_secs(10));
-    let pid = leftover(&run);
+    let pid = background(&run);
     assert!(
         !alive(pid),
         "the background process outlived the time limit"
@@ -461,7 +461,7 @@ fn time_limit_kills_the_group_and_leftovers() {
         &env,
         &policy(
             &env,
-            &sh(r#"sleep 120 & echo "leftover $!"; cat > /dev/null"#),
+            &sh(r#"sleep 120 & echo "background $!"; cat > /dev/null"#),
             30,
         ),
     );
@@ -470,7 +470,7 @@ fn time_limit_kills_the_group_and_leftovers() {
     assert_eq!(run.code, 0, "{}", run.all());
     assert_eq!(used["timed_out"], false);
     assert!(used["duration_ms"].as_u64().unwrap() < 5_000);
-    assert!(!alive(leftover(&run)));
+    assert!(!alive(background(&run)));
     let run_dir = state(&env).join("run");
     assert!(processes()
         .iter()
