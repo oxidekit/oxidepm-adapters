@@ -33,6 +33,7 @@ SCENARIOS = (
     ("unreal-compare", "unreal_compare", ("unreal",)),
     ("matrix", "matrix", ()),
     ("sandbox", "sandbox", ("runs",)),
+    ("docs-examples", "docs_examples", ("runs", "runs-remote", "runs-upgrade", "unreal", "deploy")),
 )
 GROUPS = {
     "Adapter import and enable": (("enable",), None),
@@ -55,7 +56,87 @@ GROUPS = {
     "Unreal fixture": (("unreal-fixture",), "real Unreal engine"),
     "Smoke matrix library": (("matrix",), "real container engine backend"),
     "Sandbox denials": (("sandbox",), None),
+    "Recipe examples": (("docs-examples",), None),
 }
+
+
+RECIPE_ERROR = "recipe page problem"
+
+
+def recipe_blocks(markdown):
+    """Return the fenced blocks of a page as (first line number, info string, body lines)."""
+    blocks, fence, info, start, body = [], None, "", 0, []
+    for number, line in enumerate(markdown.splitlines(), 1):
+        match = re.match(r"^(`{3,}|~{3,})[ \t]*(.*?)[ \t]*$", line)
+        if fence is None:
+            if match:
+                fence, info, start, body = match.group(1), match.group(2), number, []
+        elif (match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence)
+              and not match.group(2)):
+            blocks.append((start, info, body))
+            fence = None
+        else:
+            body.append(line)
+    assert fence is None, f"{RECIPE_ERROR}: unclosed code fence from line {start}"
+    return blocks
+
+
+EXPECT = re.compile(r"^# expect: exit (\d+)(?:, (verdict|text) (\S.*))?$")
+
+
+def recipe_examples(page, markdown):
+    """Split a page into runnable examples and blocks marked as not run.
+
+    Every `sh` and `toml` block starts with `# example: NAME` (the suite runs it) or
+    `# not run: REASON`. A `toml` block also names its file with `# file: PATH`. An `sh`
+    block may state `# expect: exit N`, with `, verdict WORD` or `, text STRING` after it, on
+    the lines that follow. A page with `sh test` blocks belongs to another harness and is
+    skipped (the function returns None).
+    """
+    blocks = recipe_blocks(markdown)
+    if any(info == "sh test" for _, info, _ in blocks):
+        return None
+    examples, skipped = [], []
+    for index, (line, info, body) in enumerate(blocks):
+        if info not in ("sh", "toml"):
+            continue
+        where = f"{RECIPE_ERROR}: {page} line {line}"
+        first = body[0] if body else ""
+        if match := re.fullmatch(r"# not run: (\S.*)", first):
+            skipped.append((line, match.group(1)))
+            continue
+        match = re.fullmatch(r"# example: ([a-z0-9]+(?:-[a-z0-9]+)*)", first)
+        assert match, f"{where}: the first line must be '# example: NAME' or '# not run: REASON'"
+        example = {"page": page, "line": line, "name": match.group(1), "kind": info,
+                   "text": "\n".join(body) + "\n", "file": None, "expect": None, "output": None}
+        for row in body[1:]:
+            if row.startswith("# file: "):
+                path = row[len("# file: "):]
+                assert info == "toml" and example["file"] is None, f"{where}: unexpected '# file:'"
+                assert path and not path.startswith("/") and ".." not in path.split("/"), (
+                    f"{where}: the file must be a relative path"
+                )
+                example["file"] = path
+            elif row.startswith("# expect: "):
+                assert info == "sh" and example["expect"] is None, f"{where}: unexpected '# expect:'"
+                expect = EXPECT.fullmatch(row)
+                assert expect, f"{where}: use '# expect: exit N' with an optional ', verdict WORD'"
+                check = (expect.group(2), expect.group(3)) if expect.group(2) else None
+                example["expect"] = {"exit": int(expect.group(1)), "check": check}
+            else:
+                break
+        assert info == "sh" or example["file"], f"{where}: a toml example needs '# file: PATH'"
+        following = blocks[index + 1] if index + 1 < len(blocks) else None
+        if example["expect"] and following and following[1] == "text":
+            example["output"] = "\n".join(following[2])
+        examples.append(example)
+    return examples, skipped
+
+
+def mentions(output, word):
+    """Whether a verdict word stands alone in the output (PASS is not PARTIAL PASS)."""
+    guard = "" if word.startswith(("NOT ", "PARTIAL ")) else r"(?<!NOT )(?<!PARTIAL )"
+    return re.search(guard + r"(?<![\w-])" + re.escape(word) + r"(?![\w-])", output) is not None
 
 
 def write_json(path, value):

@@ -14,8 +14,8 @@ import traceback
 
 from approval_cases import ApprovalCases
 from results import (
-    CONTAINER, SCENARIOS, UNENFORCED, expected_verdict, fallback_summary, record, validate_summary,
-    write_json,
+    CONTAINER, SCENARIOS, UNENFORCED, expected_verdict, fallback_summary, mentions, record,
+    recipe_examples, validate_summary, write_json,
 )
 from run_cases import RunsCases, campaign_spec, checksum
 from unreal_cases import UnrealCases
@@ -23,6 +23,47 @@ from unreal_cases import UnrealCases
 
 TESTS = Path("/tests")
 ADAPTERS = ("runs", "runs-remote", "runs-upgrade", "unreal", "deploy", "ledger", "guard")
+RECIPE_PAGES = (
+    "build-and-check-an-unreal-package.md", "deploy-to-a-batocera-device.md",
+    "deploy-to-runs-remote.md", "find-flaky-tests.md", "gate-a-release.md", "publish-docs.md",
+    "roll-out-an-upgrade-one-instance-at-a-time.md", "run-a-soak-with-caps-and-resume.md",
+)
+# Stands in for the engine path that the pages show.
+PAGE_ENGINE = "/opt/engine-view"
+# Approving needs a terminal, so the recipe commands reach this wrapper first.
+APPROVAL_SHIM = r"""#!/usr/bin/env python3
+import fcntl, os, pty, select, subprocess, sys, termios
+
+REAL = "/usr/local/bin/oxidepm"
+if sys.argv[1:3] != ["approvals", "approve"]:
+    os.execv(REAL, [REAL, *sys.argv[1:]])
+
+
+def terminal():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+master, slave = pty.openpty()
+shown = b""
+with subprocess.Popen([REAL, *sys.argv[1:]], stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                      preexec_fn=terminal) as call:
+    sent = False
+    while call.poll() is None or select.select([master], [], [], 0)[0]:
+        if select.select([master], [], [], 0.2)[0]:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            shown += chunk
+            if not sent and b"to confirm: " in shown:
+                os.write(master, b"approve\n")
+                sent = True
+    _, errors = call.communicate(timeout=30)
+sys.stdout.write(shown.decode(errors="replace").replace("\r\n", "\n"))
+sys.stderr.write(errors.decode(errors="replace"))
+sys.exit(call.returncode)
+"""
 
 
 def command(*args, code=0, timeout=90, cwd=None, env=None):
@@ -108,6 +149,7 @@ class Suite(RunsCases, ApprovalCases, UnrealCases):
         self.status = None
         self.enabled = set()
         self.enforced = {}
+        self.output = None
 
     def start(self):
         os.environ.update(
@@ -298,6 +340,102 @@ class Suite(RunsCases, ApprovalCases, UnrealCases):
         except ProcessLookupError:
             pass
 
+    def docs_engine(self, project):
+        engine = project.with_name(project.name + "-engine")
+        root = engine / "Engine"
+        (root / "Build").mkdir(parents=True, exist_ok=True)
+        (root / "Build/Build.version").write_text(
+            '{"MajorVersion":5,"MinorVersion":5,"PatchVersion":1}'
+        )
+        self.install_unreal_fixture(root / "Build/BatchFiles/Linux/Build.sh", "fake-ubt")
+        self.install_unreal_fixture(root / "Build/BatchFiles/RunUAT.sh", "fake-uat")
+        return engine
+
+    def docs_packaged_games(self, project):
+        for name in ("Baseline.sh", "Candidate.sh"):
+            self.install_unreal_fixture(
+                project / name, "fake-packaged-game",
+                "export FAKE_MARKER='FIXTURE_MARKER: PASS' FAKE_DELAY_SECONDS=0.25",
+            )
+
+    def docs_examples(self):
+        """Run every marked example on the recipe pages and check what each page states."""
+        pages = {}
+        for page in sorted((TESTS / "docs/recipes").glob("*.md")):
+            parsed = recipe_examples(page.name, page.read_text())
+            if parsed is not None:
+                pages[page.name] = parsed
+        assert set(pages) == set(RECIPE_PAGES), sorted(pages)
+        shim = self.work / "shim"
+        shim.mkdir()
+        (shim / "oxidepm").write_text(APPROVAL_SHIM)
+        (shim / "oxidepm").chmod(0o755)
+        env = {
+            **os.environ, "PATH": f"{shim}:{os.environ['PATH']}", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "Fixture",
+            "GIT_COMMITTER_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.test",
+            "GIT_COMMITTER_EMAIL": "fixture@example.test",
+        }
+        preludes = {"unreal-compare": self.docs_packaged_games}
+        samples = self.output / "docs-examples"
+        samples.mkdir()
+        owners = {}
+        stale = []
+        for page, (examples, skipped) in pages.items():
+            assert examples, f"{page} has no example"
+            seen = {}
+            last = {}
+            for example in examples:
+                name = example["name"]
+                assert owners.setdefault(name, page) == page, f"example {name} is on two pages"
+                project = Path(name).resolve()
+                if name not in seen:
+                    project.mkdir()
+                    if prelude := preludes.get(name):
+                        prelude(project)
+                seen[name] = seen.get(name, 0)
+                where = f"{page} line {example['line']} ({name})"
+                if example["kind"] == "toml":
+                    target = project / example["file"]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(example["text"])
+                    continue
+                body = example["text"]
+                for token, key in (("APPROVAL_ID", "approval"), ("PLAN_ID", "plan")):
+                    if re.search(rf"\b{token}\b", body):
+                        assert key in last, f"{where}: no {token} was printed before this block"
+                        body = re.sub(rf"\b{token}\b", last[key], body)
+                if PAGE_ENGINE in body:
+                    body = body.replace(PAGE_ENGINE, str(self.docs_engine(project)))
+                done = subprocess.run(
+                    ["sh", "-ec", body], cwd=project, env=env, text=True, timeout=300,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                )
+                output = done.stdout
+                expect = example["expect"] or {"exit": 0, "check": None}
+                assert done.returncode == expect["exit"], (
+                    f"{where}: exit {done.returncode}, the page states {expect['exit']}\n{output}"
+                )
+                if check := expect["check"]:
+                    kind, word = check
+                    found = mentions(output, word) if kind == "verdict" else word in output
+                    assert found, f"{where}: the output lacks the {kind} '{word}'\n{output}"
+                    if example["output"] is not None and word not in example["output"]:
+                        stale.append(f"{where}: the sample output on the page lacks the {kind} '{word}'")
+                for key, pattern in (("approval", r"apr_[0-9a-f]{32}"), ("plan", r"ret-\d+-[0-9a-f]+")):
+                    if found_ids := re.findall(pattern, output):
+                        last[key] = found_ids[-1]
+                if example["expect"]:
+                    seen[name] += 1
+                    shown = output.replace(str(project) + "-engine", PAGE_ENGINE)
+                    shown = shown.replace(str(project), f"/work/{name}")
+                    shown = shown.replace(str(self.state), "/home/user/.oxidepm")
+                    shown = shown.replace(str(self.work), "/work")
+                    (samples / f"{Path(page).stem}.{name}.{seen[name]}.txt").write_text(shown)
+            print(f"{page}: {len(examples)} blocks run, {len(skipped)} marked as not run",
+                  file=sys.stderr)
+        assert not stale, "\n".join(stale)
+
     def matrix(self):
         for name in ("oxidepm_adapter_runs_matrix", "plan", "matrix"):
             output = self.command(TESTS / "matrix" / name).stdout
@@ -342,6 +480,7 @@ def main(arch):
     failed = None
     with tempfile.TemporaryDirectory(prefix="proof.", dir=Path.home()) as directory:
         suite = Suite(arch, Path(directory))
+        suite.output = output
         try:
             for name, method, adapters in SCENARIOS:
                 project = suite.work / name

@@ -60,6 +60,7 @@ prepare_context() {
     install -m 0644 -t "$context/proof" "$root/runs/tests/container/"{scenarios.py,fake-ssh.c,run_cases.py,approval_cases.py,results.py} || return
     install -m 0644 "$root/unreal/tests/container/scenarios.py" "$context/proof/unreal_cases.py" || return
     install -m 0644 "$root/runs/README.md" "$context/proof/runs-readme.md" || return
+    copy_tracked "$root" "$context/proof" 'docs/recipes/*.md' || return
 
     offline=false
     if (cd "$context/cargo-cache" &&
