@@ -88,9 +88,9 @@ run_container() (
     }
     trap cleanup EXIT
 
-    DOCKER_BUILDKIT=1 "${build_lock[@]}" docker build --platform "linux/$platform" --tag "$name" \
+    "${build_lock[@]}" docker build --platform "linux/$platform" --tag "$name" \
         --label "oxidepm.lane=$lane" --label "oxidepm.run=$name" \
-        --build-arg "CARGO_NET_OFFLINE=$offline" \
+        --build-arg "TARGETARCH=$platform" --build-arg "CARGO_NET_OFFLINE=$offline" \
         -f "$root/runs/tests/container/Dockerfile" "$context" || return
     image_built=1
     id=$(docker create --platform "linux/$platform" --name "$name" --label "oxidepm.lane=$lane" \
@@ -124,10 +124,16 @@ main() {
         echo 'A usable native x86_64 Docker engine is required.' >&2
         return 1
     fi
-    if docker buildx version >/dev/null 2>&1 &&
-        awk '$0 == "enabled" { found = 1 } END { exit !found }' /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null; then
-        arches+=(aarch64)
+    if docker buildx version >/dev/null 2>&1; then
+        export DOCKER_BUILDKIT=1
+        if awk '$0 == "enabled" { found = 1 } END { exit !found }' \
+            /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null; then
+            arches+=(aarch64)
+        fi
     else
+        export DOCKER_BUILDKIT=0
+    fi
+    if [[ ${#arches[@]} == 1 ]]; then
         echo 'aarch64: SKIPPED (no emulation available)'
     fi
     prepare_context || return
@@ -135,6 +141,9 @@ main() {
         case "$arch" in x86_64) platform=amd64 ;; aarch64) platform=arm64 ;; esac
         log="$work/$arch.log"
         printf 'Building and testing linux/%s\n' "$platform"
+        if [[ ${#build_lock[@]} != 0 ]] && ! flock -n "$OXIDEPM_CONTAINER_BUILD_LOCK" true; then
+            printf 'Waiting for the shared build lock (%s)\n' "$OXIDEPM_CONTAINER_BUILD_LOCK"
+        fi
         if ! run_container "$arch" "$platform" > "$log" 2>&1; then
             printf 'Container phase failed for %s (see %s)\n' "$arch" "$log"
             rc=1
