@@ -102,8 +102,9 @@ has no effect. A command cannot take arguments at use time.
 1. It checks the approval, the policy binding and the program, reads the
    value, and sets up the confinement described below. If any of these
    fails, nothing is claimed and the approval can still be used once the
-   problem is fixed. A system whose kernel cannot enforce every part of the
-   confinement refuses to start the command.
+   problem is fixed. A system whose kernel cannot enforce the file
+   restrictions and the seccomp filter described below refuses to start the
+   command.
 2. It claims the approval and records the use. From here the approval is
    spent, even if the command cannot start, fails or times out.
 3. It starts the command, confined, in its own process group, with a new
@@ -145,14 +146,28 @@ both. The adapter's other threads are not restricted. The command:
 - may write only its working directory, which is removed after the run;
 - cannot create a socket of any family, so it has no network and cannot
   reach the daemon or another local service;
-- cannot trace another process or read its memory, and cannot signal
-  processes outside its own restrictions;
+- cannot trace another process or read its memory, and, on Linux 6.12 or
+  newer, cannot signal processes outside its own restrictions;
 - can start copies of its own program. They run in the same process group
   under the same restrictions, and the time limit ends them all.
 
-These restrictions need Landlock ABI 9 or newer, which the adapter already
-needs to be enabled. Commands that need network access, other files or
-other programs cannot work under them. List only programs you trust.
+The file restrictions (what the command may read, execute and write,
+truncation included) need Landlock ABI 3 (Linux 6.2) or newer. They and the
+seccomp filter are required: a kernel that cannot enforce all of them does
+not start the command, and the approval stays unused. Newer Landlock rules
+are added where the kernel has them: TCP (ABI 4), ioctl on devices (ABI 5),
+abstract Unix sockets and signals (ABI 6), and connecting to a Unix socket
+file (ABI 9). On a kernel without them the command reaches no more sockets,
+because the seccomp filter already stops it creating a socket of any
+family, and the only devices it can open are `/dev/null` and
+`/dev/urandom`. Before Linux 6.12 (ABI 6) it can send signals to other
+processes of the same user, as any process can there. The daemon enables
+this adapter on a kernel before Landlock ABI 9 only with
+`--allow-unenforced`, because it cannot keep the adapter itself from
+connecting to Unix socket files there.
+
+Commands that need network access, other files or other programs cannot
+work under these restrictions. List only programs you trust.
 
 Other secrets commands wait while a command runs.
 
