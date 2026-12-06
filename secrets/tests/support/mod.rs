@@ -45,6 +45,7 @@ pub fn assert_confined(env: &Env, name: &str) {
     }
 }
 
+#[allow(dead_code)]
 pub fn fixture_manifest(manifest: &str) -> Value {
     let mut manifest: Value = serde_json::from_str(manifest).unwrap();
     manifest["permissions"]["requires_enforcement"] = json!(["fs_read", "fs_write", "spawn"]);

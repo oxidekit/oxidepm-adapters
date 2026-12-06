@@ -56,6 +56,12 @@ impl State {
         })
     }
 
+    pub(crate) fn write_private(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        oxidepm_adapter_kit::state::StateDir::open(&self.path)
+            .and_then(|state| state.write_private(name, bytes))
+            .map_err(|_| Error::UsesFile)
+    }
+
     pub(crate) fn local_entry<'a>(&self, path: &'a str) -> Option<&'a str> {
         let root = self.path.to_str()?.trim_end_matches('/');
         let name = path.strip_prefix(root)?.strip_prefix('/')?;
@@ -63,6 +69,14 @@ impl State {
     }
 
     pub(crate) fn read_private(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, ReadError> {
+        self.read_private_bounded(name, MAX_FILE_BYTES)
+    }
+
+    pub(crate) fn read_private_bounded(
+        &self,
+        name: &str,
+        byte_limit: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, ReadError> {
         if !valid_component(name) {
             return Err(ReadError::File);
         }
@@ -89,14 +103,14 @@ impl State {
         if !meta.is_file() || meta.uid() != self.uid || meta.mode() & 0o7777 != 0o600 {
             return Err(ReadError::File);
         }
-        if meta.len() > MAX_FILE_BYTES as u64 {
+        if meta.len() > byte_limit as u64 {
             return Err(ReadError::TooLarge);
         }
-        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_FILE_BYTES + 1));
-        file.take((MAX_FILE_BYTES + 1) as u64)
+        let mut bytes = Zeroizing::new(Vec::new());
+        file.take((byte_limit + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| ReadError::File)?;
-        if bytes.len() > MAX_FILE_BYTES {
+        if bytes.len() > byte_limit {
             return Err(ReadError::TooLarge);
         }
         Ok(bytes)

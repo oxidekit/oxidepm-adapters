@@ -5,20 +5,22 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
-use oxidepm_adapter_sdk::{run, Exit, Output, Service};
+use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
 use oxidepm_adapter_secrets::{Error, SecretsService, State};
 use serde_json::json;
 
-struct Adapter(SecretsService);
+struct Adapter {
+    secrets: SecretsService,
+    host: Host,
+}
 
 #[async_trait]
 impl Service for Adapter {
     async fn event(self: Arc<Self>, _event: EventParams) {}
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
-        let args = call.argv.iter().map(String::as_str).collect::<Vec<_>>();
         let result = if call.verb == "secrets" {
-            self.0.handle(&call.actor, &args)
+            self.secrets.invoke(&self.host, &call).await
         } else {
             Err(Error::InvalidCommand)
         };
@@ -45,10 +47,9 @@ impl Service for Adapter {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let exit = run("secrets", env!("CARGO_PKG_VERSION"), |init| {
-        Adapter(SecretsService::new(State::open(Path::new(
-            &init.paths.state,
-        ))))
+    let exit = run_with_host("secrets", env!("CARGO_PKG_VERSION"), |init, host| Adapter {
+        secrets: SecretsService::new(State::open(Path::new(&init.paths.state))),
+        host,
     })
     .await;
     if let Exit::Refused(_) = exit {

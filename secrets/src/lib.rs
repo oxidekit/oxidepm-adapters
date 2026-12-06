@@ -1,14 +1,28 @@
-//! Human-only inspection of private secret policy.
+//! Human-only policy and approval accounting for named secrets.
 #![forbid(unsafe_code)]
 
+mod approve;
+mod consume;
+mod decide;
 mod envfile;
 mod policy;
+mod request;
 mod state;
+mod uses;
 
 use std::fmt;
+use std::time::Duration;
 
-use oxidepm_adapter_kit::actor::require_human;
-use oxidepm_adapter_proto::{manifest::VerbTier, messages::ActorView};
+use oxidepm_adapter_kit::actor::{require_human, require_live};
+use oxidepm_adapter_kit::approval::{ApprovalClient, ApprovalError};
+use oxidepm_adapter_kit::audit::audit_note;
+use oxidepm_adapter_proto::messages::{ActorView, InvokeParams};
+use oxidepm_adapter_sdk::Host;
+use oxidepm_core::approval::{valid_id, ApprovalState};
+use tokio::sync::Mutex;
+
+use crate::uses::Uses;
+
 use serde_json::{json, Value};
 
 pub use envfile::{BackendError, Secret};
@@ -26,6 +40,17 @@ pub enum Error {
     InvalidPolicy,
     HumanRequired,
     InvalidCommand,
+    LiveRequired,
+    Denied(&'static str),
+    UsesFile,
+    ApprovalUnavailable,
+    ApprovalRate,
+    UnknownGrant,
+    NotApproved(ApprovalState),
+    Binding,
+    PolicyChanged,
+    AppUnavailable,
+    ClaimInProgress,
 }
 
 impl Error {
@@ -38,6 +63,25 @@ impl Error {
             Self::InvalidPolicy => "invalid_policy",
             Self::HumanRequired => "human_required",
             Self::InvalidCommand => "invalid_command",
+            Self::LiveRequired => "live_required",
+            Self::Denied(_) => "denied",
+            Self::UsesFile => "uses_file",
+            Self::ApprovalUnavailable => "approval_unavailable",
+            Self::ApprovalRate => "approval_rate",
+            Self::UnknownGrant => "unknown_grant",
+            Self::NotApproved(_) => "not_approved",
+            Self::Binding => "approval_binding",
+            Self::PolicyChanged => "policy_changed",
+            Self::AppUnavailable => "app_unavailable",
+            Self::ClaimInProgress => "claim_in_progress",
+        }
+    }
+
+    fn from_approval(error: ApprovalError) -> Self {
+        match error.code() {
+            Some("E_RATE_LIMITED") => Self::ApprovalRate,
+            Some("E_APPROVAL_NOT_FOUND") => Self::UnknownGrant,
+            _ => Self::ApprovalUnavailable,
         }
     }
 }
@@ -52,8 +96,19 @@ impl fmt::Display for Error {
             }
             Self::PolicyTooLarge => "The policy exceeds 64 KiB.",
             Self::InvalidPolicy => "The policy contains invalid or ambiguous rules.",
-            Self::HumanRequired => "Only a human actor may inspect secret policy.",
-            Self::InvalidCommand => "Expected status, list, or policy check.",
+            Self::HumanRequired => "Only a human actor may run secrets commands.",
+            Self::InvalidCommand => "Expected status, list, policy check, request NAME --purpose TEXT (--app APP | --run) [--ttl SECS] [--count N], use ID, or cancel ID.",
+            Self::LiveRequired => "This command requires a live invocation.",
+            Self::Denied(reason) => reason,
+            Self::UsesFile => "The private use records are unavailable.",
+            Self::ApprovalUnavailable => "The approval operation did not succeed.",
+            Self::ApprovalRate => "The approval inbox rate limit was reached. Try again later.",
+            Self::UnknownGrant => "No active secret request has that approval ID.",
+            Self::NotApproved(state) => return write!(out, "The approval is {}.", state.as_str()),
+            Self::Binding => "The approval does not match the secret request.",
+            Self::PolicyChanged => "The policy changed since the request.",
+            Self::AppUnavailable => "The app identity could not be checked.",
+            Self::ClaimInProgress => "An earlier claim in this request is still being resolved.",
         })
     }
 }
@@ -75,27 +130,24 @@ impl Command {
             _ => Err(Error::InvalidCommand),
         }
     }
-
-    const fn tier(&self) -> VerbTier {
-        match self {
-            Self::Status | Self::List | Self::Check => VerbTier::Caution,
-        }
-    }
 }
 
 pub struct SecretsService {
     state: Result<State, Error>,
+    flow: Mutex<()>,
 }
 
 impl SecretsService {
     pub fn new(state: Result<State, Error>) -> Self {
-        Self { state }
+        Self {
+            state,
+            flow: Mutex::new(()),
+        }
     }
 
     pub fn handle(&self, actor: &ActorView, args: &[&str]) -> Result<Value, Error> {
         require_human(actor).map_err(|_| Error::HumanRequired)?;
         let command = Command::parse(args)?;
-        debug_assert_eq!(command.tier(), VerbTier::Caution);
         let policy = Policy::load(self.state.as_ref().map_err(|error| *error)?)?;
         Ok(match command {
             Command::Status => {
@@ -107,15 +159,80 @@ impl SecretsService {
             }
         })
     }
+
+    pub async fn invoke(&self, host: &Host, call: &InvokeParams) -> Result<Value, Error> {
+        require_human(&call.actor).map_err(|_| Error::HumanRequired)?;
+        let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            ["status"] => {}
+            ["request", _, ..] | ["use" | "cancel", _] => {
+                require_live(call).map_err(|_| Error::LiveRequired)?;
+            }
+            _ => return self.handle(&call.actor, &args),
+        }
+        let state = self.state.as_ref().map_err(|error| *error)?;
+        let flow = Flow {
+            state,
+            host,
+            approvals: ApprovalClient::new(host, "secrets"),
+        };
+        let _guard = self.flow.lock().await;
+        let mut uses = Uses::load(state)?;
+        if !call.dry_run {
+            flow.reconcile_claims(&mut uses).await?;
+        }
+        if uses.prune_expired() && !call.dry_run {
+            uses.save(state)?;
+        }
+        match args.as_slice() {
+            ["status"] => flow.status(&mut uses, call.dry_run).await,
+            ["request", name, options @ ..] => flow.request(&mut uses, name, options).await,
+            ["use", id] => flow.consume_once(&mut uses, id).await,
+            ["cancel", id] => flow.cancel(&mut uses, id).await,
+            _ => Err(Error::InvalidCommand),
+        }
+    }
+}
+
+pub(crate) struct Flow<'a> {
+    state: &'a State,
+    host: &'a Host,
+    approvals: ApprovalClient<'a>,
+}
+
+impl Flow<'_> {
+    async fn record(&self, uses: &mut Uses, note: String) -> Result<(), Error> {
+        uses.note(note.clone());
+        if let Err(error) = uses.save(self.state) {
+            if let Ok(saved) = Uses::load(self.state) {
+                *uses = saved;
+            }
+            self.notify(&note).await;
+            return Err(error);
+        }
+        self.notify(&note).await;
+        Ok(())
+    }
+
+    async fn notify(&self, note: &str) {
+        // The daemon records a generic event. The detailed note is private state.
+        let _ = tokio::time::timeout(Duration::from_secs(2), audit_note(self.host, note)).await;
+    }
+}
+
+fn audit_id(id: &str) -> &str {
+    if valid_id(id) {
+        id
+    } else {
+        "invalid ID"
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use oxidepm_adapter_kit::manifest_check::{assert_guarded_manifest, Allowances};
-    use oxidepm_adapter_proto::manifest::{Manifest, VerbMode};
+    use oxidepm_adapter_proto::manifest::{Manifest, VerbMode, VerbTier};
     use oxidepm_adapter_proto::permissions::{HostScope, NetworkMode, SpawnMode};
-
-    use super::*;
 
     #[test]
     fn complete_command_policy_matches_manifest() {
@@ -129,10 +246,9 @@ mod tests {
         };
         assert_eq!(verb.name, "secrets");
         assert_eq!(verb.mode, VerbMode::Relayed);
-        assert!(!verb.writes && verb.dry_run);
-        for argv in [&["status"][..], &["list"], &["policy", "check"]] {
-            assert_eq!(Command::parse(argv).unwrap().tier(), verb.tier);
-        }
+        assert!(verb.writes && verb.dry_run);
+        assert_eq!(verb.tier, VerbTier::Caution);
+        assert!(!manifest.ai_driven);
         assert!(manifest.provides.serves.is_empty());
         let permissions = manifest.permissions;
         assert_eq!(permissions.host.scope, HostScope::OptedIn);

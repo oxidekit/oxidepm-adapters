@@ -1,6 +1,7 @@
 # Secret policy
 
-This optional adapter lets a person inspect policy for named secret references.
+This optional adapter lets a person inspect policy and manage approvals for named
+secret references.
 A process running as your Linux user can read files this adapter can read,
 change the policy, and use the daemon's human socket. Use a separate OS identity
 to isolate an untrusted process from those files and the human socket.
@@ -32,10 +33,36 @@ optional `exec` is an exact argv array starting with an absolute executable.
 The TTL range is 1–3,600 seconds. The permitted use range is 1–1,000. Value
 length is measured in UTF-8 bytes with a minimum setting of six.
 
-Use `oxidepm secrets status` for the policy digest and entry count,
+Use `oxidepm secrets status` for the policy digest, entry count and approvals,
 `oxidepm secrets list` for selector and purpose metadata, or
 `oxidepm secrets policy check` to validate the file. The commands also
 work as dry runs. They inspect policy metadata only.
+
+## Request and use
+
+1. `oxidepm secrets request NAME --purpose TEXT (--app APP | --run) [--ttl SECS] [--count N]` checks the exact policy purpose and recipient, then creates a request bound to the current policy and, for `--run`, the configured argv.
+2. `oxidepm approvals show ID` displays the pending request, its binding digest and expiry.
+3. `oxidepm approvals approve ID` records confirmation from a terminal on the same account. This is a deliberate second step by that account.
+4. `oxidepm secrets use ID` checks the current binding, claims the approval once and records the use. This command performs approval accounting only.
+
+An app request binds the registered app ID when available. A request by name
+before registration requires an explicit name rule. A registered app's tags
+and identity are checked again at use. A run request binds the exact policy
+argv without including it in the approval subject or in status.
+
+The requested TTL is capped by policy and subject to the daemon's inbox limit.
+The count defaults to one and cannot exceed the policy's `max_uses`. Each
+requested use creates a separate approval ID and requires its own confirmation.
+The inbox applies its pending and rate limits to each ID. Approvals expire and
+each can be claimed once.
+
+`oxidepm secrets status` lists pending and approved requests with their expiry.
+Pending requests survive a restart. A policy edit invalidates older bindings.
+`oxidepm secrets cancel ID` revokes a request in the adapter and cancels it in
+the inbox while it is pending. An inbox row already approved remains visible
+there until expiry, with its local grant revoked. Private `uses.json` holds
+active grants and the most recent 1,024 detailed audit notes. The daemon audit
+records the approval transitions and generic adapter notes.
 
 ## State-local envfiles
 

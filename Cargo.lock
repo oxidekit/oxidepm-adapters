@@ -2294,6 +2294,7 @@ name = "oxidepm-adapter-secrets"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "oxidepm-adapter-kit",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",

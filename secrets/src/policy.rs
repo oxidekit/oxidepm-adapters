@@ -22,13 +22,13 @@ pub(crate) enum Backend {
 pub(crate) struct Entry {
     pub backend: Backend,
     pub key: String,
-    purpose: String,
+    pub(crate) purpose: String,
     apps: Vec<String>,
-    exec: Option<Vec<String>>,
+    pub(crate) exec: Option<Vec<String>>,
     #[serde(default = "default_ttl")]
-    ttl_secs: u32,
+    pub(crate) ttl_secs: u32,
     #[serde(default = "default_max_uses")]
-    max_uses: u32,
+    pub(crate) max_uses: u32,
     #[serde(default = "default_min_length")]
     pub min_length: usize,
 }
@@ -116,6 +116,10 @@ impl<'a> Policy<'a> {
         allowed.then_some(entry)
     }
 
+    pub(crate) fn entry(&self, name: &str) -> Option<&Entry> {
+        self.entries.get(name)
+    }
+
     pub(crate) fn count(&self) -> usize {
         self.entries.len()
     }
@@ -139,7 +143,7 @@ impl<'a> Policy<'a> {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
