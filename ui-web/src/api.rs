@@ -408,6 +408,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/agents", get(agents))
         .route("/api/items", get(items))
         .route("/api/questions", get(questions))
+        .route("/api/roadmap", get(roadmap_index))
+        .route("/api/roadmap/:name", get(roadmap))
+        .route("/api/presence", get(presence))
         .merge(inbox::routes())
         .route("/api/processes", get(list).post(start))
         .route("/api/processes/:selector", get(show).delete(delete))
@@ -629,6 +632,29 @@ async fn items(State(sh): State<Arc<Shared>>) -> axum::Json<SourceResponse<Items
 
 async fn questions(State(sh): State<Arc<Shared>>) -> axum::Json<SourceResponse<Inbox>> {
     source_response(sh.scan_source(Inbox::load).await)
+}
+
+async fn roadmap_index(State(sh): State<Arc<Shared>>) -> axum::Json<Value> {
+    reported_source(sh.scan_source(Sources::roadmap_index).await)
+}
+
+async fn roadmap(State(sh): State<Arc<Shared>>, Path(name): Path<String>) -> axum::Json<Value> {
+    reported_source(sh.scan_source(move |sources| sources.roadmap(&name)).await)
+}
+
+async fn presence(State(sh): State<Arc<Shared>>) -> axum::Json<Value> {
+    reported_source(
+        sh.scan_source(|sources| sources.presence(chrono::Utc::now()))
+            .await,
+    )
+}
+
+fn reported_source(file: Result<Option<Value>, Unavailable>) -> axum::Json<Value> {
+    axum::Json(match file {
+        Ok(Some(data)) => data,
+        Ok(None) => json!({"status": "unavailable"}),
+        Err(Unavailable) => json!({"status": "unavailable", "reason": "bad_shape"}),
+    })
 }
 
 fn source_response<T: Default>(

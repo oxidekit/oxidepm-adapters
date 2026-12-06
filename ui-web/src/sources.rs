@@ -17,6 +17,11 @@ use serde_json::Value;
 
 use crate::config::SourcesConfig;
 
+mod presence;
+mod roadmap;
+
+const QUESTIONS: &str = "questions.jsonl";
+
 const MAX_FILES: usize = 256;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_DEPTH: usize = 8;
@@ -49,6 +54,8 @@ pub enum Source {
     Agents,
     Items,
     Questions,
+    Roadmap,
+    Presence,
 }
 
 impl Source {
@@ -58,15 +65,25 @@ impl Source {
             Self::Agents => "agents",
             Self::Items => "items",
             Self::Questions => "questions",
+            Self::Roadmap => "roadmap",
+            Self::Presence => "presence",
         }
     }
 
-    fn filename(self) -> &'static str {
+    fn json_filename(self) -> Option<&'static str> {
         match self {
-            Self::Machine => "machine.json",
-            Self::Agents => "agents.json",
-            Self::Items => "items.json",
-            Self::Questions => "questions.jsonl",
+            Self::Machine => Some("machine.json"),
+            Self::Agents => Some("agents.json"),
+            Self::Items => Some("items.json"),
+            Self::Presence => Some("presence.json"),
+            Self::Roadmap | Self::Questions => None,
+        }
+    }
+
+    fn default_stale_after_secs(self) -> u64 {
+        match self {
+            Self::Presence => 600,
+            _ => crate::config::SourceConfig::default().stale_after_secs,
         }
     }
 }
@@ -168,7 +185,7 @@ impl Sources {
         source: Source,
         parse: impl FnOnce(Value) -> Option<T>,
     ) -> Result<Option<SourceFile<T>>, Unavailable> {
-        let Some(fd) = self.open_file(source.filename())? else {
+        let Some(fd) = self.open_file(source.json_filename().ok_or(Unavailable)?)? else {
             return Ok(None);
         };
         let (file, _) = read_json(fd, source != Source::Items).ok_or(Unavailable)?;
@@ -180,7 +197,7 @@ impl Sources {
     }
 
     pub fn question_log(&self) -> Result<Option<JsonLog>, Unavailable> {
-        self.read_log(Source::Questions.filename(), QUESTION_TAIL_BYTES, true)
+        self.read_log(QUESTIONS, QUESTION_TAIL_BYTES, true)
     }
 
     pub fn answer_log(&self) -> Result<Option<JsonLog>, Unavailable> {
@@ -201,9 +218,24 @@ impl Sources {
     }
 
     pub fn stale_since(&self, source: Source, modified: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let config = self.config.get(&source).copied().unwrap_or_default();
-        let stale = Utc::now() - modified > TimeDelta::seconds(config.stale_after_secs as i64);
+        self.stale_since_at(source, modified, Utc::now())
+    }
+
+    fn stale_since_at(
+        &self,
+        source: Source,
+        modified: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let stale = now - modified > TimeDelta::seconds(self.stale_after_secs(source) as i64);
         stale.then_some(modified)
+    }
+
+    fn stale_after_secs(&self, source: Source) -> u64 {
+        self.config.get(&source).map_or_else(
+            || source.default_stale_after_secs(),
+            |config| config.stale_after_secs,
+        )
     }
 
     fn read_log(&self, name: &str, limit: u64, tail: bool) -> Result<Option<JsonLog>, Unavailable> {
@@ -253,7 +285,7 @@ impl Sources {
                         }
                         let modified = fs::statat(dir, filename, AtFlags::SYMLINK_NOFOLLOW)
                             .ok()
-                            .and_then(|stat| valid_file(&stat));
+                            .and_then(|stat| valid_file(&stat, MAX_FILE_BYTES));
                         let Some(modified) = modified else {
                             report.rejected += 1;
                             continue;
@@ -381,8 +413,7 @@ pub enum AnswerStorage {
 impl InboxFiles {
     pub fn questions(&self) -> Result<JsonLog, Unavailable> {
         let mut file = File::from(
-            fs::openat(&self.dir, Source::Questions.filename(), OPEN, Mode::empty())
-                .map_err(|_| Unavailable)?,
+            fs::openat(&self.dir, QUESTIONS, OPEN, Mode::empty()).map_err(|_| Unavailable)?,
         );
         let stat = check_regular(&file)?;
         read_log(&mut file, &stat, QUESTION_TAIL_BYTES, true)
@@ -464,8 +495,8 @@ impl JsonFiles {
     }
 }
 
-fn valid_file(stat: &Stat) -> Option<DateTime<Utc>> {
-    if !(0..=MAX_FILE_BYTES as i64).contains(&stat.st_size) {
+fn valid_file(stat: &Stat, limit: u64) -> Option<DateTime<Utc>> {
+    if !(0..=limit as i64).contains(&stat.st_size) {
         return None;
     }
     regular_file_modified(stat)
@@ -481,18 +512,55 @@ fn regular_file_modified(stat: &Stat) -> Option<DateTime<Utc>> {
 }
 
 fn read_json(fd: OwnedFd, redact: bool) -> Option<(JsonFile, usize)> {
-    let modified = valid_file(&fs::fstat(&fd).ok()?)?;
-    let mut bytes = Vec::new();
-    File::from(fd)
-        .take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return None;
-    }
+    let (bytes, modified) = read_json_bytes(fd, MAX_FILE_BYTES, false)?;
     let mut value = parse_json(&bytes)?;
     let redacted = if redact { sanitize(&mut value) } else { 0 };
     Some((JsonFile { value, modified }, redacted))
+}
+
+fn read_json_bytes(fd: OwnedFd, limit: u64, private: bool) -> Option<(Vec<u8>, DateTime<Utc>)> {
+    let stat = fs::fstat(&fd).ok()?;
+    let modified = valid_file(&stat, limit)?;
+    if private && stat.st_mode & 0o077 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    Some((bytes, modified))
+}
+
+fn read_strict_json(fd: OwnedFd, limit: u64) -> Result<(Vec<u8>, JsonFile), Unavailable> {
+    let (bytes, modified) = read_json_bytes(fd, limit, true).ok_or(Unavailable)?;
+    let value = parse_json(&bytes)
+        .filter(safe_public_json)
+        .ok_or(Unavailable)?;
+    Ok((bytes, JsonFile { value, modified }))
+}
+
+fn safe_public_json(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().all(|(key, value)| {
+            !key.chars().any(char::is_control) && !denied_key(key) && safe_public_json(value)
+        }),
+        Value::Array(items) => items.iter().all(safe_public_json),
+        Value::String(text) => !text.chars().any(char::is_control),
+        _ => true,
+    }
+}
+
+fn denied_key(key: &str) -> bool {
+    let key: String = key
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    DENIED_KEYS.iter().any(|part| key.contains(part))
 }
 
 fn parse_json(bytes: &[u8]) -> Option<Value> {
@@ -518,12 +586,7 @@ fn sanitize(value: &mut Value) -> usize {
             let mut redacted = 0;
             fields.retain(|key, value| {
                 redacted += sanitize(value);
-                let key: String = key
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
-                let denied = DENIED_KEYS.iter().any(|part| key.contains(part));
+                let denied = denied_key(key);
                 redacted += usize::from(denied);
                 !denied
             });

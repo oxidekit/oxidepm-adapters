@@ -11,6 +11,7 @@ name = "oxidepm-ui-web"
 path = "src/main.rs"
 
 [dependencies]
+oxidepm-adapter-ledger = { path = "../ledger" }
 oxidepm-adapter-sdk = { path = "../sdk" }
 oxidepm-adapter-proto = { workspace = true }
 oxidepm-core = { workspace = true }

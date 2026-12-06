@@ -196,15 +196,28 @@ pub struct Live {
     pub at: u64,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct LiveValue {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     done: Option<u64>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     total: Option<u64>,
     stale: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     reason: Option<StaleReason>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+impl LiveValue {
+    pub(crate) fn counts_within_bounds(self) -> bool {
+        [self.done, self.total]
+            .into_iter()
+            .flatten()
+            .all(|count| count <= MAX_TOTAL)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StaleReason {
     Missing,

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "generated_at": 1700000000000,
+  "hosts": [{
+    "host": "build-host",
+    "updated_at": 1699999300000,
+    "agents": [{
+      "agent": "compile-worker",
+      "terminal": "build-pane",
+      "model": "local-model",
+      "account_mask": "ab***-***",
+      "identity_checked_at": 1699999940000,
+      "meter_pct": 62,
+      "state": "working",
+      "last_output_at": 1699999985000,
+      "stuck": true
+    }, {
+      "agent": "queue-worker",
+      "state": "waiting",
+      "stuck": false
+    }]
+  }]
+}

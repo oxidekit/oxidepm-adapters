@@ -2394,6 +2394,7 @@ dependencies = [
  "hyper 1.13.0",
  "hyper-util",
  "nix",
+ "oxidepm-adapter-ledger",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
  "oxidepm-core",

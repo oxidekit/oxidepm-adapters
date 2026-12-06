@@ -1,11 +1,13 @@
 //! The public projection of a ledger.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::io;
 
 use oxidepm_adapter_proto::limits::Limits;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::evidence::{Evidence, EvidenceKind, EvidenceLink};
 use crate::feeders::{Live, LiveValue};
@@ -14,7 +16,8 @@ use crate::row::check_id;
 use crate::stale::DAY_MS;
 use crate::{Ledger, Row, RowState};
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublicExport<'a> {
     schema_version: u8,
     name: &'a str,
@@ -22,12 +25,16 @@ pub struct PublicExport<'a> {
     road_version: u32,
     percent: u8,
     finished_rows: u64,
+    #[serde(borrow, deserialize_with = "Deserialize::deserialize")]
     road_jump: Option<PublicRoadJump<'a>>,
+    #[serde(borrow)]
     rows: Vec<PublicRow<'a>>,
+    #[serde(borrow, deserialize_with = "Deserialize::deserialize")]
     next_after: Option<&'a str>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublicRow<'a> {
     id: &'a str,
     title: &'a str,
@@ -36,14 +43,18 @@ pub struct PublicRow<'a> {
     state: RowState,
     steps: u8,
     weight: u32,
-    depends_on: &'a [String],
+    depends_on: Cow<'a, [String]>,
     detail_public: &'a str,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     stale: Option<PublicStale>,
+    #[serde(borrow)]
     evidence: Vec<PublicEvidence<'a>>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     live: Option<LiveValue>,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct PublicRoadJump<'a> {
     before_percent: u8,
     after_percent: u8,
@@ -51,16 +62,18 @@ struct PublicRoadJump<'a> {
     at: u64,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct PublicStale {
     since_days: u64,
     after_days: u32,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PublicEvidence<'a> {
     pub(crate) kind: EvidenceKind,
-    #[serde(rename = "ref")]
+    #[serde(rename = "ref", borrow, deserialize_with = "Deserialize::deserialize")]
     pub(crate) reference: Option<&'a str>,
 }
 
@@ -119,7 +132,7 @@ pub fn public_export(ledger: &Ledger, now: u64) -> PublicExport<'_> {
                 state: *state,
                 steps: *steps,
                 weight: *weight,
-                depends_on,
+                depends_on: Cow::Borrowed(depends_on),
                 detail_public,
                 stale,
                 evidence,
@@ -143,12 +156,15 @@ pub fn public_export(ledger: &Ledger, now: u64) -> PublicExport<'_> {
 
 pub(crate) fn public_evidence(link: &EvidenceLink) -> PublicEvidence<'_> {
     let reference = link.reference.as_str();
-    let public_ref = matches!(link.kind, EvidenceKind::Commit | EvidenceKind::Decision)
-        && public_token(reference);
+    let public_ref = allows_public_ref(link.kind, reference);
     PublicEvidence {
         kind: link.kind,
         reference: public_ref.then_some(reference),
     }
+}
+
+fn allows_public_ref(kind: EvidenceKind, reference: &str) -> bool {
+    matches!(kind, EvidenceKind::Commit | EvidenceKind::Decision) && public_token(reference)
 }
 
 pub(crate) fn public_token(value: &str) -> bool {
@@ -168,6 +184,31 @@ pub struct Selection<'view, 'data> {
 }
 
 impl<'data> PublicExport<'data> {
+    /// Read a complete export assembled from one or more pages.
+    pub fn from_complete_json(value: &'data Value) -> Option<Self> {
+        let export = Self::deserialize(value).ok()?;
+        let valid = export.schema_version == 1
+            && check_id(export.name).is_ok()
+            && export.road_version > 0
+            && export.percent <= 100
+            && export.next_after.is_none()
+            && export.road_jump.is_none_or(|jump| {
+                jump.before_percent <= 100
+                    && jump.after_percent <= 100
+                    && (1..=1024).contains(&jump.reason.chars().count())
+            })
+            && export.rows.iter().all(PublicRow::valid);
+        valid.then_some(export)
+    }
+
+    pub fn name(&self) -> &str {
+        self.name
+    }
+
+    pub fn percent(&self) -> u8 {
+        self.percent
+    }
+
     pub fn set_live(&mut self, readings: &BTreeMap<&str, Live>) {
         for row in &mut self.rows {
             row.live = readings.get(row.id).map(|reading| reading.value);
@@ -217,6 +258,23 @@ impl<'data> PublicExport<'data> {
             "{}: {}% (road {})",
             self.name, self.percent, self.road_version
         )
+    }
+}
+
+impl PublicRow<'_> {
+    fn valid(&self) -> bool {
+        check_id(self.id).is_ok()
+            && !self.title.is_empty()
+            && self.steps <= 10
+            && self.weight > 0
+            && self.depends_on.iter().all(|id| check_id(id).is_ok())
+            && self.stale.as_ref().is_none_or(|stale| stale.after_days > 0)
+            && self.evidence.iter().all(|evidence| {
+                evidence
+                    .reference
+                    .is_none_or(|reference| allows_public_ref(evidence.kind, reference))
+            })
+            && self.live.is_none_or(|live| live.counts_within_bounds())
     }
 }
 
