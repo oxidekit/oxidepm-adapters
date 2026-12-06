@@ -1,0 +1,48 @@
+name: Runs container proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: Core branch, tag, or commit to test
+        type: string
+  schedule:
+    - cron: "53 9 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CORE_REPOSITORY: ${{ vars.CORE_REPOSITORY || format('{0}/oxidepm', github.repository_owner) }}
+
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: oxidepm-adapters
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CORE_REPOSITORY }}
+          ref: ${{ inputs.core_ref || 'prod' }}
+          path: oxidepm
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run the container scenarios
+        working-directory: oxidepm-adapters
+        env:
+          OXIDEPM_DOCKER_LANE: ci
+        run: runs/tests/container/run.sh "$RUNNER_TEMP/runs-container" "$RUNNER_TEMP/runs-target"
+      - name: Upload container proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runs-container-proof
+          path: |
+            ${{ runner.temp }}/runs-container/runs.*/proof-levels.json
+            ${{ runner.temp }}/runs-container/runs.*/proof-levels.md
+            ${{ runner.temp }}/runs-container/runs.*/results.log
+            ${{ runner.temp }}/runs-container/runs.*/*/runs-summary.json
