@@ -2,17 +2,24 @@
 
 ## What the manifest allows
 
-The adapter may start ANY program. The program is the one exact command
-that your private policy names for a run request, so the manifest cannot
-list it in advance. That program receives the secret on its standard input.
+The adapter may start ANY program in the system directories (`/usr`,
+`/lib`). The program is the one exact command that your private policy names
+for a run request, so the manifest cannot list it in advance. That program
+receives the secret on its standard input.
 
-Everything else is narrow. The adapter and the programs it starts have no
-network, read only system directories (`/usr`, `/lib`) and the adapter's own
-state directory, and write only that state directory. Programs elsewhere
-cannot be read and so cannot be started. The host access is opted-in and
-read-only. The manifest grants no events, passed variables or pathname
-sockets. The adapter requires filesystem and network enforcement. Spawning
-cannot be reported as enforced, because any program may be started.
+Everything else is narrow. The adapter has no network, reads only system
+directories and its own state directory, and writes only that state
+directory. Programs elsewhere cannot be read and so cannot be started. The
+host access is opted-in and read-only. The manifest grants no events, passed
+variables or pathname sockets. The adapter requires filesystem and network
+enforcement. Spawning cannot be reported as enforced, because any program may
+be started.
+
+The command it starts is confined further, separately from the adapter (see
+[Approved commands](#approved-commands)): it cannot read or change the policy,
+any secret's source file or the adapter's records, cannot open a socket of any
+kind, and writes only an empty working directory of its own. It can start
+copies of its own program, and the time limit ends them.
 
 The service starts disabled after local import. Enabling it requires a
 person's consent, and the consent prompt marks the program grant as broad.
@@ -84,21 +91,26 @@ anywhere in it, so `/usr/bin/bash` rather than `/bin/sh` on most systems.
 The policy is refused when the program is inside the adapter state
 directory or a `.password-store` directory, or when the program or a
 directory above it is owned by a user other than root and you, or is
-writable by group or others. Arguments are fixed in the policy and passed
-as they are, without a shell, so shell syntax in them has no effect. A
-command cannot take arguments at use time.
+writable by group or others. The program must be a compiled (ELF)
+executable in the system directories. A script is refused when it is used,
+because the command may not execute its interpreter. Arguments are fixed in
+the policy and passed as they are, without a shell, so shell syntax in them
+has no effect. A command cannot take arguments at use time.
 
 `oxidepm secrets use ID` then does the following, in order:
 
-1. It checks the approval, the policy binding and the program, and reads
-   the value. If any of these fails, nothing is claimed and the approval
-   can still be used once the problem is fixed.
+1. It checks the approval, the policy binding and the program, reads the
+   value, and sets up the confinement described below. If any of these
+   fails, nothing is claimed and the approval can still be used once the
+   problem is fixed. A system whose kernel cannot enforce every part of the
+   confinement refuses to start the command.
 2. It claims the approval and records the use. From here the approval is
    spent, even if the command cannot start, fails or times out.
-3. It starts the command in its own process group, with an empty private
-   working directory (`run` in the state directory), an environment of only
-   `PATH=/usr/bin:/bin` and `LANG=C`, and the value on standard input. The
-   input is closed after the value, with no newline added.
+3. It starts the command, confined, in its own process group, with a new
+   empty private working directory (a randomly named directory under `run`
+   in the state directory), an environment of only `PATH=/usr/bin:/bin` and
+   `LANG=C`, and the value on standard input. The input is closed after the
+   value, with no newline added.
 4. It stops the command at the policy TTL or 60 seconds, whichever is
    shorter: first with SIGTERM to the group, then with SIGKILL two seconds
    later. When the command ends, anything it left running in its group is
@@ -118,9 +130,29 @@ verb fails when the command does not exit with code 0.
 The value is never put in an argument, the environment, a file, a log, an
 audit note or the result. It is held in a buffer that is cleared when the
 run ends, and passed to the command through its stdin pipe. What the
-command does with the value is up to the command. It runs within the
-adapter's sandbox, so it can read the policy and the source files in the
-state directory, and it has no network. List only programs you trust.
+command does with the value is up to the command, within these limits.
+
+The command runs under restrictions of its own, on top of the adapter's
+sandbox. A short-lived thread in the adapter restricts only itself, with
+Landlock and a seccomp filter, and then starts the command, which inherits
+both. The adapter's other threads are not restricted. The command:
+
+- may read the system library directories (`/usr`, `/lib`, `/lib32`,
+  `/lib64`, the loader cache), `/dev/null`, `/dev/urandom` and its own
+  program file, and nothing else: not the state directory, the policy, the
+  source file of its own or any other secret, or the adapter's records;
+- may execute only its own program and the ELF loader that program names;
+- may write only its working directory, which is removed after the run;
+- cannot create a socket of any family, so it has no network and cannot
+  reach the daemon or another local service;
+- cannot trace another process or read its memory, and cannot signal
+  processes outside its own restrictions;
+- can start copies of its own program. They run in the same process group
+  under the same restrictions, and the time limit ends them all.
+
+These restrictions need Landlock ABI 9 or newer, which the adapter already
+needs to be enabled. Commands that need network access, other files or
+other programs cannot work under them. List only programs you trust.
 
 Other secrets commands wait while a command runs.
 
