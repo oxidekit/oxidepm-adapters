@@ -9,6 +9,7 @@ mod envfile;
 mod exec;
 mod policy;
 mod request;
+mod rotate;
 mod state;
 mod uses;
 
@@ -58,6 +59,8 @@ pub enum Error {
     RunDirectory,
     Confinement,
     StartFailed,
+    RotationsFile,
+    RotateWrite,
 }
 
 impl Error {
@@ -86,6 +89,8 @@ impl Error {
             Self::RunDirectory => "run_directory",
             Self::Confinement => "confinement_unavailable",
             Self::StartFailed => "start_failed",
+            Self::RotationsFile => "rotations_file",
+            Self::RotateWrite => "rotate_write",
         }
     }
 
@@ -109,7 +114,7 @@ impl fmt::Display for Error {
             Self::PolicyTooLarge => "The policy exceeds 64 KiB.",
             Self::InvalidPolicy => "The policy contains invalid or ambiguous rules.",
             Self::HumanRequired => "Only a human actor may run secrets commands.",
-            Self::InvalidCommand => "Expected status, list, policy check, request NAME --purpose TEXT (--app APP | --run) [--ttl SECS] [--count N], use ID, or cancel ID.",
+            Self::InvalidCommand => "Expected status, list, policy check, request NAME --purpose TEXT (--app APP | --run) [--ttl SECS] [--count N], use ID, cancel ID, rotate NAME [--ttl SECS], or rotate-apply ID.",
             Self::LiveRequired => "This command requires a live invocation.",
             Self::Denied(reason) => reason,
             Self::UsesFile => "The private use records are unavailable.",
@@ -130,6 +135,8 @@ impl fmt::Display for Error {
                 "This system cannot confine the approved command, so it was not started. The approval was not used."
             }
             Self::StartFailed => "The approved command could not be started. The approval was used.",
+            Self::RotationsFile => "The private rotation records are unavailable.",
+            Self::RotateWrite => "The rotated secret file could not be written.",
         })
     }
 }
@@ -166,8 +173,12 @@ impl SecretsService {
         }
     }
 
+    pub fn check_actor(&self, actor: &ActorView) -> Result<(), Error> {
+        require_human(actor).map_err(|_| Error::HumanRequired)
+    }
+
     pub fn handle(&self, actor: &ActorView, args: &[&str]) -> Result<Value, Error> {
-        require_human(actor).map_err(|_| Error::HumanRequired)?;
+        self.check_actor(actor)?;
         let command = Command::parse(args)?;
         let policy = Policy::load(self.state.as_ref().map_err(|error| *error)?)?;
         Ok(match command {
@@ -188,11 +199,11 @@ impl SecretsService {
         call: &InvokeParams,
         out: &Output,
     ) -> Result<Value, Error> {
-        require_human(&call.actor).map_err(|_| Error::HumanRequired)?;
+        self.check_actor(&call.actor)?;
         let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
         match args.as_slice() {
-            ["status"] => {}
-            ["request", _, ..] | ["use" | "cancel", _] => {
+            ["status"] | ["rotate", _, ..] => {}
+            ["request", _, ..] | ["use" | "cancel" | "rotate-apply", _] => {
                 require_live(call).map_err(|_| Error::LiveRequired)?;
             }
             _ => return self.handle(&call.actor, &args),
@@ -216,6 +227,11 @@ impl SecretsService {
             ["request", name, options @ ..] => flow.request(&mut uses, name, options).await,
             ["use", id] => flow.consume_once(&mut uses, id, out).await,
             ["cancel", id] => flow.cancel(&mut uses, id).await,
+            ["rotate", name, options @ ..] => {
+                flow.rotate(&mut uses, name, options, call.dry_run, out)
+                    .await
+            }
+            ["rotate-apply", id] => flow.rotate_apply(&mut uses, id).await,
             _ => Err(Error::InvalidCommand),
         }
     }

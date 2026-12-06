@@ -35,6 +35,9 @@ impl Flow<'_> {
 
     async fn claim(&self, uses: &mut Uses, id: &str, out: &Output) -> Result<Value, Error> {
         let (batch_index, grant_index) = uses.locate(id)?;
+        if matches!(uses.batches[batch_index].target, Recipient::Rotate { .. }) {
+            return Err(Error::Binding);
+        }
         if uses.batches[batch_index]
             .grants
             .iter()
@@ -48,6 +51,7 @@ impl Flow<'_> {
         let delivery = match uses.batches[batch_index].target {
             Recipient::Run => Some(self.prepare_run(&uses.batches[batch_index])?),
             Recipient::App { .. } => None,
+            Recipient::Rotate { .. } => return Err(Error::Binding),
         };
         uses.batches[batch_index].grants[grant_index].claiming = true;
         uses.save(self.state)?;
@@ -194,7 +198,17 @@ impl Flow<'_> {
             let approval = self.show(batch, &batch.grants[grant_index]).await?;
             match approval.state {
                 ApprovalState::Consumed => {
-                    self.record_claim(uses, batch_index, grant_index).await?;
+                    if matches!(batch.target, Recipient::Rotate { .. }) {
+                        let name = batch.name.clone();
+                        uses.remove(batch_index, grant_index);
+                        self.record(
+                            uses,
+                            format!("rotation claim resolved: {name} (approval {id})"),
+                        )
+                        .await?;
+                    } else {
+                        self.record_claim(uses, batch_index, grant_index).await?;
+                    }
                 }
                 ApprovalState::Approved => {}
                 _ => {

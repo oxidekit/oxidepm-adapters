@@ -101,12 +101,44 @@ fn malformed_ambiguous_and_wildcard_rules_fail_with_fixed_errors() {
         format!("{SAMPLE}\nmax_uses = 0"),
         format!("{SAMPLE}\nmax_uses = 1001"),
         format!("{SAMPLE}\nmin_length = 5"),
+        format!("{SAMPLE}\nrotate_length = 7"),
+        format!("{SAMPLE}\nrotate_length = 129"),
+        format!("{SAMPLE}\ndependants = [\"\"]"),
+        format!("{SAMPLE}\ndependants = [\"   \"]"),
+        format!("{SAMPLE}\ndependants = [\"{}\"]", "a".repeat(121)),
+        format!(
+            "{SAMPLE}\ndependants = [{}]",
+            (0..17)
+                .map(|i| format!("\"dep-{i}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     ] {
         write_private(&path, text.as_bytes());
         let error = load(&state).err().expect("invalid policy");
         assert_eq!(error, Error::InvalidPolicy);
         assert!(!format!("{error:?} {error}").contains("PRIVATE_"));
     }
+
+    // Valid dependants (up to 16 entries, including control text cleaned on display) and
+    // rotate_length within min_length..=128 load cleanly, and digest reflects changes.
+    let with_rotation = format!(
+        "{SAMPLE}\ndependants = [\"keyring unlock\", \"\\u001b[31mbackup\\u202e tool\"]\nrotate_length = 48\n"
+    );
+    write_private(&path, with_rotation.as_bytes());
+    let loaded = load(&state).expect("policy with dependants and rotate_length should load");
+    assert_eq!(loaded.digest(), digest_hex(with_rotation.as_bytes()));
+    assert_ne!(loaded.digest(), digest_hex(SAMPLE.as_bytes()));
+
+    let max_deps = format!(
+        "{SAMPLE}\ndependants = [{}]\nrotate_length = 128\n",
+        (0..16)
+            .map(|i| format!("\"dep-{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    write_private(&path, max_deps.as_bytes());
+    assert!(load(&state).is_ok());
 }
 
 #[test]

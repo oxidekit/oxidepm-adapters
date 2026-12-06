@@ -9,12 +9,14 @@ use serde_json::json;
 use crate::{policy::valid_name, Error, Policy, Target};
 
 pub(crate) const KIND: &str = "secrets.use";
+pub(crate) const ROTATE_KIND: &str = "secrets.rotate";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Recipient {
     App { name: String, id: Option<u32> },
     Run,
+    Rotate { generation: u64 },
 }
 
 impl Recipient {
@@ -22,6 +24,7 @@ impl Recipient {
         match self {
             Self::App { name, .. } => name,
             Self::Run => "run",
+            Self::Rotate { .. } => "rotate",
         }
     }
 
@@ -29,13 +32,21 @@ impl Recipient {
         match self {
             Self::App { .. } => "app",
             Self::Run => "run",
+            Self::Rotate { .. } => "rotate",
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::App { .. } | Self::Run => KIND,
+            Self::Rotate { .. } => ROTATE_KIND,
         }
     }
 
     pub fn valid(&self) -> bool {
         match self {
             Self::App { name, id } => check_app_name(name).is_ok() && *id != Some(0),
-            Self::Run => true,
+            Self::Run | Self::Rotate { .. } => true,
         }
     }
 
@@ -44,6 +55,7 @@ impl Recipient {
             Self::App { name, id: Some(id) } => format!("app:{name}:{id}"),
             Self::App { name, id: None } => format!("app:{name}"),
             Self::Run => "run".into(),
+            Self::Rotate { generation } => format!("rotate:{generation}"),
         }
     }
 
@@ -121,6 +133,7 @@ pub(crate) fn decide(
     let target = match recipient {
         Recipient::App { name, .. } => Target::App { name, tags: &tags },
         Recipient::Run => Target::Run,
+        Recipient::Rotate { .. } => return Err(Error::Binding),
     };
     if !policy.allows(name, &entry.purpose, target) {
         return Err(Error::Denied("The target is outside policy."));
@@ -141,6 +154,7 @@ pub(crate) fn binding_digest(
     let exec_digest = match target {
         Recipient::Run => digest_hex(&serde_json::to_vec(entry.exec.as_ref()?).ok()?),
         Recipient::App { .. } => String::new(),
+        Recipient::Rotate { .. } => return None,
     };
     // The name and target exclude pipes. The last two fields are fixed digests
     // (or an empty exec field), so a pipe in the purpose cannot shift a boundary.
@@ -149,6 +163,22 @@ pub(crate) fn binding_digest(
             "{KIND}|{name}|{}|{}|{}|{exec_digest}",
             target.binding(),
             entry.purpose,
+            policy.digest()
+        )
+        .as_bytes(),
+    ))
+}
+
+pub(crate) fn rotation_binding_digest(
+    policy: &Policy<'_>,
+    name: &str,
+    generation: u64,
+) -> Option<String> {
+    let entry = policy.entry(name)?;
+    let key_digest = digest_hex(entry.key.as_bytes());
+    Some(digest_hex(
+        format!(
+            "{ROTATE_KIND}|{name}|{key_digest}|{}|{generation}",
             policy.digest()
         )
         .as_bytes(),

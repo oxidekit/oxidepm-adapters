@@ -5,7 +5,7 @@ use oxidepm_adapter_proto::text::is_sha256_hex;
 use oxidepm_core::approval::{valid_id, Approval};
 use serde::{Deserialize, Serialize};
 
-use crate::decide::{Recipient, KIND};
+use crate::decide::Recipient;
 use crate::policy::valid_name;
 use crate::state::ReadError;
 use crate::{Error, State};
@@ -121,15 +121,26 @@ impl Uses {
 }
 
 impl Batch {
+    pub fn kind(&self) -> &'static str {
+        self.target.kind()
+    }
+
     pub fn subject(&self) -> String {
-        format!("{} for {}", self.name, self.target.label())
+        match self.target {
+            Recipient::Rotate { generation } => {
+                format!("rotate {} (generation {generation})", self.name)
+            }
+            Recipient::App { .. } | Recipient::Run => {
+                format!("{} for {}", self.name, self.target.label())
+            }
+        }
     }
 
     pub fn matches(&self, grant: &Grant, approval: &Approval) -> bool {
         approval.id == grant.id
             && approval.requester == "adapter:secrets"
             && approval.handler.is_none()
-            && approval.kind == KIND
+            && approval.kind == self.kind()
             && approval.subject == self.subject()
             && approval.subject_sha256.as_deref() == Some(&self.digest)
             && approval.expires_at == grant.expires

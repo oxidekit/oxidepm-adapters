@@ -5,6 +5,7 @@ use oxidepm_core::approval::{Approval, ApprovalState};
 use serde_json::{json, Value};
 
 use crate::decide::{binding_digest, decide};
+use crate::rotate::Rotations;
 use crate::uses::{Batch, Grant, Uses};
 use crate::{Error, Flow, Policy};
 
@@ -96,6 +97,7 @@ impl Flow<'_> {
 
     pub async fn status(&self, uses: &Uses) -> Result<Value, Error> {
         let policy = Policy::load(self.state)?;
+        let rotations = Rotations::load(self.state)?;
         let mut approvals = BTreeMap::new();
         if !uses.batches.is_empty() {
             // Read pending first so approvals found later take precedence.
@@ -123,9 +125,12 @@ impl Flow<'_> {
         }
         // Approval decisions can move rows between pages. An omitted row
         // must not revoke a grant. Local expiry handles durable cleanup.
-        Ok(
-            json!({ "policy_sha256": policy.digest(), "entries": policy.count(), "requests": requests }),
-        )
+        Ok(json!({
+            "policy_sha256": policy.digest(),
+            "entries": policy.count(),
+            "requests": requests,
+            "rotations": rotations.status_for(&policy),
+        }))
     }
 
     async fn list_active(

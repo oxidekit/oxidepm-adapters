@@ -1,13 +1,16 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use rustix::fs::{openat, openat2, Mode, OFlags, ResolveFlags, CWD};
+use rustix::fs::{
+    fchmod, openat, openat2, renameat, unlinkat, AtFlags, Mode, OFlags, ResolveFlags, CWD,
+};
 use rustix::io::Errno;
 use rustix::process::geteuid;
+use rustix::rand::{getrandom, GetRandomFlags};
 
 use crate::{Error, MAX_FILE_BYTES};
 
@@ -122,6 +125,76 @@ impl State {
             return Err(ReadError::TooLarge);
         }
         Ok(bytes)
+    }
+
+    /// Write `bytes` to a fresh 0600 temporary file inside the held state directory and fsync it.
+    /// Dropping the returned handle without calling [`StagedFile::commit`] removes the temp file.
+    pub(crate) fn stage_private(
+        &self,
+        target_name: &str,
+        bytes: &[u8],
+    ) -> Result<StagedFile<'_>, Error> {
+        if !valid_component(target_name) {
+            return Err(Error::RotateWrite);
+        }
+        let mut random = [0u8; 16];
+        getrandom(&mut random, GetRandomFlags::empty()).map_err(|_| Error::RotateWrite)?;
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let temp_name = format!(".{target_name}.{suffix}.tmp");
+
+        let mut file = File::from(
+            openat(
+                &self.dir,
+                &temp_name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(|_| Error::RotateWrite)?,
+        );
+        let staged = StagedFile {
+            state: self,
+            temp_name,
+            armed: true,
+        };
+        fchmod(&file, Mode::from_raw_mode(0o600)).map_err(|_| Error::RotateWrite)?;
+        file.write_all(bytes).map_err(|_| Error::RotateWrite)?;
+        file.sync_all().map_err(|_| Error::RotateWrite)?;
+        drop(file);
+        Ok(staged)
+    }
+}
+
+/// A fresh 0600 temporary file in the held state directory awaiting atomic rename.
+pub(crate) struct StagedFile<'a> {
+    state: &'a State,
+    temp_name: String,
+    armed: bool,
+}
+
+impl StagedFile<'_> {
+    /// Atomically replace `target_name` and fsync the state directory.
+    pub(crate) fn commit(mut self, target_name: &str) -> Result<(), Error> {
+        if !valid_component(target_name) {
+            return Err(Error::RotateWrite);
+        }
+        renameat(
+            &self.state.dir,
+            &self.temp_name,
+            &self.state.dir,
+            target_name,
+        )
+        .map_err(|_| Error::RotateWrite)?;
+        self.armed = false;
+        self.state.dir.sync_all().map_err(|_| Error::RotateWrite)?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = unlinkat(&self.state.dir, &self.temp_name, AtFlags::empty());
+        }
     }
 }
 

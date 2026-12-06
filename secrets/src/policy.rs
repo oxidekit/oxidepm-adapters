@@ -9,6 +9,10 @@ use crate::state::ReadError;
 use crate::{Error, State};
 
 const PURPOSE_CHARS: usize = 200;
+const MAX_DEPENDANTS: usize = 16;
+const MAX_DEPENDANT_CHARS: usize = 120;
+const DEFAULT_ROTATE_LENGTH: usize = 32;
+const MAX_ROTATE_LENGTH: usize = 128;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +35,10 @@ pub(crate) struct Entry {
     pub(crate) max_uses: u32,
     #[serde(default = "default_min_length")]
     pub min_length: usize,
+    #[serde(default)]
+    dependants: Vec<String>,
+    #[serde(default)]
+    rotate_length: Option<usize>,
 }
 
 const fn default_ttl() -> u32 {
@@ -120,6 +128,10 @@ impl<'a> Policy<'a> {
         self.entries.get(name)
     }
 
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
     pub(crate) fn count(&self) -> usize {
         self.entries.len()
     }
@@ -151,6 +163,22 @@ pub(crate) fn valid_name(name: &str) -> bool {
 }
 
 impl Entry {
+    pub(crate) fn rotate_length(&self) -> Option<usize> {
+        match self.rotate_length {
+            Some(len) => Some(len),
+            None if DEFAULT_ROTATE_LENGTH >= self.min_length => Some(DEFAULT_ROTATE_LENGTH),
+            None if self.min_length <= MAX_ROTATE_LENGTH => Some(self.min_length),
+            None => None,
+        }
+    }
+
+    pub(crate) fn cleaned_dependants(&self) -> Vec<String> {
+        self.dependants
+            .iter()
+            .map(|item| clean_line(item, MAX_DEPENDANT_CHARS))
+            .collect()
+    }
+
     fn allowed_exec(&self, state: &State) -> bool {
         self.exec
             .as_ref()
@@ -174,6 +202,14 @@ impl Entry {
             && (1..=3_600).contains(&self.ttl_secs)
             && (1..=1_000).contains(&self.max_uses)
             && self.min_length >= 6
+            && self.dependants.len() <= MAX_DEPENDANTS
+            && self.dependants.iter().all(|item| {
+                (1..=MAX_DEPENDANT_CHARS).contains(&item.chars().count())
+                    && !clean_line(item, MAX_DEPENDANT_CHARS).trim().is_empty()
+            })
+            && self
+                .rotate_length
+                .is_none_or(|len| len >= self.min_length && len <= MAX_ROTATE_LENGTH)
             && match self.backend {
                 Backend::Envfile => envfile_key(&self.key).is_some(),
                 Backend::Pass => {
