@@ -1,17 +1,29 @@
 # Secret policy
 
-This optional adapter lets a person inspect policy and manage approvals for named
-secret references.
+## What the manifest allows
+
+The adapter may start ANY program. The program is the one exact command
+that your private policy names for a run request, so the manifest cannot
+list it in advance. That program receives the secret on its standard input.
+
+Everything else is narrow. The adapter and the programs it starts have no
+network, read only system directories (`/usr`, `/lib`) and the adapter's own
+state directory, and write only that state directory. Programs elsewhere
+cannot be read and so cannot be started. The host access is opted-in and
+read-only. The manifest grants no events, passed variables or pathname
+sockets. The adapter requires filesystem and network enforcement. Spawning
+cannot be reported as enforced, because any program may be started.
+
+The service starts disabled after local import. Enabling it requires a
+person's consent, and the consent prompt marks the program grant as broad.
+
+## Overview
+
+This optional adapter lets a person inspect policy, manage approvals for named
+secret references and run approved commands with a secret.
 A process running as your Linux user can read files this adapter can read,
 change the policy, and use the daemon's human socket. Use a separate OS identity
 to isolate an untrusted process from those files and the human socket.
-
-The service starts disabled after local import. Enabling it requires a
-person's consent. Its manifest allows opted-in, read-only host access and
-filesystem reads and writes under the adapter's own state directory. It
-requires filesystem, network and spawn enforcement. Network access and
-spawning are disabled. The manifest grants no events, passed variables or
-pathname sockets.
 
 Place an owner-owned regular `policy.toml` with mode `0600` directly in the
 adapter state directory. The policy limit is 64 KiB. For example:
@@ -43,7 +55,7 @@ work as dry runs. They inspect policy metadata only.
 1. `oxidepm secrets request NAME --purpose TEXT (--app APP | --run) [--ttl SECS] [--count N]` checks the exact policy purpose and recipient, then creates a request bound to the current policy and, for `--run`, the configured argv.
 2. `oxidepm approvals show ID` displays the pending request, its binding digest and expiry.
 3. `oxidepm approvals approve ID` records confirmation from a terminal on the same account. This is a deliberate second step by that account.
-4. `oxidepm secrets use ID` checks the current binding, claims the approval once and records the use. This command performs approval accounting only.
+4. `oxidepm secrets use ID` checks the current binding, claims the approval once and records the use. For a run request it then starts the approved command, as described below. For an app request it performs approval accounting only.
 
 An app request binds the registered app ID when available. A request by name
 before registration requires an explicit name rule. A registered app's tags
@@ -64,6 +76,54 @@ there until expiry, with its local grant revoked. Private `uses.json` holds
 active grants and the most recent 1,024 detailed audit notes. The daemon audit
 records the approval transitions and generic adapter notes.
 
+## Approved commands
+
+A run request is for the `exec` command of its policy entry. Write the
+program as an absolute path that is already resolved: no symbolic link
+anywhere in it, so `/usr/bin/bash` rather than `/bin/sh` on most systems.
+The policy is refused when the program is inside the adapter state
+directory or a `.password-store` directory, or when the program or a
+directory above it is owned by a user other than root and you, or is
+writable by group or others. Arguments are fixed in the policy and passed
+as they are, without a shell, so shell syntax in them has no effect. A
+command cannot take arguments at use time.
+
+`oxidepm secrets use ID` then does the following, in order:
+
+1. It checks the approval, the policy binding and the program, and reads
+   the value. If any of these fails, nothing is claimed and the approval
+   can still be used once the problem is fixed.
+2. It claims the approval and records the use. From here the approval is
+   spent, even if the command cannot start, fails or times out.
+3. It starts the command in its own process group, with an empty private
+   working directory (`run` in the state directory), an environment of only
+   `PATH=/usr/bin:/bin` and `LANG=C`, and the value on standard input. The
+   input is closed after the value, with no newline added.
+4. It stops the command at the policy TTL or 60 seconds, whichever is
+   shorter: first with SIGTERM to the group, then with SIGKILL two seconds
+   later. When the command ends, anything it left running in its group is
+   ended too, and the working directory is removed.
+5. It shows the command's output and records the outcome with the exit
+   code in the private audit notes.
+
+The output is shown line by line, up to 64 KiB and 200 lines. Each
+occurrence of the value, and of each nonempty line of a multi-line value,
+is replaced with `<redacted>` before it is shown. Control characters are
+removed. Only literal copies are replaced: a command that transforms the
+value, for example by encoding it, can still print it. The result reports
+the exit code, the signal, whether the time limit was reached, the run time
+in milliseconds, the number of output bytes and whether output was cut. The
+verb fails when the command does not exit with code 0.
+
+The value is never put in an argument, the environment, a file, a log, an
+audit note or the result. It is held in a buffer that is cleared when the
+run ends, and passed to the command through its stdin pipe. What the
+command does with the value is up to the command. It runs within the
+adapter's sandbox, so it can read the policy and the source files in the
+state directory, and it has no network. List only programs you trust.
+
+Other secrets commands wait while a command runs.
+
 ## State-local envfiles
 
 The read-only library backend accepts an absolute `path#KEY` pointer to
@@ -72,7 +132,7 @@ regular UTF-8 file with mode `0600` and at most 64 KiB. The selected key
 must occur once. Its value must be nonempty, NUL-free and meet the
 configured byte minimum. Quoted values support escaped newlines.
 
-The backend returns an opaque, non-serializable buffer for future private
+The backend returns an opaque, non-serializable buffer for private
 delivery. Owned read and parsed value buffers are cleared when released.
 Parser intermediates, swap and copies held by other processes are outside
 that guarantee.

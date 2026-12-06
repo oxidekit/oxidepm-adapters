@@ -36,6 +36,13 @@ fn real_manifest_starts_disabled_requires_consent_and_obeys_reported_enforcement
         "{}",
         no_consent.all()
     );
+    // The grant prompt names the program grant as broad and explains it.
+    let prompt = &no_consent.stdout;
+    assert!(prompt.contains("ANY program.  [BROAD]"), "{prompt}");
+    assert!(
+        prompt.contains("this adapter may start ANY program"),
+        "{prompt}"
+    );
     assert_eq!(info(&product, NAME)["enabled"], false);
 
     let pathname = product.rpc(json!({"type":"daemon_status"}))["sandbox"]["landlock_unix_connect"]
