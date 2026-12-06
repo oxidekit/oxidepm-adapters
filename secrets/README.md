@@ -50,7 +50,10 @@ Reference names use 1–64 ASCII letters, digits, dots, underscores or
 hyphens. App names, tags and purposes match exactly, including case. The
 optional `exec` is an exact argv array starting with an absolute executable.
 The TTL range is 1–3,600 seconds. The permitted use range is 1–1,000. Value
-length is measured in UTF-8 bytes with a minimum setting of six.
+length is measured in UTF-8 bytes with a minimum setting of six. Entries may
+also list up to 16 `dependants` (1–120 characters each, shown as a rotation
+checklist) and an optional `rotate_length` (default 32, at least `min_length`
+and at most 128).
 
 Use `oxidepm secrets status` for the policy digest, entry count and approvals,
 `oxidepm secrets list` for selector and purpose metadata, or
@@ -188,3 +191,45 @@ The default OxidePM backup excludes adapter state, including these source
 files. A whole-home backup may include them. The daemon's app `env_file`
 setting is a separate configuration feature that can save environment
 values in daemon state.
+
+## Rotating a secret
+
+A person can rotate a state-local envfile secret through the same approval
+flow:
+
+1. `oxidepm secrets rotate NAME` checks the policy entry, verifies that the
+   envfile and key exist, prints the checklist of `dependants` in policy order
+   (with control characters removed) followed by three reminders, and creates
+   one approval bound to the reference name, key pointer, policy digest and
+   current generation. Running with `--dry-run` prints the checklist only and
+   creates no approval.
+2. `oxidepm approvals approve ID` records confirmation from a terminal.
+3. `oxidepm secrets rotate-apply ID` checks the binding, policy digest and
+   current generation, verifies that the key appears once on a simple unquoted
+   `KEY=value` line (quoted or multi-line values are refused with
+   `unsupported_format`), generates a new `[A-Za-z0-9]` value of
+   `rotate_length` characters from the OS random source, writes the updated
+   file to a fresh `0600` temporary file in the state directory preserving
+   every other line and comment byte for byte, consumes the approval once, and
+   atomically renames and fsyncs the file and directory.
+
+A failure before the approval is consumed leaves the approval usable and
+removes the temporary file. A failure after the approval is consumed still
+spends the approval.
+
+Important limits of rotation:
+
+- No dependants are updated automatically. Update every place listed in the
+  checklist yourself; the old value stops working here as soon as rotation is
+  applied.
+- No host or account is contacted.
+- There is no rollback. Old values are not kept.
+- Private `rotations.json` (`0600` in the state directory) records each
+  secret's `generation`, `rotated_at` timestamp, a per-secret random salt, and
+  16-hex-character HMAC-SHA256 markers of the current and previous values so
+  you can verify that the file holds a different value than before. The marker
+  is only as private as the state directory. `oxidepm secrets status` shows
+  `generation` and `rotated_at` per secret and never shows a marker.
+- Generated values stay in zeroizing memory buffers and are never printed,
+  logged, returned in command results or written to audit notes. The private
+  audit log records `rotated NAME (approval ID): generation N`.
