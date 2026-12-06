@@ -2,6 +2,8 @@
 
 `oxidepm-adapter-runs-matrix` plans and judges a smoke matrix against a caller-supplied backend. The fixture integration tests use local artifacts and in-memory container state. A real engine backend and adapter integration are separate work.
 
+The page [Gate a release](../docs/recipes/gate-a-release.md) shows where the matrix fits among the release checks.
+
 ## Matrix file
 
 The [sample matrix](tests/fixtures/matrix.toml) installs an old artifact, starts it, checks its health, updates it and uninstalls it. The [old](tests/fixtures/old.txt) and [new](tests/fixtures/new.txt) artifacts are small fixture files.

@@ -651,6 +651,15 @@ The final acknowledgement consumes the approval and records its human
 decider. `show` reports `player-seen` while the acknowledgement matches
 the saved summary and the daemon confirms the consumed approval.
 
+## Recipes
+
+Step-by-step pages with runnable examples and the proof level of each step:
+
+- [Run a soak with caps and resume](../docs/recipes/run-a-soak-with-caps-and-resume.md)
+- [Find flaky tests](../docs/recipes/find-flaky-tests.md)
+- [Gate a release](../docs/recipes/gate-a-release.md)
+- [Publish docs](../docs/recipes/publish-docs.md)
+
 ## Grant
 
 `oxidepm adapter enable runs` asks for the following, and nothing else:
@@ -686,6 +695,14 @@ The script imports seven adapters from its test bundle. The smoke matrix
 is a library. Cargo compiles its test harnesses and the same container
 runs them with the fake backend.
 
+The `docs-examples` scenario extracts every marked example from the pages in
+[docs/recipes](../docs/recipes) and runs it against the fixtures. A fenced `sh` or
+`toml` block starts with `# example: NAME` (run in order, in one directory per
+name) or `# not run: REASON`. A `toml` block adds `# file: PATH`. An `sh` block
+can add `# expect: exit N, verdict WORD` or `, text STRING`, and the page's
+sample output after it must contain that word. A block without a marker fails
+the scenario.
+
 The results directory contains `proof-levels.json`, a Markdown copy of
 the proof table, and a version 1 Runs summary for each container that
 reported results. Sandbox capability details are included. `SKIP` with
@@ -719,3 +736,4 @@ integration tests in the workspace.
 | Unreal fixture | container-tested | not proven | owner-seen (real Unreal engine) |
 | Smoke matrix library | container-tested | not proven | owner-seen (real container engine backend) |
 | Sandbox denials | container-tested | not proven | — |
+| Recipe examples | container-tested | not proven | — |

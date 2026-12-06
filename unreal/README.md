@@ -14,6 +14,9 @@ The adapter provides these interfaces.
 
 It has been tested against stand-in programs (`tests/fixtures`), not against a real engine install.
 
+A step-by-step page with runnable examples is
+[Build and check an Unreal package](../docs/recipes/build-and-check-an-unreal-package.md).
+
 ## The command
 
 ```

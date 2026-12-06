@@ -1,5 +1,8 @@
 # Rolling upgrades
 
+For a worked example with the approval commands, see
+[Roll out an upgrade one instance at a time](../docs/recipes/roll-out-an-upgrade-one-instance-at-a-time.md).
+
 ## What the manifest allows
 
 The adapter may restart apps that opted in (`[apps.adapters.runs-upgrade]`) and

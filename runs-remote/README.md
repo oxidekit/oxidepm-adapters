@@ -149,7 +149,8 @@ folder aside before trying another publish. An interrupted remote command
 may require inspecting the destination folders before retrying.
 
 Proof: integration-tested against a fake host and a local web server; not
-run against a live site.
+run against a live site. The page [Publish docs](../docs/recipes/publish-docs.md)
+walks through the whole flow.
 
 ## What the manifest allows
 
@@ -169,7 +170,8 @@ checking. Agent forwarding is disabled. Pathname agent socket rules require
 Landlock ABI 9 or later.
 
 The old `deploy` and `diff` verbs keep their existing behavior and print a
-migration notice. Those aliases are removed in 0.6.0.
+migration notice. Those aliases are removed in 0.6.0. See
+[Move from deploy and diff to runs-remote](../docs/recipes/deploy-to-runs-remote.md).
 
 Integration-tested against fake SSH. Real-host verification is pending.
 
@@ -245,6 +247,9 @@ and the preview deletion counts.
 
 The result reports `integration-tested (fake device)`. The proof level
 `owner-seen` is reached only after the owner has run it on the device.
+
+The page [Deploy to a Batocera device](../docs/recipes/deploy-to-a-batocera-device.md)
+has the same steps with an owner check list.
 
 After the first run, check that the expected files arrived, excluded files
 and neighboring directories are intact, and the program launched. Check the
