@@ -54,11 +54,13 @@ one path component. `**` crosses directory boundaries and `**/` can match
 zero directories. Git paths are read with NUL framing. A path that cannot be
 represented as UTF-8 makes the check fail to evaluate.
 
-The manifest grants named execution of Git and disables network access.
-Add each configured repository's absolute path to the manifest's
-`permissions.fs.read` before importing it, then consent to the updated
-grant. The daemon requires filesystem, network and spawn enforcement. A kernel
-that cannot restrict pathname Unix sockets will refuse the grant.
+The manifest grants named execution of Git and outbound network access for
+read-only CI status polling (`api.github.com` by default). Add each configured
+repository's absolute path to the manifest's `permissions.fs.read` before
+importing it, then consent to the updated grant. The daemon requires
+filesystem and spawn enforcement. Outbound destination hosts are checked by
+the adapter and are not enforced per host by the Linux kernel sandbox; the
+adapter enforces `allowed_hosts` and refuses redirects and proxies itself.
 Use a canonical path to a checkout with its own `.git` directory or to a
 bare repository. Keep repository directories outside the adapter's state
 directory to retain a read-only filesystem grant.
@@ -126,3 +128,60 @@ under the adapter's state directory. Verification leaves the receiving
 repository untouched. A matching hash checks the copied bytes. The
 author and committer fields are self-reported, and verification provides
 no content review.
+
+## CI watcher
+
+Add a `[repo.ci]` table inside an existing `[[repo]]` entry in `repo.toml`:
+
+```toml
+[[repo]]
+name = "example"
+path = "/srv/git/example"
+
+[repo.ci]
+provider = "github"
+base_url = "https://api.github.com"
+allowed_hosts = ["api.github.com"]
+repository = "owner/name"
+token_file = "tokens/ci.token"
+timeout_secs = 15
+max_failure_lines = 40
+max_line_bytes = 240
+max_response_bytes = 524288
+```
+
+- `oxidepm repo ci example --branch main --json` polls the latest workflow run
+  for `main` (or pass `--run ID` for a specific run ID) and returns only
+  failing step names and matching failing test or error lines.
+- Pass `--dry-run` to validate configuration, branch name, host allow-list,
+  and `token_file` permissions without opening a network connection.
+- The command is human-only; non-human actors are refused before any file or
+  network access.
+- Exit code `0` reports a valid CI verdict, including a failing CI run.
+  Exit code `2` reports a configuration, token, policy, or network refusal.
+
+### Token and sandbox boundaries
+
+- Store a read-only token in a `0600` regular file inside the adapter's state
+  directory (`$STATE`) and reference it by a relative path in `token_file`.
+  Absolute paths, parent traversal (`..`), symlinks, non-regular files, files
+  above 4 KiB, and group- or world-accessible permissions are refused. The
+  token is never accepted from command-line arguments or environment variables
+  and is never written to stdout, stderr, JSON output, or audit logs.
+- Before polling runs or logs, the adapter probes the repository endpoint and
+  refuses write-scoped tokens (`WRITE_TOKEN_REFUSED`) when scope headers or
+  repository permission flags report write, maintain, or admin access.
+- Outbound network is granted to the adapter for configured hosts. Because the
+  Linux sandbox allows outbound network and cannot enforce destination hosts
+  per host in the kernel, the adapter itself validates every request host
+  against `allowed_hosts`, disables HTTP proxies, and refuses all HTTP
+  redirects. Plain `http://` is rejected except for explicit loopback
+  `127.0.0.1:<port>` or `[::1]:<port>` endpoints listed in `allowed_hosts`
+  for local testing.
+- Remote CI text is stripped of ANSI escape sequences and control characters,
+  truncated to `max_line_bytes` per line and `max_failure_lines` lines (with
+  `truncated: true` when capped), and marked with
+  `"untrusted_remote_text": true` and `"alert_echo": false`. Treat all remote
+  CI output as untrusted text and never echo it into alerts. Each invocation
+  records an adapter-authored daemon audit note containing only local metadata
+  and the closed-set conclusion or refusal code.

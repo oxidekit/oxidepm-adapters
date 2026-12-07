@@ -27,6 +27,45 @@ impl Service for Adapter {
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
         let json = call.argv.iter().any(|arg| arg == "--json");
+        if call.verb == "repo" && call.argv.first().map(String::as_str) == Some("ci") {
+            let args: Vec<_> = call.argv.iter().skip(1).map(String::as_str).collect();
+            let outcome = self.commands.ci(&call.actor, call.dry_run, &args).await;
+            if audit_note(&self.host, &outcome.audit).await.is_err() {
+                let message = "could not record the CI audit note";
+                out.stderr(format!("audit_failed: {message}\n"));
+                return InvokeResult {
+                    exit_code: 2,
+                    result: Some(json!({
+                        "schema": 1,
+                        "ok": false,
+                        "code": "audit_failed",
+                        "message": message,
+                    })),
+                };
+            }
+            return match outcome.result {
+                Ok(value) => {
+                    let rendered = if json {
+                        format!("{value}\n")
+                    } else {
+                        render_ci_summary(&value)
+                    };
+                    write_output(&out, &rendered);
+                    InvokeResult {
+                        exit_code: 0,
+                        result: Some(value),
+                    }
+                }
+                Err(error) => {
+                    out.stderr(format!("{}: {}\n", error.code, error.message));
+                    InvokeResult {
+                        exit_code: 2,
+                        result: Some(error.to_json()),
+                    }
+                }
+            };
+        }
+
         let commands = Arc::clone(&self);
         let result = tokio::task::spawn_blocking(move || {
             if call.verb != "repo" {
@@ -87,6 +126,25 @@ impl Service for Adapter {
     }
 
     async fn shutdown(self: Arc<Self>) {}
+}
+
+fn render_ci_summary(value: &Value) -> String {
+    if value["dry_run"] == true {
+        return format!(
+            "CI watcher dry run: {} {} ({})\n{value}\n",
+            value["repository"].as_str().unwrap_or(""),
+            value["branch"].as_str().unwrap_or(""),
+            value["host"].as_str().unwrap_or(""),
+        );
+    }
+    let conclusion = value["conclusion"]
+        .as_str()
+        .or_else(|| value["status"].as_str())
+        .unwrap_or("unknown");
+    format!(
+        "CI watcher ({}): {conclusion}\n{value}\n",
+        value["repository"].as_str().unwrap_or(""),
+    )
 }
 
 fn write_output(out: &Output, mut text: &str) {

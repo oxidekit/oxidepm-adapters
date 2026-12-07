@@ -12,6 +12,7 @@ pub use guard::{check_push_guard, GuardReport, PushGuard};
 pub use observer::{Change, Finding, Observation, Observer, Status};
 
 mod bundle;
+mod ci;
 mod commands;
 mod config;
 mod frozen;
@@ -20,6 +21,7 @@ mod glob;
 mod size;
 
 pub use bundle::BundleOutcome;
+pub use ci::{CiError, CiOutcome};
 pub use commands::RepoCommands;
 
 pub use glob::glob_matches;

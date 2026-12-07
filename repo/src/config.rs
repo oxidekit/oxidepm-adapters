@@ -37,6 +37,56 @@ pub(crate) struct Repo {
     pub max_bundle_bytes: u64,
     #[serde(default)]
     pub bundle_gates: BundleGates,
+    pub ci: Option<CiConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CiConfig {
+    #[serde(default = "default_ci_provider")]
+    pub provider: String,
+    #[serde(default = "default_ci_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_ci_allowed_hosts")]
+    pub allowed_hosts: Vec<String>,
+    pub repository: String,
+    pub token_file: String,
+    #[serde(default = "default_ci_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_ci_max_failure_lines")]
+    pub max_failure_lines: usize,
+    #[serde(default = "default_ci_max_line_bytes")]
+    pub max_line_bytes: usize,
+    #[serde(default = "default_ci_max_response_bytes")]
+    pub max_response_bytes: usize,
+}
+
+fn default_ci_provider() -> String {
+    "github".into()
+}
+
+fn default_ci_base_url() -> String {
+    "https://api.github.com".into()
+}
+
+fn default_ci_allowed_hosts() -> Vec<String> {
+    vec!["api.github.com".into()]
+}
+
+fn default_ci_timeout_secs() -> u64 {
+    15
+}
+
+fn default_ci_max_failure_lines() -> usize {
+    40
+}
+
+fn default_ci_max_line_bytes() -> usize {
+    240
+}
+
+fn default_ci_max_response_bytes() -> usize {
+    512 * 1024
 }
 
 #[derive(Deserialize)]

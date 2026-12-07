@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use oxidepm_adapter_proto::messages::ActorView;
 use serde_json::Value;
 
 use crate::config::Config;
 use crate::git::Git;
-use crate::{bundle, frozen, size, BundleOutcome};
+use crate::{bundle, ci, frozen, size, BundleOutcome, CiOutcome};
 
 pub struct RepoCommands {
     state: PathBuf,
@@ -70,5 +71,9 @@ impl RepoCommands {
             Ok(git)
         });
         bundle::run(&self.state, git, args)
+    }
+
+    pub async fn ci(&self, actor: &ActorView, dry_run: bool, args: &[&str]) -> CiOutcome {
+        ci::run(&self.state, actor, dry_run, args).await
     }
 }
