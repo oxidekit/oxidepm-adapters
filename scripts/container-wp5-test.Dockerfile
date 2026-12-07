@@ -16,7 +16,7 @@ FROM ${RUNTIME_IMAGE} AS tmux-builder
 ARG TMUX_VERSION=3.8
 ARG TMUX_SHA256=e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates curl libevent-dev libncurses-dev pkg-config && \
+        bison build-essential ca-certificates curl libevent-dev libncurses-dev pkg-config && \
     curl -fsSL "https://github.com/tmux/tmux/releases/download/${TMUX_VERSION}/tmux-${TMUX_VERSION}.tar.gz" \
         -o /var/tmp/tmux.tar.gz && \
     echo "${TMUX_SHA256}  /var/tmp/tmux.tar.gz" | sha256sum -c - && \
