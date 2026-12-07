@@ -1,0 +1,11 @@
+suite = "wp5-container"
+results_file_required = true
+results_newer_than_start = true
+max_failed = 0
+max_errors = 0
+min_total = 7
+no_drop_below_last_pass = true
+allow_drop_percent = 0
+no_survivors = true
+required_manifest_entries = []
+max_proof_class = "container"
