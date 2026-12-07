@@ -173,6 +173,22 @@ What this proves: **container-tested: the behaviours above ran in a fresh Linux 
 the real daemon**. What this does not prove: no real model, no real remote host, and no real
 keyring.
 
+### Secrets, repo, privilege-rules and relay container proof
+
+Run `scripts/container-wp5-test.sh <private-work-directory> <cargo-target-directory>` on
+x86_64 Linux with Docker, Rust, Python 3, `jq` and Landlock ABI 9 or later (run
+`scripts/container-wp5-test.sh --selftest` to validate the scripts, rules and README command
+references without Docker). Check out OxidePM alongside this repository as `../oxidepm`.
+The runner builds locked release binaries, packages local adapter archives with `SHA256SUMS`,
+and runs seven scenarios as an unprivileged user in a fresh Debian container with `--network none`:
+disabled-by-default import and consent checks, `secrets` Mode A approval/confined execution/rotation,
+the same-user limit demonstration, `repo` report-only gates and bundle hand-off, `repo ci` against
+an in-container loopback stand-in, `privilege-rules` drafts/approvals/attestation/audit, and `relay`
+paste-only delivery against a real throwaway `tmux` server. It writes `wp5-result.json` and
+`wp5-features.json` and judges the run with `oxidepm artifacts judge` against
+`scripts/wp5-judge.toml`. See [docs/proof/wp5.md](docs/proof/wp5.md) for the full proof table,
+what is not proven, and items that are parked or deferred.
+
 ## The notifier
 
 <details>
