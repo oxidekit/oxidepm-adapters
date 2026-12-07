@@ -104,6 +104,8 @@ All tools return structured JSON inside MCP text content blocks and map daemon r
 | `oxidepm_approval_list` | Yes | List approvals requested by `adapter:mcp` (or addressed to handler `mcp`) |
 | `oxidepm_approval_show` | Yes | Show one approval owned by `adapter:mcp` by `apr_<32 hex>` ID |
 | `oxidepm_approval_cancel` | Cancel | Cancel a pending approval owned by `adapter:mcp` |
+| `oxidepm_audit_tail` | Yes | Read bounded recent entries from `audit.jsonl` or `audit-security.jsonl` via the daemon (`limit` 1..500, optional `app`, `actor`, `op`, `since`, `security` filters) |
+| `oxidepm_audit_verify` | Yes | Verify the hash chain of retained `audit.jsonl` or `audit-security.jsonl` files via the daemon (optional `security` and `expect_head` checkpoint prefix) |
 
 ## Resources reference
 

@@ -22,7 +22,7 @@ fn exercise_full_session(env: &Env, actor: Option<&str>, app_name: &str) {
     // tools/list
     mcp.send_json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
     let tools_resp = mcp.read_json();
-    assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 17);
 
     // resources/list & resources/templates/list
     mcp.send_json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }));
@@ -132,9 +132,12 @@ fn exercise_full_session(env: &Env, actor: Option<&str>, app_name: &str) {
         );
     }
 
-    // 10. oxidepm_doctor
+    // 10. oxidepm_doctor (includes live audit chain verification via audit-read)
     let (doctor, err) = mcp.call_tool(19, "oxidepm_doctor", json!({}));
     assert!(!err, "doctor error: {doctor}");
+    assert_eq!(doctor["audit"]["verification"]["available"], true);
+    assert_eq!(doctor["audit"]["verification"]["main"]["ok"], true);
+    assert_eq!(doctor["audit"]["verification"]["security"]["ok"], true);
     if env.allow_unenforced {
         assert_eq!(
             doctor["healthy"], false,
@@ -143,6 +146,63 @@ fn exercise_full_session(env: &Env, actor: Option<&str>, app_name: &str) {
     } else {
         assert_eq!(doctor["healthy"], true, "doctor unhealthy: {doctor}");
     }
+
+    // 10b. oxidepm_audit_tail (filtering + truncation) and oxidepm_audit_verify (main + security + expect_head)
+    let (tail_all, err) = mcp.call_tool(
+        26,
+        "oxidepm_audit_tail",
+        json!({ "limit": 20, "actor": "adapter:mcp" }),
+    );
+    assert!(!err, "audit_tail error: {tail_all}");
+    assert_eq!(tail_all["file"], "audit.jsonl");
+    assert!(
+        tail_all["count"].as_u64().unwrap_or(0) >= 2,
+        "expected >=2 adapter:mcp audit entries: {tail_all}"
+    );
+
+    let (tail_trunc, err) = mcp.call_tool(
+        27,
+        "oxidepm_audit_tail",
+        json!({ "limit": 1, "actor": "adapter:mcp" }),
+    );
+    assert!(!err, "audit_tail truncated error: {tail_trunc}");
+    assert_eq!(tail_trunc["count"], 1);
+    assert_eq!(tail_trunc["truncated"], true);
+    assert!(tail_trunc["matched"].as_u64().unwrap_or(0) >= 2);
+
+    let (tail_sec, err) = mcp.call_tool(
+        28,
+        "oxidepm_audit_tail",
+        json!({ "limit": 10, "security": true }),
+    );
+    assert!(!err, "audit_tail security error: {tail_sec}");
+    assert_eq!(tail_sec["file"], "audit-security.jsonl");
+    assert_eq!(tail_sec["security"], true);
+
+    let (verify_main, err) = mcp.call_tool(29, "oxidepm_audit_verify", json!({}));
+    assert!(!err, "audit_verify error: {verify_main}");
+    assert_eq!(verify_main["ok"], true, "audit chain not ok: {verify_main}");
+    assert_eq!(verify_main["file"], "audit.jsonl");
+    let head = verify_main["head"].as_str().expect("audit head hash");
+    assert!(head.len() >= 12);
+
+    let head_prefix = &head[..12];
+    let (verify_cp, err) = mcp.call_tool(
+        40,
+        "oxidepm_audit_verify",
+        json!({ "expect_head": head_prefix }),
+    );
+    assert!(!err, "audit_verify expect_head error: {verify_cp}");
+    assert_eq!(verify_cp["ok"], true);
+    assert!(
+        verify_cp["checkpoint"].is_object(),
+        "expected checkpoint match for {head_prefix}: {verify_cp}"
+    );
+
+    let (verify_sec, err) = mcp.call_tool(41, "oxidepm_audit_verify", json!({ "security": true }));
+    assert!(!err, "audit_verify security error: {verify_sec}");
+    assert_eq!(verify_sec["ok"], true);
+    assert_eq!(verify_sec["file"], "audit-security.jsonl");
 
     // 11-15. Approval inbox end-to-end: propose remove mcp -> list -> show -> cancel
     let (prop, err) = mcp.call_tool(
@@ -238,7 +298,10 @@ fn exercise_full_session(env: &Env, actor: Option<&str>, app_name: &str) {
         let resp = mcp.read_json();
         assert_eq!(resp["id"], req_id);
         let content = &resp["result"]["contents"][0];
-        assert_eq!(content["uri"], *uri);
+        assert_eq!(
+            content["uri"], *uri,
+            "unexpected resource reply for {uri}: {resp}"
+        );
         assert_eq!(content["mimeType"], "application/json");
         let text = content["text"].as_str().unwrap();
         assert!(
@@ -291,6 +354,9 @@ fn ai_and_human_callers_run_full_mcp_session_with_redaction_and_audit_attributio
 
     // 1. Run full session as AI caller (`OXIDEPM_ACTOR=ai:demo`)
     exercise_full_session(&env, Some("ai:demo"), "canary-app");
+
+    // Allow the daemon's 50 req/s adapter token bucket to refill between back-to-back full sessions
+    std::thread::sleep(std::time::Duration::from_millis(1200));
 
     // 2. Run full session as human caller (no OXIDEPM_ACTOR)
     exercise_full_session(&env, None, "canary-app");
@@ -383,4 +449,68 @@ fn unexpected_cli_arguments_fail_without_polluting_stdout() {
         "stdout must stay empty on arg error, got: {:?}",
         run.stdout
     );
+}
+
+#[test]
+fn audit_verify_and_doctor_detect_tampered_audit_chain() {
+    let env = Env::new();
+
+    // Generate several chained audit entries via a real MCP session
+    {
+        let mut mcp = env.spawn_mcp(Some("ai:demo"));
+        mcp.initialize("2025-06-18");
+        let (_, err) = mcp.call_tool(10, "oxidepm_daemon_status", json!({}));
+        assert!(!err);
+        let (_, err) = mcp.call_tool(11, "oxidepm_status", json!({}));
+        assert!(!err);
+        let (ver, err) = mcp.call_tool(12, "oxidepm_audit_verify", json!({}));
+        assert!(!err);
+        assert_eq!(ver["ok"], true, "expected clean chain before tamper: {ver}");
+        assert!(ver["lines"].as_u64().unwrap_or(0) >= 2);
+        let (code, stderr) = mcp.close_and_wait();
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+    }
+
+    // Tamper with the first line of audit.jsonl to break the hash chain
+    let audit_path = env.home.join("audit").join("audit.jsonl");
+    let raw = std::fs::read_to_string(&audit_path).expect("read audit.jsonl");
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    assert!(lines.len() >= 2, "expected at least 2 audit lines");
+    let mut first: Value = serde_json::from_str(&lines[0]).expect("parse first audit line");
+    first["op"] = json!("tampered-op");
+    lines[0] = serde_json::to_string(&first).unwrap();
+    let mut rewritten = lines.join("\n");
+    rewritten.push('\n');
+    std::fs::write(&audit_path, rewritten).expect("rewrite tampered audit.jsonl");
+
+    // Verify both oxidepm_audit_verify and oxidepm_doctor detect the broken chain
+    let mut mcp = env.spawn_mcp(Some("ai:demo"));
+    mcp.initialize("2025-06-18");
+
+    let (ver, err) = mcp.call_tool(20, "oxidepm_audit_verify", json!({}));
+    assert!(!err, "audit_verify returned tool error: {ver}");
+    assert_eq!(ver["ok"], false, "expected tampered chain failure: {ver}");
+    assert!(
+        ver["break"].is_object(),
+        "expected break details on tampered chain: {ver}"
+    );
+
+    let (doc, err) = mcp.call_tool(21, "oxidepm_doctor", json!({}));
+    assert!(!err, "doctor error: {doc}");
+    assert_eq!(
+        doc["healthy"], false,
+        "doctor must flag tampered chain: {doc}"
+    );
+    assert_eq!(doc["audit"]["verification"]["main"]["ok"], false);
+    assert!(
+        doc["recommendations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("oxidepm audit --verify")),
+        "expected audit verify recommendation: {doc}"
+    );
+
+    let (code, stderr) = mcp.close_and_wait();
+    assert_eq!(code, 0, "stderr:\n{stderr}");
 }

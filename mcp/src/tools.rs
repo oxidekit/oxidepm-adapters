@@ -322,6 +322,36 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "annotations": proposal_annotations(true),
         }),
+        json!({
+            "name": "oxidepm_audit_tail",
+            "description": "Read recent bounded entries from the OxidePM audit log (or security audit log) via the daemon, with optional app, actor, operation, and RFC 3339 timestamp filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Maximum number of matching audit records to return (1..=500, default 50)." },
+                    "app": { "type": "string", "description": "Filter by exact app name (1..=64 chars)." },
+                    "actor": { "type": "string", "description": "Filter by actor ('class:label', 'class', or 'label'; 1..=64 chars)." },
+                    "op": { "type": "string", "description": "Filter by operation name (1..=64 chars)." },
+                    "since": { "type": "string", "description": "Filter records at or after this RFC 3339 timestamp." },
+                    "security": { "type": "boolean", "default": false, "description": "Read audit-security.jsonl instead of audit.jsonl when true." },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": read_only_annotations(),
+        }),
+        json!({
+            "name": "oxidepm_audit_verify",
+            "description": "Verify the hash chain integrity of the retained OxidePM audit log (or security audit log) via the daemon, reporting checked files, record counts, chain breaks, torn writes, and optional checkpoint lookup.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "security": { "type": "boolean", "default": false, "description": "Verify audit-security.jsonl instead of audit.jsonl when true." },
+                    "expect_head": { "type": "string", "description": "Optional expected chain hash prefix (12 to 32 hex digits) to locate as a checkpoint." },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": read_only_annotations(),
+        }),
     ]
 }
 
@@ -899,6 +929,80 @@ pub async fn fetch_doctor(daemon: &dyn Daemon) -> Result<Value, FetchError> {
         add_rec("Check daemon audit log health with: oxidepm status --daemon".to_string());
     }
 
+    let supports_audit_read = daemon_info["features"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|f| f.as_str() == Some("audit-read")));
+
+    let mut audit_chain_broken = false;
+    let audit_verification = if supports_audit_read {
+        let mut main_summary = Value::Null;
+        let mut security_summary = Value::Null;
+        for (security, slot, cmd) in [
+            (false, &mut main_summary, "oxidepm audit --verify"),
+            (
+                true,
+                &mut security_summary,
+                "oxidepm audit --verify --security",
+            ),
+        ] {
+            let mut req = json!({ "type": "audit.verify" });
+            if security {
+                req["security"] = json!(true);
+            }
+            match daemon_rpc(daemon, req).await {
+                Ok(v) => {
+                    let ok = v["ok"].as_bool().unwrap_or(false);
+                    let file = v["file"].as_str().unwrap_or("audit.jsonl");
+                    let torn_count = v["torn_writes"].as_array().map_or(0, Vec::len);
+                    let torn_more = v["torn_writes_more"].as_u64().unwrap_or(0);
+                    if !ok {
+                        audit_chain_broken = true;
+                        add_rec(format!(
+                            "Audit chain verification failed for {file}; inspect immediately with: {cmd}"
+                        ));
+                    } else if torn_count > 0 || torn_more > 0 {
+                        add_rec(format!(
+                            "Audit log {file} recorded torn write(s); review with: {cmd}"
+                        ));
+                    }
+                    *slot = json!({
+                        "file": v.get("file").cloned().unwrap_or(Value::Null),
+                        "ok": ok,
+                        "files_checked": v.get("files_checked").cloned().unwrap_or_else(|| json!(0)),
+                        "lines": v.get("lines").cloned().unwrap_or_else(|| json!(0)),
+                        "head": v.get("head").cloned().unwrap_or(Value::Null),
+                        "break": v.get("break").cloned().unwrap_or(Value::Null),
+                        "window_starts_after_rotation": v.get("window_starts_after_rotation").cloned().unwrap_or(Value::Bool(false)),
+                        "torn_writes_count": torn_count,
+                        "torn_writes_more": torn_more,
+                    });
+                }
+                Err(err) => {
+                    add_rec(format!(
+                        "Could not verify audit chain via daemon ({}); run: {cmd}",
+                        err.code
+                    ));
+                    *slot = json!({
+                        "error": {
+                            "code": err.code,
+                            "message": err.message,
+                        }
+                    });
+                }
+            }
+        }
+        json!({
+            "available": true,
+            "main": main_summary,
+            "security": security_summary,
+        })
+    } else {
+        json!({
+            "available": false,
+            "note": "Connected daemon does not advertise the 'audit-read' feature; run 'oxidepm audit --verify' locally.",
+        })
+    };
+
     let daemon_warnings = daemon_info["warnings"]
         .as_array()
         .cloned()
@@ -920,6 +1024,7 @@ pub async fn fetch_doctor(daemon: &dyn Daemon) -> Result<Value, FetchError> {
         .count();
 
     let healthy = audit_status == "ok"
+        && !audit_chain_broken
         && apps_problem_count == 0
         && adapters_failed == 0
         && orphan_count == 0;
@@ -939,8 +1044,11 @@ pub async fn fetch_doctor(daemon: &dyn Daemon) -> Result<Value, FetchError> {
         )
     } else {
         format!(
-            "Attention needed: {} unhealthy/errored/backoff app(s), {} failed adapter audit(s), {} orphan survivor job(s), audit={audit_status}.",
-            apps_problem_count, adapters_failed, orphan_count
+            "Attention needed: {} unhealthy/errored/backoff app(s), {} failed adapter audit(s), {} orphan survivor job(s), audit={audit_status}{}.",
+            apps_problem_count,
+            adapters_failed,
+            orphan_count,
+            if audit_chain_broken { ", audit chain broken" } else { "" }
         )
     };
 
@@ -959,6 +1067,7 @@ pub async fn fetch_doctor(daemon: &dyn Daemon) -> Result<Value, FetchError> {
         "audit": {
             "status": audit_status,
             "lost": audit_lost,
+            "verification": audit_verification,
         },
         "apps": {
             "total": app_rows.len(),
@@ -1002,6 +1111,8 @@ pub async fn dispatch_tool(
         "oxidepm_approval_list" => tool_approval_list(daemon, arguments).await,
         "oxidepm_approval_show" => tool_approval_show(daemon, arguments).await,
         "oxidepm_approval_cancel" => tool_approval_cancel(daemon, arguments).await,
+        "oxidepm_audit_tail" => tool_audit_tail(daemon, arguments).await,
+        "oxidepm_audit_verify" => tool_audit_verify(daemon, arguments).await,
         other => ToolOutcome::InvalidParams(format!("unknown tool '{other}'")),
     }
 }
@@ -1758,5 +1869,180 @@ async fn tool_approval_cancel(daemon: &dyn Daemon, args: &Map<String, Value>) ->
             "approval": resp.get("approval").cloned().unwrap_or(Value::Null),
         })),
         Err(err) => ToolOutcome::tool_error(err.code, err.message),
+    }
+}
+
+async fn map_audit_read_error(daemon: &dyn Daemon, err: FetchError) -> ToolOutcome {
+    let maybe_unsupported = err.code == "E_UNSUPPORTED"
+        || err.code == "E_DAEMON_ERROR"
+        || err.message.contains("unknown variant");
+    if maybe_unsupported {
+        if let Ok(hello) =
+            daemon_rpc(daemon, json!({ "type": "hello", "client": "oxidepm-mcp" })).await
+        {
+            let supported = hello["features"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|f| f.as_str() == Some("audit-read")));
+            if !supported {
+                return ToolOutcome::tool_error(
+                    "E_UNSUPPORTED",
+                    "connected oxidepmd does not advertise the 'audit-read' feature; run 'oxidepm audit' locally or upgrade oxidepmd",
+                );
+            }
+        }
+    }
+    ToolOutcome::tool_error(err.code, err.message)
+}
+
+fn validate_audit_filter<'a>(
+    args: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, String> {
+    match opt_str(args, key)? {
+        None => Ok(None),
+        Some(s) => {
+            let count = s.chars().count();
+            if !(1..=64).contains(&count) || has_forbidden_chars(s) {
+                return Err(format!(
+                    "parameter '{key}' must be 1..=64 characters without control characters"
+                ));
+            }
+            Ok(Some(s))
+        }
+    }
+}
+
+async fn tool_audit_tail(daemon: &dyn Daemon, args: &Map<String, Value>) -> ToolOutcome {
+    if let Err(msg) = ensure_known_keys(args, &["limit", "app", "actor", "op", "since", "security"])
+    {
+        return ToolOutcome::InvalidParams(msg);
+    }
+
+    let limit = match opt_u64(args, "limit") {
+        Ok(Some(n)) if (1..=500).contains(&n) => Some(n as u32),
+        Ok(Some(_)) => return ToolOutcome::InvalidParams("limit must be between 1 and 500".into()),
+        Ok(None) => None,
+        Err(msg) => return ToolOutcome::InvalidParams(msg),
+    };
+    let app = match validate_audit_filter(args, "app") {
+        Ok(v) => v,
+        Err(msg) => return ToolOutcome::InvalidParams(msg),
+    };
+    let actor = match validate_audit_filter(args, "actor") {
+        Ok(v) => v,
+        Err(msg) => return ToolOutcome::InvalidParams(msg),
+    };
+    let op = match validate_audit_filter(args, "op") {
+        Ok(v) => v,
+        Err(msg) => return ToolOutcome::InvalidParams(msg),
+    };
+    let since = match opt_str(args, "since") {
+        Ok(Some(raw)) => {
+            if has_forbidden_chars(raw) || chrono::DateTime::parse_from_rfc3339(raw).is_err() {
+                return ToolOutcome::InvalidParams(
+                    "parameter 'since' must be a valid RFC 3339 timestamp".into(),
+                );
+            }
+            Some(raw)
+        }
+        Ok(None) => None,
+        Err(msg) => return ToolOutcome::InvalidParams(msg),
+    };
+    let security = match opt_bool(args, "security") {
+        Ok(v) => v.unwrap_or(false),
+        Err(msg) => return ToolOutcome::InvalidParams(msg),
+    };
+
+    let mut req = Map::new();
+    req.insert("type".into(), json!("audit.tail"));
+    if let Some(n) = limit {
+        req.insert("limit".into(), json!(n));
+    }
+    if let Some(v) = app {
+        req.insert("app".into(), json!(v));
+    }
+    if let Some(v) = actor {
+        req.insert("actor".into(), json!(v));
+    }
+    if let Some(v) = op {
+        req.insert("op".into(), json!(v));
+    }
+    if let Some(v) = since {
+        req.insert("since".into(), json!(v));
+    }
+    if security {
+        req.insert("security".into(), json!(true));
+    }
+
+    match daemon_rpc(daemon, Value::Object(req)).await {
+        Ok(resp) => {
+            let lines = resp
+                .get("lines")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let count = lines.len();
+            ToolOutcome::ok(json!({
+                "file": resp.get("file").cloned().unwrap_or(Value::Null),
+                "security": security,
+                "count": count,
+                "matched": resp.get("matched").cloned().unwrap_or_else(|| json!(count)),
+                "truncated": resp.get("truncated").cloned().unwrap_or(Value::Bool(false)),
+                "lines": lines,
+            }))
+        }
+        Err(err) => map_audit_read_error(daemon, err).await,
+    }
+}
+
+async fn tool_audit_verify(daemon: &dyn Daemon, args: &Map<String, Value>) -> ToolOutcome {
+    if let Err(msg) = ensure_known_keys(args, &["security", "expect_head"]) {
+        return ToolOutcome::InvalidParams(msg);
+    }
+
+    let security = match opt_bool(args, "security") {
+        Ok(v) => v.unwrap_or(false),
+        Err(msg) => return ToolOutcome::InvalidParams(msg),
+    };
+    let expect_head = match opt_str(args, "expect_head") {
+        Ok(Some(head)) => {
+            if !(12..=32).contains(&head.len()) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return ToolOutcome::InvalidParams(
+                    "parameter 'expect_head' must be 12 to 32 hexadecimal digits".into(),
+                );
+            }
+            Some(head.to_ascii_lowercase())
+        }
+        Ok(None) => None,
+        Err(msg) => return ToolOutcome::InvalidParams(msg),
+    };
+
+    let mut req = Map::new();
+    req.insert("type".into(), json!("audit.verify"));
+    if security {
+        req.insert("security".into(), json!(true));
+    }
+    if let Some(head) = expect_head {
+        req.insert("expect_head".into(), json!(head));
+    }
+
+    match daemon_rpc(daemon, Value::Object(req)).await {
+        Ok(resp) => ToolOutcome::ok(json!({
+            "file": resp.get("file").cloned().unwrap_or(Value::Null),
+            "security": security,
+            "ok": resp.get("ok").cloned().unwrap_or(Value::Bool(false)),
+            "files_checked": resp.get("files_checked").cloned().unwrap_or_else(|| json!(0)),
+            "lines": resp.get("lines").cloned().unwrap_or_else(|| json!(0)),
+            "first_ts": resp.get("first_ts").cloned().unwrap_or(Value::Null),
+            "last_ts": resp.get("last_ts").cloned().unwrap_or(Value::Null),
+            "head": resp.get("head").cloned().unwrap_or(Value::Null),
+            "break": resp.get("break").cloned().unwrap_or(Value::Null),
+            "window_starts_after_rotation": resp.get("window_starts_after_rotation").cloned().unwrap_or(Value::Bool(false)),
+            "torn_writes": resp.get("torn_writes").cloned().unwrap_or_else(|| json!([])),
+            "torn_writes_more": resp.get("torn_writes_more").cloned().unwrap_or_else(|| json!(0)),
+            "checkpoint": resp.get("checkpoint").cloned().unwrap_or(Value::Null),
+            "checkpoint_outside_window": resp.get("checkpoint_outside_window").cloned().unwrap_or(Value::Bool(false)),
+        })),
+        Err(err) => map_audit_read_error(daemon, err).await,
     }
 }

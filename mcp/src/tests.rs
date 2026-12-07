@@ -33,6 +33,7 @@ struct FakeDaemon {
     adapters: Mutex<Vec<Value>>,
     reap_jobs: Mutex<Vec<Value>>,
     daemon_audit_state: Mutex<String>,
+    supports_audit_read: Mutex<bool>,
 }
 
 impl FakeDaemon {
@@ -80,6 +81,7 @@ impl FakeDaemon {
 
         let d = Self {
             daemon_audit_state: Mutex::new("ok".to_string()),
+            supports_audit_read: Mutex::new(true),
             ..Default::default()
         };
 
@@ -291,16 +293,22 @@ impl Daemon for FakeDaemon {
             }
         }
         match request["type"].as_str().unwrap_or("") {
-            "hello" => Ok(json!({
-                "type": "hello",
-                "protocol_min": 2,
-                "protocol_max": 2,
-                "daemon_version": "0.5.0",
-                "pid": 1234,
-                "started_at": "2026-12-06T00:00:00Z",
-                "phase": { "state": "ready" },
-                "features": ["envelope", "approvals", "reap"]
-            })),
+            "hello" => {
+                let mut features = vec!["envelope", "approvals", "reap"];
+                if *self.supports_audit_read.lock().unwrap() {
+                    features.push("audit-read");
+                }
+                Ok(json!({
+                    "type": "hello",
+                    "protocol_min": 2,
+                    "protocol_max": 2,
+                    "daemon_version": "0.5.0",
+                    "pid": 1234,
+                    "started_at": "2026-12-06T00:00:00Z",
+                    "phase": { "state": "ready" },
+                    "features": features
+                }))
+            }
             "daemon_status" => Ok(json!({
                 "type": "daemon_status",
                 "audit": self.daemon_audit_state.lock().unwrap().clone(),
@@ -483,6 +491,73 @@ impl Daemon for FakeDaemon {
                     "expires_at": "2026-12-06T00:15:00Z"
                 }
             })),
+            "audit.tail" => {
+                if !*self.supports_audit_read.lock().unwrap() {
+                    return Err(DaemonError::new(
+                        None::<String>,
+                        "unknown variant `audit.tail`",
+                    ));
+                }
+                let security = request["security"].as_bool().unwrap_or(false);
+                let file = if security {
+                    "audit-security.jsonl"
+                } else {
+                    "audit.jsonl"
+                };
+                Ok(json!({
+                    "type": "audit_lines",
+                    "file": file,
+                    "lines": [
+                        {
+                            "seq": 2,
+                            "ts": "2026-12-06T00:01:00Z",
+                            "phase": "decision",
+                            "op": "status",
+                            "actor": { "class": "adapter", "label": "mcp", "via": "adapter_session" },
+                            "decision": "allow"
+                        }
+                    ],
+                    "matched": 5,
+                    "truncated": true
+                }))
+            }
+            "audit.verify" => {
+                if !*self.supports_audit_read.lock().unwrap() {
+                    return Err(DaemonError::new(
+                        None::<String>,
+                        "unknown variant `audit.verify`",
+                    ));
+                }
+                let security = request["security"].as_bool().unwrap_or(false);
+                let file = if security {
+                    "audit-security.jsonl"
+                } else {
+                    "audit.jsonl"
+                };
+                let checkpoint = request.get("expect_head").and_then(Value::as_str).map(|_| {
+                    json!({
+                        "file": file,
+                        "line": 2,
+                        "following": 0
+                    })
+                });
+                Ok(json!({
+                    "type": "audit_verified",
+                    "file": file,
+                    "ok": true,
+                    "files_checked": 1,
+                    "lines": 2,
+                    "first_ts": "2026-12-06T00:00:00Z",
+                    "last_ts": "2026-12-06T00:01:00Z",
+                    "head": "0123456789abcdef0123456789abcdef",
+                    "break": null,
+                    "window_starts_after_rotation": false,
+                    "torn_writes": [],
+                    "torn_writes_more": 0,
+                    "checkpoint": checkpoint,
+                    "checkpoint_outside_window": false
+                }))
+            }
             other => Ok(json!({
                 "type": "error",
                 "code": "E_UNSUPPORTED",
@@ -860,13 +935,13 @@ async fn all_15_tools_work_and_validate_inputs() {
     let daemon = FakeDaemon::new();
     let mut server = initialized_server(Arc::clone(&daemon)).await;
 
-    // tools/list returns all 15 tools with annotations
+    // tools/list returns all 17 tools with annotations
     let list_resp = server
         .handle_line(r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#)
         .await
         .unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 17);
     for t in tools {
         assert!(t["inputSchema"].is_object());
         assert_eq!(t["annotations"]["openWorldHint"], false);
@@ -878,12 +953,15 @@ async fn all_15_tools_work_and_validate_inputs() {
     assert_eq!(ds["daemon_version"], "0.5.0");
     assert_eq!(ds["sandbox"]["landlock_abi"], 8);
 
-    // 2. oxidepm_doctor
+    // 2. oxidepm_doctor (includes audit chain verification when daemon advertises audit-read)
     let (doc, err) = call_tool(&mut server, "oxidepm_doctor", json!({})).await;
     assert!(!err);
     assert_eq!(doc["healthy"], true);
     assert_eq!(doc["apps"]["total"], 2);
     assert_eq!(doc["adapters"]["total"], 3);
+    assert_eq!(doc["audit"]["verification"]["available"], true);
+    assert_eq!(doc["audit"]["verification"]["main"]["ok"], true);
+    assert_eq!(doc["audit"]["verification"]["security"]["ok"], true);
 
     // 3. oxidepm_status (unfiltered + tag/state/name filtered)
     let (st, err) = call_tool(&mut server, "oxidepm_status", json!({})).await;
@@ -1243,4 +1321,171 @@ async fn all_resources_and_templates_read_and_handle_missing_uris() {
 fn sanitize_log_line_strips_ansi_osc_and_bidi_controls() {
     let raw = "\x1b[1;31mERR\x1b[0m \x1b]0;title\x07ok\tvalue\u{202e}!\x00";
     assert_eq!(sanitize_log_line(raw), "ERR ok value!");
+}
+
+#[tokio::test]
+async fn audit_tail_and_verify_tools_validate_and_forward_filters() {
+    let daemon = FakeDaemon::new();
+    let mut server = initialized_server(Arc::clone(&daemon)).await;
+
+    // 1. Tail with filters and security: true
+    let (tail, err) = call_tool(
+        &mut server,
+        "oxidepm_audit_tail",
+        json!({
+            "limit": 10,
+            "app": "api",
+            "actor": "adapter:mcp",
+            "op": "status",
+            "since": "2026-12-06T00:00:00Z",
+            "security": true
+        }),
+    )
+    .await;
+    assert!(!err);
+    assert_eq!(tail["file"], "audit-security.jsonl");
+    assert_eq!(tail["security"], true);
+    assert_eq!(tail["count"], 1);
+    assert_eq!(tail["matched"], 5);
+    assert_eq!(tail["truncated"], true);
+
+    let last_tail = daemon
+        .recorded_requests()
+        .into_iter()
+        .rev()
+        .find(|r| r["type"] == "audit.tail")
+        .unwrap();
+    assert_eq!(last_tail["limit"], 10);
+    assert_eq!(last_tail["app"], "api");
+    assert_eq!(last_tail["actor"], "adapter:mcp");
+    assert_eq!(last_tail["op"], "status");
+    assert_eq!(last_tail["since"], "2026-12-06T00:00:00Z");
+    assert_eq!(last_tail["security"], true);
+
+    // Default call omits security when false
+    let (tail_default, err) = call_tool(&mut server, "oxidepm_audit_tail", json!({})).await;
+    assert!(!err);
+    assert_eq!(tail_default["file"], "audit.jsonl");
+    let last_tail = daemon
+        .recorded_requests()
+        .into_iter()
+        .rev()
+        .find(|r| r["type"] == "audit.tail")
+        .unwrap();
+    assert!(last_tail.get("security").is_none());
+
+    // 2. Verify with expect_head
+    let (ver, err) = call_tool(
+        &mut server,
+        "oxidepm_audit_verify",
+        json!({ "expect_head": "0123456789ABCDEF" }),
+    )
+    .await;
+    assert!(!err);
+    assert_eq!(ver["ok"], true);
+    assert_eq!(ver["file"], "audit.jsonl");
+    assert_eq!(ver["checkpoint"]["line"], 2);
+    let last_ver = daemon
+        .recorded_requests()
+        .into_iter()
+        .rev()
+        .find(|r| r["type"] == "audit.verify")
+        .unwrap();
+    assert_eq!(last_ver["expect_head"], "0123456789abcdef");
+    assert!(last_ver.get("security").is_none());
+
+    // 3. Invalid parameters return -32602
+    for (tool, bad_args) in [
+        ("oxidepm_audit_tail", json!({ "limit": 0 })),
+        ("oxidepm_audit_tail", json!({ "limit": 501 })),
+        ("oxidepm_audit_tail", json!({ "since": "not-a-timestamp" })),
+        ("oxidepm_audit_tail", json!({ "app": "bad\nname" })),
+        ("oxidepm_audit_verify", json!({ "expect_head": "short" })),
+        (
+            "oxidepm_audit_verify",
+            json!({ "expect_head": "zzzzzzzzzzzz" }),
+        ),
+    ] {
+        let resp = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 90,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": bad_args }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp["error"]["code"], ERR_INVALID_PARAMS,
+            "expected -32602 for {tool} with {bad_args}, got {resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn audit_tools_and_doctor_handle_older_daemon_without_audit_read() {
+    let daemon = FakeDaemon::new();
+    *daemon.supports_audit_read.lock().unwrap() = false;
+    let mut server = initialized_server(Arc::clone(&daemon)).await;
+
+    let (tail, err) = call_tool(&mut server, "oxidepm_audit_tail", json!({})).await;
+    assert!(err);
+    assert_eq!(tail["error"]["code"], "E_UNSUPPORTED");
+
+    let (ver, err) = call_tool(&mut server, "oxidepm_audit_verify", json!({})).await;
+    assert!(err);
+    assert_eq!(ver["error"]["code"], "E_UNSUPPORTED");
+
+    // Doctor degrades gracefully without failing health when daemon lacks audit-read
+    let (doc, err) = call_tool(&mut server, "oxidepm_doctor", json!({})).await;
+    assert!(!err);
+    assert_eq!(doc["healthy"], true);
+    assert_eq!(doc["audit"]["verification"]["available"], false);
+}
+
+#[tokio::test]
+async fn doctor_marks_unhealthy_when_audit_chain_verification_breaks() {
+    let daemon = FakeDaemon::new();
+    daemon.override_handler(|req| {
+        if req["type"] == "audit.verify" && !req["security"].as_bool().unwrap_or(false) {
+            Some(Ok(json!({
+                "type": "audit_verified",
+                "file": "audit.jsonl",
+                "ok": false,
+                "files_checked": 1,
+                "lines": 5,
+                "first_ts": "2026-12-06T00:00:00Z",
+                "last_ts": "2026-12-06T00:01:00Z",
+                "head": null,
+                "break": {
+                    "file": "audit.jsonl",
+                    "line": 3,
+                    "seq": 3,
+                    "reason": "previous hash mismatch"
+                },
+                "window_starts_after_rotation": false,
+                "torn_writes": [],
+                "torn_writes_more": 0,
+                "checkpoint": null,
+                "checkpoint_outside_window": false
+            })))
+        } else {
+            None
+        }
+    });
+
+    let mut server = initialized_server(daemon).await;
+    let (doc, err) = call_tool(&mut server, "oxidepm_doctor", json!({})).await;
+    assert!(!err);
+    assert_eq!(doc["healthy"], false);
+    assert_eq!(doc["audit"]["verification"]["main"]["ok"], false);
+    assert_eq!(doc["audit"]["verification"]["main"]["break"]["line"], 3);
+    assert!(doc["recommendations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r.as_str().unwrap().contains("oxidepm audit --verify")));
 }
