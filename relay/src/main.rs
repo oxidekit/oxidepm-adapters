@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod inbox;
 mod state;
 mod tmux;
 
@@ -23,13 +24,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use inbox::AgentPaste;
 use state::{append_log, Pending, State, MAX_PENDING};
 use tmux::{Expected, Tmux, SOCKET_ENV};
 
 const KIND: &str = "relay.paste";
 const PURPOSE: &str = "Check that the target terminal prompt is empty and focused on the expected agent before approving.";
 const TTL: u64 = 300;
-const USAGE: &str = "Usage: relay request --target %N --peer LABEL (--text TEXT | --file NAME) | send ID | status | cancel ID | outbox";
+const USAGE: &str = "Usage: relay request --target %N --peer LABEL (--text TEXT | --file NAME) | send ID | inbox [--offset N] | inbox show ID | accept ID | status | cancel ID | outbox";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,6 +119,17 @@ impl Relay {
         match args {
             ["request", rest @ ..] => self.request(state, tmux, rest).await.map(Into::into),
             ["send", id] if valid_id(id) => self.send(state, tmux, id).await,
+            ["inbox"] => inbox::list(&self.host, 0).await.map(Into::into),
+            ["inbox", "--offset", offset] => {
+                let offset = offset
+                    .parse::<u32>()
+                    .map_err(|_| "invalid inbox offset".to_owned())?;
+                inbox::list(&self.host, offset).await.map(Into::into)
+            }
+            ["inbox", "show", id] if valid_id(id) => {
+                self.inbox_show(state, tmux, id).await.map(Into::into)
+            }
+            ["accept", id] if valid_id(id) => self.accept(state, tmux, id).await,
             ["cancel", id] if valid_id(id) => self.cancel(state, id).await.map(Into::into),
             ["status"] => {
                 let pending = self.collect_pending(state).await?;
@@ -287,6 +300,128 @@ impl Relay {
             let row = json!({
                 "event": "delivery", "id": id, "delivered": delivered, "entered": false,
                 "sha256": sha256, "sha12": sha12
+            });
+            let logged = append_log(&log, &row).is_ok();
+            relay
+                .note(format!(
+                    "relay delivery {id} delivered {delivered} entered false sha256 {sha12}"
+                ))
+                .await;
+            Reply {
+                value,
+                error: delivery
+                    .err()
+                    .or((!logged).then_some("could not record the relay delivery")),
+            }
+        })
+        .await
+        .map_err(|_| "relay delivery did not finish".into())
+    }
+
+    async fn inbox_show(&self, state: &State, tmux: &Tmux, id: &str) -> Result<Value, String> {
+        let approval = inbox::show_approval(&self.host, id).await?;
+        let (request, payload_sha256) = AgentPaste::from_approval(&approval)?;
+        let config = Config::load(state)?;
+        let sanitized = sanitize(request.text.as_bytes(), config.max_bytes);
+        let foreground = tmux.foreground(&request.target, &config.expected).await;
+        let foreground_ok = foreground.is_ok();
+        let refusal = if !config.peers.contains(&request.peer) {
+            Some("relay peer is not configured".to_owned())
+        } else if let Err(error) = &sanitized {
+            Some(error.to_string())
+        } else if let Err(error) = foreground {
+            Some(error.to_owned())
+        } else {
+            None
+        };
+        let (sanitized_bytes, sanitized_text) = match sanitized {
+            Ok(text) => (text.len(), text),
+            Err(_) => (0, String::new()),
+        };
+        Ok(json!({
+            "id": approval.id,
+            "state": approval.state,
+            "requester": approval.requester,
+            "expires_at": approval.expires_at,
+            "target": request.target,
+            "peer": request.peer,
+            "sanitized_bytes": sanitized_bytes,
+            "sanitized_text": sanitized_text,
+            "payload_sha256": payload_sha256,
+            "foreground_ok": foreground_ok,
+            "allowed": refusal.is_none(),
+            "refusal": refusal,
+            "reminder": PURPOSE,
+        }))
+    }
+
+    async fn accept(
+        self: &Arc<Self>,
+        state: &State,
+        tmux: &Tmux,
+        id: &str,
+    ) -> Result<Reply, String> {
+        let approval = inbox::show_approval(&self.host, id).await?;
+        if approval.state != ApprovalState::Approved {
+            return Err(format!("relay approval is {}", approval.state.as_str()));
+        }
+        if approval.expires_at <= Utc::now() {
+            return Err("relay approval is expired".into());
+        }
+        let (request, payload_sha256) = AgentPaste::from_approval(&approval)?;
+        let config = Config::load(state)?;
+        if !config.peers.contains(&request.peer) {
+            return Err("relay peer is not configured".into());
+        }
+        let sanitized = sanitize(request.text.as_bytes(), config.max_bytes)
+            .map_err(|error| error.to_string())?;
+        let recipient = tmux.foreground(&request.target, &config.expected).await?;
+        let target = Target {
+            pane: &request.target,
+            endpoint: &tmux.endpoint,
+            recipient: &recipient,
+        };
+        let mut paste_request = Request::new(target, &request.peer, sanitized.as_bytes());
+        paste_request.limit = config.max_bytes;
+        let prepared = prepare(paste_request).map_err(|error| error.to_string())?;
+        let sha256 = prepared.digest().to_owned();
+        let frame = prepared.frame().to_vec();
+        let log = state
+            .open_log()
+            .map_err(|_| "could not open the private relay log")?;
+
+        let consumed = inbox::consume_approval(&self.host, &approval, &payload_sha256).await?;
+        let relay = self.clone();
+        let id = consumed.id;
+        let pane = request.target;
+        let requester = consumed.requester;
+        let decider = consumed.decider;
+        // Once consumed, finish the bounded delivery attempt and record its outcome even if
+        // the caller disconnects. There is never a retry against a consumed approval.
+        tokio::spawn(async move {
+            let tmux = &relay.tmux;
+            let delivery = tmux
+                .paste(&pane, &recipient, &config.expected, &frame)
+                .await;
+            let delivered = delivery.is_ok();
+            let value = json!({
+                "delivered": delivered,
+                "entered": false,
+                "sha256": sha256,
+                "payload_sha256": payload_sha256,
+                "requester": requester,
+                "decider": decider,
+            });
+            let sha12 = &sha256[..12];
+            let row = json!({
+                "event": "delivery",
+                "id": id,
+                "delivered": delivered,
+                "entered": false,
+                "sha256": sha256,
+                "sha12": sha12,
+                "payload_sha256": payload_sha256,
+                "requester": requester,
             });
             let logged = append_log(&log, &row).is_ok();
             relay
