@@ -2,12 +2,25 @@
 
 //! Read-only Model Context Protocol (MCP) stdio adapter for OxidePM.
 
+pub mod check;
+pub mod daemon;
+pub mod protocol;
+pub mod resources;
+pub mod server;
+pub mod service;
+pub mod tools;
+
+#[cfg(test)]
+mod tests;
+
 pub const MANIFEST_JSON: &str = include_str!("../manifest.json");
 
 #[cfg(test)]
 mod manifest_tests {
     use oxidepm_adapter_proto::manifest::{Kind, Manifest, ValidateCtx, VerbMode, VerbTier};
-    use oxidepm_adapter_proto::permissions::{Enforce, HostLevel, HostScope, NetworkMode, SpawnMode};
+    use oxidepm_adapter_proto::permissions::{
+        Enforce, HostLevel, HostScope, NetworkMode, SpawnMode,
+    };
 
     use super::MANIFEST_JSON;
 
