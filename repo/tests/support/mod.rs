@@ -121,7 +121,10 @@ impl Service {
                 .as_array_mut()
                 .expect("network.hosts array");
             for host in extra_hosts {
-                if !hosts.iter().any(|existing| existing.as_str() == Some(*host)) {
+                if !hosts
+                    .iter()
+                    .any(|existing| existing.as_str() == Some(*host))
+                {
                     hosts.push(json!(host));
                 }
             }
