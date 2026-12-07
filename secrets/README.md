@@ -198,6 +198,41 @@ files. A whole-home backup may include them. The daemon's app `env_file`
 setting is a separate configuration feature that can save environment
 values in daemon state.
 
+## Agent requests
+
+An agent cannot invoke any `secrets` verb. Instead, an agent connected to the
+daemon's `agent.sock` may file a handler-addressed `approval.request` for this
+adapter with `handler: "secrets"`, `kind: "secrets.agent_request"`,
+`subject: "<name> for <target>"`, `purpose: "<purpose>"`, and a JSON `payload`
+of at most 1,024 characters:
+
+- Run request: `{"name":"<name>","purpose":"<purpose>","mode":"run"}`
+- App accounting request: `{"name":"<name>","purpose":"<purpose>","mode":"app","app":"<app>"}`
+
+The payload accepts only those fields. Agents cannot request secret rotation,
+cannot supply custom commands or arguments, cannot request multiple uses in one
+approval, and never receive any secret value.
+
+A person reviews and fulfills agent requests from their terminal:
+
+1. `oxidepm secrets inbox [--offset N]` lists agent requests addressed to the
+   secrets adapter (read-only; works with `--dry-run`).
+2. `oxidepm secrets inbox show ID` validates the payload, its SHA-256 digest,
+   subject, and purpose, and evaluates it against the current `policy.toml`
+   without reading any envfile, consuming the approval, or starting a command
+   (read-only; works with `--dry-run`).
+3. `oxidepm approvals approve ID` records human confirmation on a terminal (or
+   `oxidepm approvals deny ID` rejects it). The agent cannot approve or consume
+   the request.
+4. `oxidepm secrets accept ID` (live-only) re-checks the approval, payload
+   binding, and current policy, prepares confinement before claiming the
+   approval, consumes the approval once, and either runs the fixed policy
+   command confined with the secret on stdin (`mode: "run"`) or records
+   approval accounting with no value returned (`mode: "app"`).
+
+If policy, command verification, or secret lookup fails, `secrets accept ID`
+refuses before consuming the approval.
+
 ## Rotating a secret
 
 A person can rotate a state-local envfile secret through the same approval

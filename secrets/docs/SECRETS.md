@@ -49,6 +49,23 @@ status_policy_matches_edit=yes
 ok
 ```
 
+## Agent requests
+
+An agent still cannot invoke any `secrets` verb (`status`, `list`,
+`policy check`, `request`, `use`, `cancel`, `rotate`, `rotate-apply`, `inbox`,
+`inbox show`, or `accept`). When an agent needs a secret-backed run or app
+accounting grant, it submits a handler-addressed `approval.request` on
+`agent.sock` with `handler: "secrets"`, `kind: "secrets.agent_request"`, and a
+strict JSON payload naming the secret, purpose, and target (`mode: "run"` or
+`mode: "app"` with `app`).
+
+A person inspects pending requests with `oxidepm secrets inbox` and
+`oxidepm secrets inbox show ID`, approves on a terminal with
+`oxidepm approvals approve ID`, and fulfills once with
+`oxidepm secrets accept ID`. Agents cannot approve or consume their own
+requests, cannot request secret rotation, cannot supply custom commands or
+arguments, and never see secret values.
+
 ## Real separation
 
 This adapter does not provide real user-level secret isolation. Enforcing a
