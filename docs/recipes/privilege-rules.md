@@ -67,7 +67,7 @@ done
 expires=$(date -u -d '+5 days' '+%Y-%m-%dT%H:%M:%SZ')
 oxidepm --json privilege-rules add REPORT --tag daily --reason "Status check" --expires "$expires" >/dev/null
 oxidepm --json privilege-rules list | jq -r '.result.rules | length'
-oxidepm --json privilege-rules explain REPORT | jq -r '.result.command.id'
+oxidepm --json privilege-rules explain REPORT | jq -r '.result.id'
 sha=$(oxidepm --json privilege-rules generate | jq -er '.result.sha256')
 oxidepm --json privilege-rules proposals | jq -r '.result.proposals | length'
 req_id=$(oxidepm --json privilege-rules request --purpose "Install rule" | jq -er '.result.id')
