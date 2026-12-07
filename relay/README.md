@@ -79,6 +79,28 @@ interruption that prevents cleanup can leave that buffer on the configured
 server. Prefer outbox input when shell history or command-line arguments
 would expose the message.
 
+### Agent requests
+
+Agents cannot invoke any `relay` verb. Instead, an agent can submit a
+handler-addressed `approval.request` on `agent.sock` with `handler: "relay"`,
+`kind: "relay.agent_paste"`, `subject: "paste to pane %N from LABEL"`, and a
+JSON `payload` (at most 1,024 characters) containing `target`, `peer`, and
+`text`. Unknown payload fields (including any Enter flag or file path) are
+refused.
+
+1. Run `oxidepm relay inbox` (optionally with `--offset N`) to list agent
+   requests addressed to Relay, and `oxidepm relay inbox show ID` to inspect
+   the sanitized single-line preview, payload SHA-256 digest, configured peer
+   check, and target pane foreground check. Inspection never pastes.
+2. Check the target terminal pane yourself, then approve the request from a
+   terminal with `oxidepm approvals approve ID`.
+3. Run `oxidepm relay accept ID` to deliver the approved text. Relay verifies
+   the approval binding, payload digest, configured peer, sanitized text, and
+   target pane foreground before atomically consuming the approval once. It
+   pastes the sanitized single-line message with an untrusted-source label
+   inside one pair of bracketed-paste markers and never sends Enter. Nothing
+   is delivered automatically.
+
 ## What the manifest allows
 
 Relay can paste text into terminal panes of one tmux server after your

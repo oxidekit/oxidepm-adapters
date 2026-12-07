@@ -609,7 +609,7 @@ fn manifest_check_passes() {
     assert_eq!(manifest["name"], "relay");
     assert_eq!(manifest["kind"], "service");
     assert_eq!(manifest["tags"], json!(["relay"]));
-    assert_eq!(manifest["min_daemon"], "0.5.0-rc.3");
+    assert_eq!(manifest["min_daemon"], "0.5.0-rc.4");
     let grant = &manifest["permissions"];
     assert_eq!(grant["connect_env_socket"], json!([SOCKET_ENV]));
     assert_eq!(grant["spawn"], json!({"mode": "named", "names": ["tmux"]}));

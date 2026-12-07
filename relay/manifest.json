@@ -7,7 +7,7 @@
   "description": "Relay can paste text into terminal panes of one tmux server after your approval. Enter is a later release. Set OXIDEPM_RELAY_TMUX_SOCKET to that server's absolute socket path in the daemon's environment before starting it.",
   "tags": ["relay"],
   "protocol": [1],
-  "min_daemon": "0.5.0-rc.3",
+  "min_daemon": "0.5.0-rc.4",
   "exec": "oxidepm-relay",
   "provides": {
     "verbs": [
@@ -19,7 +19,7 @@
         "writes": true,
         "dry_run": false,
         "max_runtime_secs": 60,
-        "args_summary": "request --target %N --peer LABEL (--text TEXT | --file NAME) | send ID | status | cancel ID | outbox"
+        "args_summary": "request --target %N --peer LABEL (--text | --file) | send ID | inbox [show ID] | accept ID | status | cancel | outbox"
       }
     ]
   },
