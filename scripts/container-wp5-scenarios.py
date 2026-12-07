@@ -569,7 +569,7 @@ def secrets(f):
     bash_bin = resolved_program("bash")
     script = (
         f'IFS= read -r -d "" v; '
-        f'if test -r "{env_path}"; then echo "LEAK_READ_ENV"; exit 9; fi; '
+        f'if read -r _ < "{env_path}" 2>/dev/null; then echo "LEAK_READ_ENV"; exit 9; fi; '
         f'echo "len=${{#v}} seen=$v"; '
         f'echo "err=$v" >&2; '
         f'echo "path=$PATH lang=$LANG"'
@@ -1081,10 +1081,15 @@ def privilege_rules(f):
     checked_plain = f.cli_raw("privilege-rules", "check", req_id)
     expect(checked_plain.returncode == 0, f"privilege-rules check failed: {checked_plain.stderr}")
     expect("sudo visudo -cf '" in checked_plain.stdout, f"missing manual visudo install instructions: {checked_plain.stdout!r}")
-    checked_json_line = [ln for ln in checked_plain.stdout.splitlines() if ln.strip()][-1]
-    checked_doc = json.loads(checked_json_line)
+    expect(generated["sha256"] in checked_plain.stdout, f"checked output missing draft digest: {checked_plain.stdout!r}")
+
+    # Verify structured JSON validation result on a second approved request.
+    req2 = f.cli("privilege-rules", "request", "--purpose", "Verify checked JSON")["result"]
+    f.approve(req2["id"])
+    checked_doc = f.cli("privilege-rules", "check", req2["id"])["result"]
     expect(checked_doc.get("validation") == "checked", f"unexpected check json: {checked_doc}")
     checked_digest = checked_doc["sha256"]
+    expect(checked_digest == generated["sha256"], "checked digest mismatch")
 
     # Attest with mismatched digest -> verify rate limit first, then backdate last_audit to exercise live audit.
     f.cli("privilege-rules", "attest", WRONG_DIGEST, "--note", "wrong-digest-proof")
