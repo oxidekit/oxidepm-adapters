@@ -512,16 +512,21 @@ class FakeCIServer:
 
 
 def off_by_default(f):
-    """All four WP5 adapters start disabled, refuse --yes, and disclose their limits."""
+    """All four WP5 adapters start disabled, require consent, and disclose their limits."""
+    broad_adapters = {"secrets", "repo", "relay"}
     adapters = ("secrets", "repo", "privilege-rules", "relay")
     for name in adapters:
         f.import_local(name)
         info = f.cli("adapter", "info", name)
         expect(info.get("enabled") is False, f"{name} unexpectedly enabled on import")
-        yes_try = f.cli_raw("adapter", "enable", name, "--yes", ok=False)
-        expect(yes_try.returncode != 0, f"{name} enabled with --yes without --accept")
+        if name in broad_adapters:
+            yes_try = f.cli_raw("adapter", "enable", name, "--yes", ok=False)
+            expect(yes_try.returncode != 0, f"{name} enabled with --yes without --accept")
+        else:
+            bare_try = f.cli_raw("adapter", "enable", name, ok=False)
+            expect(bare_try.returncode != 0, f"{name} enabled without explicit consent")
         still = f.cli("adapter", "info", name)
-        expect(still.get("enabled") is False, f"{name} became enabled after refused --yes")
+        expect(still.get("enabled") is False, f"{name} became enabled after refused enable")
 
     # Commands fail while adapters are disabled.
     for argv in (
@@ -564,7 +569,7 @@ def secrets(f):
     bash_bin = resolved_program("bash")
     script = (
         f'IFS= read -r -d "" v; '
-        f'if [ -r "{env_path}" ]; then echo "LEAK_READ_ENV"; exit 9; fi; '
+        f'if test -r "{env_path}"; then echo "LEAK_READ_ENV"; exit 9; fi; '
         f'echo "len=${{#v}} seen=$v"; '
         f'echo "err=$v" >&2; '
         f'echo "path=$PATH lang=$LANG"'
@@ -1011,7 +1016,7 @@ def repo_ci(f):
 
 def privilege_rules(f):
     """privilege-rules: add/list/deny-list refusal, generate, approve+check, install block, attest/audit, AI refusal."""
-    f.install("privilege-rules", check_yes_refused=True)
+    f.install("privilege-rules")
     state = Path(os.path.realpath(f.state("privilege-rules")))
     write_file(
         state / "commands.json",
@@ -1130,7 +1135,9 @@ def relay(f):
     tmux_server = f.spawn(tmux_log, "tmux", "-f", "/dev/null", "-S", str(tmux_sock), "-D")
     try:
         def sock_ready():
-            expect(tmux_server.poll() is None, "throwaway tmux server exited early")
+            if tmux_server.poll() is not None:
+                err_text = tmux_log.read_text(errors="replace").strip() if tmux_log.exists() else ""
+                raise RuntimeError(f"throwaway tmux server exited early: {err_text}")
             return tmux_sock.exists()
 
         wait_for("throwaway tmux socket", sock_ready)

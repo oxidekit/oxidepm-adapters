@@ -30,7 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM ${RUNTIME_IMAGE} AS runtime
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git jq libevent-2.1-7 libncursesw6 python3 util-linux && \
+        git jq libevent-2.1-7 libevent-core-2.1-7 libncursesw6 python3 util-linux && \
     rm -rf /var/lib/apt/lists/* && useradd --create-home proof
 COPY --from=tmux-builder /usr/local/bin/tmux /usr/local/bin/tmux
 COPY bin-${TARGETARCH}/ /usr/local/bin/
