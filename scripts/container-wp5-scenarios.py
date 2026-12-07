@@ -611,8 +611,11 @@ def secrets(f):
 
     # Approve via terminal PTY and run confined command.
     f.approve(run_id)
-    used_plain = f.cli_raw("secrets", "use", run_id)
-    expect(used_plain.returncode == 0, f"secrets use failed: {used_plain.stderr}")
+    used_plain = f.cli_raw("secrets", "use", run_id, ok=False)
+    expect(
+        used_plain.returncode == 0,
+        f"secrets use failed (rc={used_plain.returncode}): stdout={used_plain.stdout!r} stderr={used_plain.stderr!r}",
+    )
     expect(f"len={len(SECRET_CANARY)} seen=<redacted>" in used_plain.stdout, f"unexpected stdout: {used_plain.stdout!r}")
     expect("err=<redacted>" in used_plain.stderr, f"unexpected stderr: {used_plain.stderr!r}")
     expect("path=/usr/bin:/bin lang=C" in used_plain.stdout, f"unexpected confined env: {used_plain.stdout!r}")
@@ -1063,7 +1066,9 @@ def privilege_rules(f):
 
     generated = f.cli("privilege-rules", "generate")["result"]
     draft_path = Path(generated["path"])
-    expect(draft_path.is_file() and (os.stat(draft_path).st_mode & 0o777) == 0o600, "draft missing or not 0600")
+    if not draft_path.is_absolute():
+        draft_path = state / draft_path
+    expect(draft_path.is_file() and (os.stat(draft_path).st_mode & 0o777) == 0o600, f"draft missing or not 0600: {draft_path}")
     expect(generated["sha256"] == sha256_hex(draft_path.read_bytes()), "generated sha256 mismatch")
 
     # Request + unapproved refusal + terminal approve + check (built-in validator, spawn=none).
@@ -1215,7 +1220,7 @@ def relay(f):
         outbox_dir = f.state("relay") / "outbox"
         write_file(outbox_dir / "note-1.txt", "from outbox\n", mode=0o600)
         outbox_res = f.cli("relay", "outbox")["result"]
-        expect(any(entry.get("name") == "note-1" for entry in outbox_res.get("files", [])), f"outbox missing note-1: {outbox_res}")
+        expect(any(entry.get("name") == "note-1.txt" for entry in outbox_res.get("files", [])), f"outbox missing note-1.txt: {outbox_res}")
 
         req3 = f.cli("relay", "request", "--target", pane_id, "--peer", "teammate", "--file", "note-1")["result"]
         id3 = req3["id"]
