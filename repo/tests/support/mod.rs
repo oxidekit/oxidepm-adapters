@@ -4,10 +4,10 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 
-use oxidepm_runtime_testkit::{wait_for, Adapter, Env, Run};
+use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env, Run};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -95,6 +95,10 @@ pub struct Service {
 
 impl Service {
     pub fn start(repo: &Path, extra_write: Option<&Path>) -> Option<Self> {
+        Some(Self::start_with_hosts(repo, extra_write, &[]))
+    }
+
+    pub fn start_with_hosts(repo: &Path, extra_write: Option<&Path>, extra_hosts: &[&str]) -> Self {
         static BUILD: Mutex<()> = Mutex::new(());
         let env = {
             let _building = BUILD.lock().unwrap_or_else(|error| error.into_inner());
@@ -105,9 +109,22 @@ impl Service {
             env!("CARGO_BIN_EXE_oxidepm-repo"),
         );
         let mut manifest: Value = serde_json::from_str(&adapter.manifest).unwrap();
-        manifest["permissions"]["fs"]["read"] = json!(["$STATE", repo]);
+        let read = manifest["permissions"]["fs"]["read"]
+            .as_array_mut()
+            .expect("fs.read array");
+        read.push(json!(repo));
         if let Some(path) = extra_write {
             manifest["permissions"]["fs"]["write"] = json!(["$STATE", path]);
+        }
+        if !extra_hosts.is_empty() {
+            let hosts = manifest["permissions"]["network"]["hosts"]
+                .as_array_mut()
+                .expect("network.hosts array");
+            for host in extra_hosts {
+                if !hosts.iter().any(|existing| existing.as_str() == Some(*host)) {
+                    hosts.push(json!(host));
+                }
+            }
         }
         adapter.manifest = manifest.to_string();
         let package = adapter.package();
@@ -128,27 +145,6 @@ impl Service {
             "--accept",
             &package.fingerprint,
         ]);
-        let status = env.rpc(json!({"type": "daemon_status"}));
-        let pathname_sockets = status["sandbox"]["landlock_unix_connect"]
-            .as_bool()
-            .expect("pathname socket capability");
-        if !pathname_sockets {
-            let error = run.all();
-            assert_ne!(run.code, 0, "{error}");
-            assert!(
-                error.contains("repo requires the sandbox to enforce network"),
-                "{error}"
-            );
-            assert!(
-                error.contains("cannot restrict connections to pathname Unix sockets"),
-                "{error}"
-            );
-            let info = env.cli_raw(&["--json", "adapter", "info", "repo"]);
-            assert_eq!(info.code, 0, "{}", info.all());
-            let info: Value = serde_json::from_str(&info.stdout).unwrap();
-            assert_eq!(info["enabled"], false);
-            return None;
-        }
         assert_eq!(run.code, 0, "{}\n{}", run.all(), env.daemon_stderr());
         assert!(
             wait_for(10, || {
@@ -159,7 +155,7 @@ impl Service {
             "{}",
             env.daemon_stderr()
         );
-        Some(Self { env })
+        Self { env }
     }
 
     pub fn state(&self) -> PathBuf {
@@ -173,5 +169,29 @@ impl Service {
         let result =
             serde_json::from_str::<Value>(&run.stdout).unwrap_or_else(|_| panic!("{}", run.all()));
         (run, result["result"].clone())
+    }
+
+    pub fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Run {
+        let mut command = Command::new(&core_bins().cli);
+        command
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", &self.env.home)
+            .env("OXIDEPM_HOME", &self.env.home)
+            .envs(extra_env.iter().copied())
+            .arg("--json")
+            .arg("repo")
+            .args(args)
+            .current_dir(self.env.project())
+            .stdin(Stdio::null());
+        if let Some(abi) = std::env::var_os("OXIDEPM_TEST_LANDLOCK_ABI") {
+            command.env("OXIDEPM_TEST_LANDLOCK_ABI", abi);
+        }
+        let out = command.output().expect("run oxidepm CLI");
+        Run {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        }
     }
 }

@@ -2183,7 +2183,9 @@ dependencies = [
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
  "oxidepm-core",
+ "oxidepm-fetch",
  "oxidepm-runtime-testkit",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
@@ -2191,6 +2193,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

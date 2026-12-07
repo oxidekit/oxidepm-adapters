@@ -16,6 +16,8 @@ chrono.workspace = true
 oxidepm-adapter-kit = { path = "../kit" }
 oxidepm-adapter-proto.workspace = true
 oxidepm-adapter-sdk = { path = "../sdk" }
+oxidepm-fetch = { path = "../../oxidepm/crates/oxidepm-fetch" }
+reqwest.workspace = true
 rustix = { version = "1", features = ["event", "fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -23,7 +25,10 @@ sha2.workspace = true
 tempfile = "3"
 tokio.workspace = true
 toml.workspace = true
+url.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
+oxidepm-adapter-kit = { path = "../kit", features = ["testing"] }
 oxidepm-core.workspace = true
 oxidepm-runtime-testkit = { path = "../runtime-testkit" }

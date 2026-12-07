@@ -3,7 +3,8 @@
   "name": "repo",
   "version": "0.5.0",
   "kind": "service",
-  "summary": "Report repository policy checks and verify local Git bundles.",
+  "summary": "Report repository policy checks, verify Git bundles, and watch CI status.",
+  "description": "Checks frozen paths and line ceilings, verifies local Git bundles, and polls read-only CI status for configured hosts. Outbound network is used only for read-only CI status polling. The Linux sandbox allows outbound network and cannot enforce destination hosts in the kernel; this adapter enforces the configured host allow-list and refuses redirects and proxies itself. Read-only CI tokens are read from a 0600 file inside $STATE and never from argv, environment variables, or logs.",
   "protocol": [1],
   "min_daemon": "0.5.0-rc.4",
   "exec": "oxidepm-repo",
@@ -12,12 +13,12 @@
     "verbs": [
       {
         "name": "repo",
-        "summary": "Check frozen paths and line ceilings or hand off Git bundles.",
+        "summary": "Check frozen paths and line ceilings, hand off Git bundles, or watch CI status.",
         "tier": "caution",
         "mode": "relayed",
         "writes": true,
         "dry_run": true,
-        "args_summary": "frozen NAME [--range A..B] | size NAME | bundle create NAME --range A..B --out FILE | bundle verify NAME FILE"
+        "args_summary": "frozen NAME [--range A..B] | size NAME | bundle create|verify ... | ci NAME --branch BRANCH [--run ID] [--json]"
       }
     ]
   },
@@ -25,10 +26,20 @@
     "host": {"level": "read", "scope": "opted-in", "admission": false},
     "events": [],
     "env_pass": [],
-    "network": {"mode": "none"},
-    "fs": {"read": ["$STATE"], "write": ["$STATE"]},
+    "network": {"mode": "outbound", "hosts": ["api.github.com"]},
+    "fs": {
+      "read": [
+        "$STATE",
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+        "/etc/host.conf",
+        "/etc/gai.conf"
+      ],
+      "write": ["$STATE"]
+    },
     "spawn": {"mode": "named", "names": ["git"]},
     "memory_mb": 128,
-    "requires_enforcement": ["fs_read", "fs_write", "network", "spawn"]
+    "requires_enforcement": ["fs_read", "fs_write", "spawn"]
   }
 }
