@@ -239,3 +239,9 @@ Important limits of rotation:
 - Generated values stay in zeroizing memory buffers and are never printed,
   logged, returned in command results or written to audit notes. The private
   audit log records `rotated NAME (approval ID): generation N`.
+
+## Reference
+
+See the [Secrets reference](../docs/recipes/secrets.md) and the
+[Run agents without giving them your keys or your sudo password](../docs/recipes/agents-without-keys.md)
+walkthrough for a short command summary and worked example.

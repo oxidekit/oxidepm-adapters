@@ -137,3 +137,9 @@ drop-ins independently. When your digest matches a known draft, the audit
 can track the expiry dates of the rules it contained. To replace expired
 rules, generate and approve a fresh file, install it, and attest the new
 digest. If you change the grantee, check the prior drop-in separately.
+
+## Reference
+
+See the [Privilege rules reference](../docs/recipes/privilege-rules.md) and the
+[Run agents without giving them your keys or your sudo password](../docs/recipes/agents-without-keys.md)
+walkthrough for a short command summary and worked example.

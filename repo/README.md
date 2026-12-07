@@ -185,3 +185,9 @@ max_response_bytes = 524288
   CI output as untrusted text and never echo it into alerts. Each invocation
   records an adapter-authored daemon audit note containing only local metadata
   and the closed-set conclusion or refusal code.
+
+## Reference
+
+See the [Repo reference](../docs/recipes/repo.md) and the
+[Run agents without giving them your keys or your sudo password](../docs/recipes/agents-without-keys.md)
+walkthrough for a short command summary and worked example.

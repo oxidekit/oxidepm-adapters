@@ -88,3 +88,9 @@ approval. This release cannot press Enter. The only socket grant is for
 host access for opted-in apps. Its filesystem read and write grants cover
 only its state directory. It requests no access to `/proc`. Relay asks
 the tmux server for pane metadata through the configured socket.
+
+## Reference
+
+See the [Relay reference](../docs/recipes/relay.md) and the
+[Run agents without giving them your keys or your sudo password](../docs/recipes/agents-without-keys.md)
+walkthrough for a short command summary and worked example.
