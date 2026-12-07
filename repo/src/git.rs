@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
@@ -137,13 +137,12 @@ impl Git {
         Ok(Repository { git: self, dir })
     }
 
-    pub fn run<S: AsRef<OsStr>>(
+    fn build_command<S: AsRef<OsStr>>(
         &self,
         dir: Option<&Path>,
         action: &str,
         args: impl IntoIterator<Item = S>,
-        input: &[u8],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.current_dir(&self.state)
             .env_clear()
@@ -155,12 +154,28 @@ impl Git {
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("HOME", &self.state)
-            .env("LANG", "C")
-            .args(FLAGS);
+            .env("LANG", "C");
+        if let Some(exec_dir) = self.program.parent() {
+            let mut flag = OsString::from("--exec-path=");
+            flag.push(exec_dir);
+            cmd.arg(flag);
+        }
+        cmd.args(FLAGS);
         if let Some(dir) = dir.or_else(|| (action == "config").then_some(Path::new("/dev/null"))) {
             cmd.arg("--git-dir").arg(dir);
         }
         cmd.arg(action).args(args);
+        cmd
+    }
+
+    pub fn run<S: AsRef<OsStr>>(
+        &self,
+        dir: Option<&Path>,
+        action: &str,
+        args: impl IntoIterator<Item = S>,
+        input: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let cmd = self.build_command(dir, action, args);
         run(cmd, input).map_err(|e| format!("git {action}: {e}"))
     }
 }
@@ -349,5 +364,26 @@ fn poll_pipes(
         }
         Err(rustix::io::Errno::INTR) => Ok(([false; 2], false)),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_runner_pins_exec_path_to_program_directory() {
+        let state = tempfile::tempdir().unwrap();
+        let git = Git::new(state.path()).unwrap();
+        let expected_dir = git.program.parent().expect("git program has parent dir");
+        let mut expected_flag = OsString::from("--exec-path=");
+        expected_flag.push(expected_dir);
+
+        let cmd = git.build_command(None, "bundle", ["create"]);
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert!(
+            args.contains(&expected_flag.as_os_str()),
+            "expected {expected_flag:?} in {args:?}"
+        );
     }
 }
