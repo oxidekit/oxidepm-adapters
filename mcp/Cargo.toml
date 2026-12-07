@@ -1,0 +1,35 @@
+[package]
+name = "oxidepm-adapter-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "OxidePM adapter: read-only Model Context Protocol (MCP) stdio server"
+
+[lib]
+name = "oxidepm_adapter_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oxidepm-mcp"
+path = "src/main.rs"
+
+[dependencies]
+oxidepm-adapter-sdk = { path = "../sdk" }
+oxidepm-adapter-kit = { path = "../kit" }
+oxidepm-adapter-proto = { workspace = true }
+oxidepm-core = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3.10"
+tar = { version = "0.4", default-features = false }
+flate2 = "1.0"
+nix = { version = "0.28", features = ["signal", "process"] }
+semver = "1"

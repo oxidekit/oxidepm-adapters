@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "name": "mcp",
+  "version": "0.5.0",
+  "kind": "tool",
+  "ai_driven": true,
+  "summary": "Model Context Protocol (MCP) stdio server for inspecting OxidePM apps, adapters, health, and approvals.",
+  "description": "oxidepm mcp runs a read-only Model Context Protocol server over standard input and output. It lets MCP clients inspect daemon and sandbox health, process status and metrics, redacted process configuration, scrubbed logs, recorded survivor jobs, installed adapter metadata and security checks, and adapter-owned approval requests. It has read-only host access, no network, no filesystem access outside its own state directory, and cannot spawn programs. Mutating process and adapter actions remain on the CLI and the human-verified Approval Inbox; clients can file digest-bound proposals via the inbox for a person to approve and run.",
+  "tags": ["ai", "mcp"],
+  "protocol": [1],
+  "min_daemon": "0.5.0",
+  "exec": "oxidepm-mcp",
+  "provides": {
+    "verbs": [
+      {
+        "name": "mcp",
+        "summary": "Run the read-only OxidePM MCP server over stdio.",
+        "tier": "safe",
+        "mode": "session",
+        "writes": false,
+        "dry_run": false,
+        "max_runtime_secs": 3600,
+        "args_summary": ""
+      }
+    ]
+  },
+  "permissions": {
+    "host": {"level": "read", "scope": "all"},
+    "events": [],
+    "env_pass": [],
+    "network": {"mode": "none"},
+    "fs": {"read": [], "write": []},
+    "spawn": {"mode": "none"},
+    "memory_mb": 64,
+    "requires_enforcement": ["fs_read", "fs_write", "network", "spawn"]
+  }
+}
