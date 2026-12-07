@@ -81,6 +81,30 @@ the accepted file to `proposals/adopted/`. Configure the grantee in
 `commands.json` before adopting a proposal. Use an empty `commands` array
 if all commands will come from proposals.
 
+### Agent requests over the approval inbox
+
+An agent on `agent.sock` cannot invoke any `privilege-rules` command or
+consume handler-addressed approvals. Instead, it can submit a handler-addressed
+core `approval.request` with `"handler": "privilege-rules"`,
+`"kind": "privilege.proposal"`, `"subject": "<program> as <runas>"`, and a
+JSON `"payload"` of at most 1,024 characters using the same `program`, `args`,
+`runas`, `reason`, and `ttl_hours` fields shown above.
+
+A person reviews and adopts these requests from the CLI:
+
+1. Run `oxidepm privilege-rules inbox [--offset N]` to list pending and recent
+   agent proposals, and `oxidepm privilege-rules inbox show ID` to inspect
+   cleaned fields and check the built-in deny list and shape rules without
+   changing state.
+2. Approve or deny the request from a terminal with `oxidepm approvals approve ID`
+   or `oxidepm approvals deny ID`.
+3. Run `oxidepm privilege-rules accept ID --tag TAG` to re-check the deny list,
+   shape rules, and draft limits, consume the approval once, and save the rule
+   as a private draft in `rules.json`.
+
+Adopting a proposal creates only a private draft rule. The existing flow still
+gates installation:
+
 1. Run `oxidepm privilege-rules request [--purpose TEXT]` to generate a file
    and request a ten-minute approval for its SHA-256 digest.
 2. Review the generated file and the executables and arguments it grants.

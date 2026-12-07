@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
-use oxidepm_adapter_kit::scrub::clean_line;
+use oxidepm_adapter_kit::scrub::{clean_line, digest_hex};
 use oxidepm_adapter_kit::state::StateDir;
+use oxidepm_core::approval::valid_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -140,6 +141,15 @@ impl Config {
     }
 }
 
+pub(crate) fn approval_rule_id(approval_id: &str) -> Option<String> {
+    valid_id(approval_id).then(|| {
+        format!(
+            "APPROVAL_{}",
+            digest_hex(approval_id.as_bytes())[..23].to_ascii_uppercase()
+        )
+    })
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Rule {
@@ -150,6 +160,8 @@ pub(crate) struct Rule {
     pub expires: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
 }
 
 impl Rule {
@@ -168,9 +180,14 @@ impl Rule {
         if !valid_identity(&self.grantee)
             || !valid_note(&self.tag, 64)
             || !valid_note(&self.reason, 200)
+            || (self.proposal.is_some() && self.approval_id.is_some())
             || self.proposal.as_deref().is_some_and(|name| {
                 crate::proposal::id(name).as_deref() != Some(self.command.id.as_str())
             })
+            || self
+                .approval_id
+                .as_deref()
+                .is_some_and(|id| approval_rule_id(id).as_deref() != Some(self.command.id.as_str()))
         {
             return Err(STATE);
         }
@@ -237,4 +254,80 @@ pub(crate) fn render(rules: &[&Rule]) -> String {
         .expect("write to string");
     }
     draft
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+
+    use super::*;
+
+    const SAMPLE_ID: &str = "apr_0123456789abcdef0123456789abcdef";
+
+    fn sample_rule(id: String, proposal: Option<String>, approval_id: Option<String>) -> Rule {
+        Rule {
+            grantee: "operator".into(),
+            command: Entry {
+                id,
+                program: "/opt/fixture/report".into(),
+                args: vec!["status".into()],
+                run_as: "root".into(),
+            },
+            tag: "ops".into(),
+            reason: "Read report status".into(),
+            expires: Utc::now() + TimeDelta::hours(24),
+            proposal,
+            approval_id,
+        }
+    }
+
+    #[test]
+    fn approval_rule_id_is_deterministic_and_valid() {
+        let id = approval_rule_id(SAMPLE_ID).unwrap();
+        assert_eq!(id, approval_rule_id(SAMPLE_ID).unwrap());
+        assert_eq!(id.len(), 32);
+        assert!(id.starts_with("APPROVAL_"));
+        assert!(id
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'));
+        assert!(approval_rule_id("not-an-id").is_none());
+    }
+
+    #[test]
+    fn rule_validate_enforces_approval_provenance() {
+        let valid_id = approval_rule_id(SAMPLE_ID).unwrap();
+        assert!(sample_rule(valid_id.clone(), None, Some(SAMPLE_ID.into()))
+            .validate()
+            .is_ok());
+
+        assert_eq!(
+            sample_rule("WRONG_ID".into(), None, Some(SAMPLE_ID.into())).validate(),
+            Err(STATE)
+        );
+        assert_eq!(
+            sample_rule(
+                valid_id,
+                Some("daily-report".into()),
+                Some(SAMPLE_ID.into())
+            )
+            .validate(),
+            Err(STATE)
+        );
+
+        let legacy: Rule = serde_json::from_value(json!({
+            "grantee": "operator",
+            "command": {
+                "id": "REPORT",
+                "program": "/opt/fixture/report",
+                "args": ["status"],
+                "run_as": "root"
+            },
+            "tag": "daily",
+            "reason": "Legacy rule",
+            "expires": "2030-01-02T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(legacy.approval_id.is_none());
+        assert!(legacy.validate().is_ok());
+    }
 }

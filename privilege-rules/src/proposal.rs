@@ -170,6 +170,7 @@ pub(crate) fn adopt(
         reason: proposal.reason,
         expires: now + TimeDelta::hours(i64::from(proposal.ttl_hours)),
         proposal: Some(name.into()),
+        approval_id: None,
     };
     shape::render(&config.grantee, &[&rule])?;
     if rules.0.len() >= MAX_RULES

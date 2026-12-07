@@ -4,6 +4,7 @@
 mod audit;
 mod deny;
 mod generated;
+mod inbox;
 mod proposal;
 mod receipt;
 mod request;
@@ -35,7 +36,7 @@ const PASSWORD_WARNING: &str = "This feature is worthless while an agent can rea
 type Fault = (&'static str, &'static str);
 const COMMAND: Fault = (
     "invalid_command",
-    "Expected list, add, remove, generate, explain, proposals, adopt, request, check, attest, audit, or status.",
+    "Expected list, add, remove, generate, explain, proposals, adopt, inbox, accept, request, check, attest, audit, or status.",
 );
 const STATE: Fault = (
     "state_unavailable",
@@ -79,6 +80,14 @@ enum Command<'a> {
         name: &'a str,
         tag: &'a str,
     },
+    Inbox {
+        offset: u32,
+    },
+    InboxShow(&'a str),
+    Accept {
+        id: &'a str,
+        tag: &'a str,
+    },
     Request(&'a str),
     Check(&'a str),
     Attest {
@@ -107,6 +116,13 @@ impl<'a> Command<'a> {
             ["explain", id] => Ok(Self::Explain(id)),
             ["proposals"] => Ok(Self::Proposals),
             ["adopt", name, "--tag", tag] => Ok(Self::Adopt { name, tag }),
+            ["inbox"] => Ok(Self::Inbox { offset: 0 }),
+            ["inbox", "--offset", offset] => offset
+                .parse::<u32>()
+                .map(|offset| Self::Inbox { offset })
+                .map_err(|_| COMMAND),
+            ["inbox", "show", id] => Ok(Self::InboxShow(id)),
+            ["accept", id, "--tag", tag] => Ok(Self::Accept { id, tag }),
             ["request"] => Ok(Self::Request("install generated rules")),
             ["request", "--purpose", purpose] => Ok(Self::Request(purpose)),
             ["check", id] => Ok(Self::Check(id)),
@@ -121,13 +137,17 @@ impl<'a> Command<'a> {
 
     const fn policy(self) -> (VerbTier, bool) {
         match self {
-            Self::List | Self::Explain(_) | Self::Proposals | Self::Status => {
-                (VerbTier::Caution, false)
-            }
+            Self::List
+            | Self::Explain(_)
+            | Self::Proposals
+            | Self::Inbox { .. }
+            | Self::InboxShow(_)
+            | Self::Status => (VerbTier::Caution, false),
             Self::Add { .. }
             | Self::Remove(_)
             | Self::Generate
             | Self::Adopt { .. }
+            | Self::Accept { .. }
             | Self::Request(_)
             | Self::Check(_)
             | Self::Attest { .. }
@@ -216,6 +236,13 @@ impl DraftService {
         let state = self.state.as_ref().map_err(|error| *error)?;
         match command {
             Command::Proposals => return proposal::list(&self.state_path.join("proposals")),
+            Command::Inbox { offset } => return inbox::list(self.approval_host()?, offset).await,
+            Command::InboxShow(id) => {
+                return inbox::show(self.approval_host()?, state, id, now).await;
+            }
+            Command::Accept { id, tag } => {
+                return inbox::accept(self.approval_host()?, state, id, tag, now).await;
+            }
             Command::Check(id) => {
                 return request::check(self.approval_host()?, state, &self.state_path, id, now)
                     .await;
@@ -275,6 +302,7 @@ impl DraftService {
                     reason: reason.into(),
                     expires,
                     proposal: None,
+                    approval_id: None,
                 };
                 let result = rule.metadata(now);
                 rules.0.insert(id.to_string(), rule);
@@ -293,6 +321,9 @@ impl DraftService {
                 Ok(generated.metadata(&path))
             }
             Command::Proposals
+            | Command::Inbox { .. }
+            | Command::InboxShow(_)
+            | Command::Accept { .. }
             | Command::Check(_)
             | Command::Attest { .. }
             | Command::Audit { .. }
@@ -396,6 +427,10 @@ mod tests {
             (&["explain", "ID"], false),
             (&["proposals"], false),
             (&["adopt", "name", "--tag", "label"], true),
+            (&["inbox"], false),
+            (&["inbox", "--offset", "0"], false),
+            (&["inbox", "show", "id"], false),
+            (&["accept", "id", "--tag", "tag"], true),
             (&["request"], true),
             (&["request", "--purpose", "purpose"], true),
             (&["check", "id"], true),
@@ -414,6 +449,39 @@ mod tests {
                 Command::parse(&argv).unwrap().policy(),
                 (verb.tier, *writes)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_service_refuses_ai_actor_for_inbox_and_accept() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = DraftService::new(temp.path().into());
+        let now: DateTime<Utc> = "2030-01-01T00:00:00Z".parse().unwrap();
+        let id = "apr_0123456789abcdef0123456789abcdef";
+        for argv in [
+            vec!["inbox"],
+            vec!["inbox", "--offset", "0"],
+            vec!["inbox", "show", id],
+            vec!["accept", id, "--tag", "ops"],
+        ] {
+            let reply = service
+                .handle(
+                    &InvokeParams {
+                        verb: "privilege-rules".into(),
+                        argv: argv.into_iter().map(str::to_owned).collect(),
+                        cwd: "/".into(),
+                        actor: oxidepm_adapter_proto::messages::ActorView {
+                            class: "ai".into(),
+                            label: "demo".into(),
+                        },
+                        dry_run: false,
+                        tty: false,
+                    },
+                    now,
+                )
+                .await;
+            assert_eq!(reply.exit_code, 1);
+            assert_eq!(reply.result.unwrap()["code"], "human_required");
         }
     }
 }

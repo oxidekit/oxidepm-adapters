@@ -31,7 +31,9 @@ impl Generated {
                 return Err(STATE);
             }
             if rule.grantee != config.grantee
-                || (rule.proposal.is_none() && config.find(&rule.command.id) != Some(&rule.command))
+                || (rule.proposal.is_none()
+                    && rule.approval_id.is_none()
+                    && config.find(&rule.command.id) != Some(&rule.command))
             {
                 return Err(CHANGED);
             }
