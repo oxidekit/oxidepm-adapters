@@ -77,7 +77,16 @@ impl Flow<'_> {
         if binding_digest(&policy, &batch.name, &batch.target).as_ref() != Some(&batch.digest) {
             return Err(Error::PolicyChanged);
         }
-        let entry = policy.entry(&batch.name).ok_or(Error::PolicyChanged)?;
+        self.prepare_run_for_policy(&policy, &batch.name)
+    }
+
+    /// Check the policy command and read its value without claiming any approval.
+    pub(crate) fn prepare_run_for_policy(
+        &self,
+        policy: &Policy<'_>,
+        name: &str,
+    ) -> Result<(Approved, Secret), Error> {
+        let entry = policy.entry(name).ok_or(Error::PolicyChanged)?;
         let (program, args) = entry
             .exec
             .as_deref()
@@ -87,7 +96,7 @@ impl Flow<'_> {
             return Err(Error::ExecRefused);
         }
         let secret = policy
-            .read_envfile(&batch.name, &entry.purpose, Target::Run)
+            .read_envfile(name, &entry.purpose, Target::Run)
             .map_err(Error::Backend)?;
         let cwd = exec::fresh_run_dir(self.state).ok_or(Error::RunDirectory)?;
         // The restrictions are in place before the approval is used, so a kernel that cannot
@@ -111,7 +120,7 @@ impl Flow<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn deliver(
+    pub(crate) async fn deliver(
         &self,
         uses: &mut Uses,
         name: &str,

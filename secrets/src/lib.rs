@@ -7,6 +7,7 @@ mod consume;
 mod decide;
 mod envfile;
 mod exec;
+mod inbox;
 mod policy;
 mod request;
 mod rotate;
@@ -61,6 +62,7 @@ pub enum Error {
     StartFailed,
     RotationsFile,
     RotateWrite,
+    InvalidAgentRequest,
 }
 
 impl Error {
@@ -91,6 +93,7 @@ impl Error {
             Self::StartFailed => "start_failed",
             Self::RotationsFile => "rotations_file",
             Self::RotateWrite => "rotate_write",
+            Self::InvalidAgentRequest => "invalid_agent_request",
         }
     }
 
@@ -114,7 +117,7 @@ impl fmt::Display for Error {
             Self::PolicyTooLarge => "The policy exceeds 64 KiB.",
             Self::InvalidPolicy => "The policy contains invalid or ambiguous rules.",
             Self::HumanRequired => "Only a human actor may run secrets commands.",
-            Self::InvalidCommand => "Expected status, list, policy check, request NAME --purpose TEXT (--app APP | --run) [--ttl SECS] [--count N], use ID, cancel ID, rotate NAME [--ttl SECS], or rotate-apply ID.",
+            Self::InvalidCommand => "Expected status, list, policy check, request NAME --purpose TEXT (--app APP | --run) [--ttl SECS] [--count N], use ID, cancel ID, rotate NAME [--ttl SECS], rotate-apply ID, inbox [--offset N], inbox show ID, or accept ID.",
             Self::LiveRequired => "This command requires a live invocation.",
             Self::Denied(reason) => reason,
             Self::UsesFile => "The private use records are unavailable.",
@@ -137,6 +140,9 @@ impl fmt::Display for Error {
             Self::StartFailed => "The approved command could not be started. The approval was used.",
             Self::RotationsFile => "The private rotation records are unavailable.",
             Self::RotateWrite => "The rotated secret file could not be written.",
+            Self::InvalidAgentRequest => {
+                "The agent secret request is invalid or does not match its approval."
+            }
         })
     }
 }
@@ -202,8 +208,25 @@ impl SecretsService {
         self.check_actor(&call.actor)?;
         let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
         match args.as_slice() {
+            ["inbox"] | ["inbox", "--offset", _] | ["inbox", "show", _] => {
+                let state = self.state.as_ref().map_err(|error| *error)?;
+                let flow = Flow {
+                    state,
+                    host,
+                    approvals: ApprovalClient::new(host, "secrets"),
+                };
+                return match args.as_slice() {
+                    ["inbox"] => flow.inbox(0).await,
+                    ["inbox", "--offset", value] => {
+                        let offset = value.parse::<u32>().map_err(|_| Error::InvalidCommand)?;
+                        flow.inbox(offset).await
+                    }
+                    ["inbox", "show", id] => flow.inbox_show(id).await,
+                    _ => Err(Error::InvalidCommand),
+                };
+            }
             ["status"] | ["rotate", _, ..] => {}
-            ["request", _, ..] | ["use" | "cancel" | "rotate-apply", _] => {
+            ["request", _, ..] | ["use" | "cancel" | "rotate-apply" | "accept", _] => {
                 require_live(call).map_err(|_| Error::LiveRequired)?;
             }
             _ => return self.handle(&call.actor, &args),
@@ -232,6 +255,7 @@ impl SecretsService {
                     .await
             }
             ["rotate-apply", id] => flow.rotate_apply(&mut uses, id).await,
+            ["accept", id] => flow.accept_agent_request(&mut uses, id, out).await,
             _ => Err(Error::InvalidCommand),
         }
     }
