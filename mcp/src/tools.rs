@@ -257,7 +257,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "name": { "type": "string", "description": "Target adapter name (lowercase letters, digits, hyphens)." },
                     "source": { "type": "string", "description": "Optional source for import: 'bundled', catalog name, or local archive path." },
                     "purge": { "type": "boolean", "description": "For remove only: propose deleting the adapter state directory as well." },
-                    "purpose": { "type": "string", "description": "Single-line reason shown to the human reviewer in the Approval Inbox." },
+                    "purpose": { "type": "string", "description": "Single-line reason shown to the human operator in the Approval Inbox." },
                     "ttl_secs": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 900, "description": "Approval request TTL in seconds (default 900; daemon enforces its configured ceiling, up to 3600)." },
                 },
                 "required": ["action", "name", "purpose"],
