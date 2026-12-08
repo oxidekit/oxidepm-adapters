@@ -177,6 +177,11 @@ fn api_key() -> Result<String, ProviderError> {
     }
 }
 
+/// True when the key variable holds a usable key. The value is not returned.
+pub fn api_key_is_set() -> bool {
+    api_key().is_ok()
+}
+
 /// Client for Anthropic's Messages API on a host from the manifest list.
 pub struct AnthropicClient {
     client: reqwest::Client,

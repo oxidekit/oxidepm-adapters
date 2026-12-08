@@ -6,10 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxidepm_adapter_explainer::advisor::{Evidence, KnowledgeBase, MAX_INPUT_BYTES};
 use oxidepm_adapter_explainer::{
-    build_request, bundle_token, explain, is_bundle_id, is_explanation_id, is_sentinel_item_id,
-    sent_records, Budget, Builder, Bundle, BundleStore, ChatClient, Config, ConfigError, Error,
-    Explanation, ExplanationStore, Machine, Outcome, RawItem, ScriptedProvider, Severity,
-    SkipReason, Stats, DEFAULT_ENDPOINT,
+    api_key_is_set, build_request, bundle_token, explain, is_bundle_id, is_explanation_id,
+    is_sentinel_item_id, sent_records, AnthropicClient, Budget, Builder, Bundle, BundleStore,
+    ChatClient, Config, ConfigError, Error, Explanation, ExplanationStore, Kind, Machine, Outcome,
+    RawItem, ScriptedProvider, Severity, SkipReason, Stats, API_KEY_VAR, DEFAULT_ENDPOINT,
 };
 use oxidepm_adapter_sentinel::delta::{Feedback, Item};
 use serde::{de::DeserializeOwned, Deserialize};
@@ -232,11 +232,27 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Millionths of a US dollar as dollars with six decimals.
+fn usd(micro: u64) -> String {
+    format!("{}.{:06}", micro / 1_000_000, micro % 1_000_000)
+}
+
 fn status(state: &Path, config: &Config) -> Result<Reply, Refusal> {
     let enabled = config.provider.enabled;
     let mode = if enabled { "enabled" } else { "off" };
     let endpoint = config.destination()?;
     let model = &config.provider.model;
+    let (kind, remote) = match config.provider.kind {
+        Kind::ChatCompletions => ("chat-completions", false),
+        Kind::AnthropicMessages => ("anthropic-messages", true),
+    };
+    let key_set = api_key_is_set();
+    let key_line = match (remote, key_set) {
+        (false, _) => String::new(),
+        (true, true) => format!("API key: set in {API_KEY_VAR}\n"),
+        (true, false) => format!("API key: not set (start the daemon with {API_KEY_VAR} set)\n"),
+    };
+    let monthly = config.budget.monthly_micro_usd;
     let usage = Budget::open(state, config.budget.clone())?.usage(now_ms())?;
     let stats = Stats::load(state);
     let bundles = BundleStore::open(state)?.list()?.len();
@@ -248,20 +264,27 @@ fn status(state: &Path, config: &Config) -> Result<Reply, Refusal> {
     stats_json["wrong"] = json!(store.marked_wrong()?.len());
     Ok(Reply {
         text: format!(
-            "Provider: {mode}\nEndpoint: {endpoint}\nModel: {model}\n\
+            "Provider: {mode}\nKind: {kind}\nEndpoint: {endpoint}\nModel: {model}\n{key_line}\
              Budget ({} UTC): {} / {daily_calls} calls, {} / {daily_tokens} tokens\n\
+             Spend on remote calls ({} UTC): {} / {} USD\n\
              Counters: {stats_json}\nBundles: {bundles}\nExplanations: {explanations}\n\n\
              To enable the model, edit {}:\n\
              [provider]\nenabled = true\nendpoint = \"{DEFAULT_ENDPOINT}\"\n",
             usage.day,
             usage.calls,
             usage.tokens,
+            usage.month,
+            usd(usage.micro_usd),
+            usd(monthly),
             plain(&config_path.to_string_lossy()),
         ),
         data: json!({
-            "provider": {"enabled": enabled, "endpoint": endpoint, "model": model},
+            "provider": {"enabled": enabled, "kind": kind, "endpoint": endpoint, "model": model,
+                         "key_set": key_set},
             "budget": {"day": usage.day, "calls": usage.calls, "tokens": usage.tokens,
-                       "daily_calls": daily_calls, "daily_tokens": daily_tokens},
+                       "daily_calls": daily_calls, "daily_tokens": daily_tokens,
+                       "month": usage.month, "micro_usd": usage.micro_usd,
+                       "monthly_micro_usd": monthly},
             "stats": stats_json, "bundles": bundles, "explanations": explanations,
         }),
     })
@@ -613,9 +636,13 @@ fn preview_bundle(state: &Path, config: &Config, bundle: &Bundle) -> Result<Repl
         0
     } else {
         let request = build_request(bundle, config.provider.max_output_tokens, config.timeout());
-        ChatClient::request_body(&config.provider.model, &request)
-            .to_string()
-            .len()
+        let body = match config.provider.kind {
+            Kind::ChatCompletions => ChatClient::request_body(&config.provider.model, &request),
+            Kind::AnthropicMessages => {
+                AnthropicClient::request_body(&config.provider.model, &request)
+            }
+        };
+        body.to_string().len()
     };
     Ok(Reply {
         text: format!("Would send {bytes} request body bytes to {endpoint}.\n"),
@@ -696,13 +723,26 @@ impl Run {
         let config = &self.config;
         let now = now_ms();
         Ok(if config.provider.enabled {
-            let client = ChatClient::new(
-                &config.endpoint()?,
-                &config.provider.model,
-                config.timeout(),
-            )
-            .map_err(Refusal::denied)?;
-            explain(config, &client, &bundles, &store, now, &self.id).await
+            match config.provider.kind {
+                Kind::ChatCompletions => {
+                    let client = ChatClient::new(
+                        &config.endpoint()?,
+                        &config.provider.model,
+                        config.timeout(),
+                    )
+                    .map_err(Refusal::denied)?;
+                    explain(config, &client, &bundles, &store, now, &self.id).await
+                }
+                Kind::AnthropicMessages => {
+                    let client = AnthropicClient::new(
+                        &config.remote_endpoint()?,
+                        &config.provider.model,
+                        config.timeout(),
+                    )
+                    .map_err(Refusal::denied)?;
+                    explain(config, &client, &bundles, &store, now, &self.id).await
+                }
+            }
         } else {
             explain(
                 config,

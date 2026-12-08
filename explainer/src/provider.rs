@@ -135,6 +135,7 @@ pub struct ScriptedProvider {
     seen: Mutex<Vec<ModelRequest>>,
     calls: AtomicUsize,
     delay: Option<Duration>,
+    not_ready: Option<ProviderError>,
 }
 
 impl ScriptedProvider {
@@ -145,6 +146,12 @@ impl ScriptedProvider {
     /// Wait this long inside every call.
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = Some(delay);
+        self
+    }
+
+    /// Report this error from `ready`, as a provider without a key would.
+    pub fn with_ready_error(mut self, error: ProviderError) -> Self {
+        self.not_ready = Some(error);
         self
     }
 
@@ -169,6 +176,10 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
+    fn ready(&self) -> Result<(), ProviderError> {
+        self.not_ready.map_or(Ok(()), Err)
+    }
+
     async fn complete(&self, request: &ModelRequest) -> Result<ModelReply, ProviderError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen.lock().unwrap().push(request.clone());

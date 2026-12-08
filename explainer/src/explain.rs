@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::answer::{Answer, Reject};
-use crate::budget::{estimate_tokens, Budget, Denied};
-use crate::config::Config;
+use crate::budget::{estimate_tokens, worst_case_input_tokens, Budget, Cost, Denied, Price};
+use crate::config::{Config, Kind};
 use crate::fsutil::{ensure_dir, read_capped, write_private, Lock};
 use crate::model::{hex, is_hashed_id, Bundle, Error};
 use crate::prompt;
@@ -306,7 +306,8 @@ fn local(err: Error) -> Outcome {
 /// Ask the provider about a stored bundle and keep the answer if it passes every check.
 ///
 /// Zero calls are made when the provider is off, the bundle has no items, the bundle already
-/// has an explanation, or the budget says no. Unusable text is retried exactly once.
+/// has an explanation, the provider is not ready (a remote provider without a key), or the
+/// budget says no. Unusable text is retried exactly once.
 pub async fn explain(
     config: &Config,
     provider: &dyn Provider,
@@ -337,20 +338,44 @@ pub async fn explain(
         Ok(None) => {}
         Err(err) => return local(err),
     }
+    if let Err(err) = provider.ready() {
+        // Nothing was reserved and nothing was sent.
+        Stats::update(state, |s| {
+            *s.provider_errors.entry(err.label().to_owned()).or_default() += 1
+        });
+        return Outcome::Failed(Failure::Provider(err));
+    }
     let budget = match Budget::open(state, config.budget.clone()) {
         Ok(budget) => budget,
         Err(err) => return local(err),
     };
     let request = prompt::request(&bundle, config.provider.max_output_tokens, config.timeout());
     let estimate = estimate_tokens(request.user.len(), request.max_output_tokens);
+    let cost = match config.provider.kind {
+        Kind::ChatCompletions => None,
+        Kind::AnthropicMessages => {
+            let price = Price {
+                in_per_mtok: config.provider.price_in_micro_usd_per_mtok,
+                out_per_mtok: config.provider.price_out_micro_usd_per_mtok,
+            };
+            Some(Cost {
+                price,
+                worst_micro_usd: price.cost(
+                    worst_case_input_tokens(request.system.len() + request.user.len()),
+                    u64::from(request.max_output_tokens),
+                ),
+            })
+        }
+    };
     let key = item_key(&bundle);
 
     let mut rejection = None;
     for attempt in 0..2 {
-        let reservation = if attempt == 0 {
-            budget.reserve(now, &key, estimate)
-        } else {
-            budget.reserve_retry(now, &key, estimate)
+        let reservation = match (attempt, cost) {
+            (0, None) => budget.reserve(now, &key, estimate),
+            (_, None) => budget.reserve_retry(now, &key, estimate),
+            (0, Some(cost)) => budget.reserve_paid(now, &key, estimate, cost),
+            (_, Some(cost)) => budget.reserve_paid_retry(now, &key, estimate, cost),
         };
         let reservation = match reservation {
             Ok(r) => r,

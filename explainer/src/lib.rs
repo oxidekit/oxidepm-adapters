@@ -20,7 +20,10 @@ mod remote;
 mod store;
 
 pub use answer::{Answer, Recipient, Reject, MAX_ANSWER_EVIDENCE, MAX_NEXT_CHECK, MAX_SUMMARY};
-pub use budget::{estimate_tokens, utc_day, Budget, Denied, Reservation, State as BudgetState};
+pub use budget::{
+    estimate_tokens, utc_day, utc_month, worst_case_input_tokens, Budget, Cost, Denied, Price,
+    Reservation, State as BudgetState,
+};
 pub use build::{bundle_token, sent_records, Builder, RawItem};
 pub use config::{
     Budget as BudgetConfig, Config, ConfigError, Kind, Provider as ProviderConfig,
@@ -42,7 +45,7 @@ pub use provider::{
     MAX_REPLY_CONTENT, MAX_RESPONSE_BYTES,
 };
 pub use remote::{
-    remote_hosts, AnthropicClient, HttpRequest, RemoteEndpoint, RemoteEndpointError,
-    ANTHROPIC_VERSION, API_KEY_VAR, MESSAGES_PATH,
+    api_key_is_set, remote_hosts, AnthropicClient, HttpRequest, RemoteEndpoint,
+    RemoteEndpointError, ANTHROPIC_VERSION, API_KEY_VAR, MESSAGES_PATH,
 };
 pub use store::BundleStore;
