@@ -1,9 +1,9 @@
 # Explainer
 
-Explainer builds evidence bundles, gives local adapter advice, and can ask a local model
-to suggest what to check next.
+Explainer builds evidence bundles, gives local adapter advice, and can ask a local model, or
+Anthropic's Claude API if you turn it on, to suggest what to check next.
 It runs as an optional OxidePM service on Linux (x86_64 and aarch64 with glibc). The model is
-off by default.
+off by default, and the default settings never send anything off the machine.
 
 ## Enable and configure
 
@@ -26,16 +26,20 @@ All keys are optional. The values below are the defaults.
 ```toml
 [provider]
 enabled = false
-kind = "chat-completions"             # the only kind
+kind = "chat-completions"             # or "anthropic-messages", see Remote provider
 endpoint = "http://127.0.0.1:8091/v1/chat/completions"
 model = "local"
 timeout_secs = 30                     # 1 to 120
 max_output_tokens = 400               # 16 to 1000
+confirm_remote = ""                   # remote provider only
+price_in_micro_usd_per_mtok = 0       # remote provider only
+price_out_micro_usd_per_mtok = 0      # remote provider only
 
 [budget]
 daily_calls = 20                      # at most 1000
 daily_tokens = 100000                 # at most 10000000
 per_item_cooldown_secs = 600          # 0 to 86400
+monthly_micro_usd = 5000000           # remote spending per UTC month, at most 50000000
 ```
 
 For a local quick start, run a server that speaks the chat completions protocol, such as
@@ -50,15 +54,108 @@ particular model name. The default endpoint points to that port.
 
 ## What the grant allows
 
-Explainer reads and writes its own state directory. The grant allows outbound connections.
-The adapter connects only to the loopback address and port in its configuration. The kernel
-does not enforce the host list in the grant.
+Explainer reads and writes its own state directory. The grant allows outbound connections and
+lists the loopback names and `api.anthropic.com`. It also passes one environment variable,
+`OXIDEPM_EXPLAINER_API_KEY`, from the daemon to the adapter. With the `chat-completions` kind
+the adapter connects only to the loopback address and port in its configuration. It connects
+to `api.anthropic.com` only when you turn on the remote provider. The kernel does not enforce
+the host list in the grant.
 
 The endpoint must be an HTTP or HTTPS URL with a literal loopback address (`127.0.0.0/8` or
 `::1`) or `localhost`, and a path that starts with `/v1/`. It may use an explicit port or the
 scheme's default port. User names, passwords, query strings and fragments are refused. The
 client resolves `localhost` to the two loopback addresses locally, bypasses proxies, refuses
 redirects and reads at most 64 KiB of a reply.
+
+## Remote provider
+
+Explainer can send bundles to Anthropic's Claude API at `api.anthropic.com`. This is off by
+default. Nothing is sent there until you set every key below and start the daemon with the
+API key in its environment.
+
+```toml
+[provider]
+enabled = true
+kind = "anthropic-messages"
+endpoint = "https://api.anthropic.com/v1/messages"
+model = "claude-haiku-5-5"
+confirm_remote = "api.anthropic.com"
+price_in_micro_usd_per_mtok = 100000     # 0.10 USD per million input tokens
+price_out_micro_usd_per_mtok = 500000    # 0.50 USD per million output tokens
+
+[budget]
+monthly_micro_usd = 5000000              # 5 USD per UTC month
+```
+
+`claude-opus-5-5` is the stronger choice, at `price_in_micro_usd_per_mtok = 4000000` and
+`price_out_micro_usd_per_mtok = 20000000`. The adapter has no built-in prices. Copy them from
+the provider's current price list. They are what the spending cap is counted in.
+
+The settings are refused when any of these is missing or wrong:
+
+- `endpoint` must be `https`, on the default port, with the path `/v1/messages`, and its host
+  must be in the adapter's manifest host list. User names, passwords, query strings and
+  fragments are refused.
+- `confirm_remote` must be the exact host name of the endpoint, typed out. It is your consent
+  to send bundles to that host.
+- `model` must be set. There is no default remote model.
+- Both prices must be 1 to 1000000000.
+
+### The API key
+
+The key is read only from the environment variable `OXIDEPM_EXPLAINER_API_KEY`. The manifest
+lists the variable, so the daemon passes it to this adapter and to no other. Keep the key in a
+password store and start the daemon with it, for example:
+
+```sh
+OXIDEPM_EXPLAINER_API_KEY="$(pass oxidepm/explainer-api-key)" oxidepmd
+```
+
+The variable must be in the daemon's environment before the daemon starts. A daemon started by
+a service manager needs it in that service's environment. Restart the daemon after you change
+the key.
+
+The settings file has no place for a key. A `key` entry in it is refused as unknown. The file
+sits in the adapter's state directory, which is easy to copy into backups and bug reports. The
+environment of the daemon is not. The adapter reads the variable at each call. The key goes
+only into the `x-api-key` request header. It never appears in an error, a log line or a reply.
+`oxidepm explain status` says only whether the key is set. Without a usable key a run fails with
+`no usable API key` before any budget is reserved or any connection is made.
+
+### What is sent
+
+Each call is one `POST https://api.anthropic.com/v1/messages` with the headers `x-api-key`,
+`anthropic-version: 2026-10-21` and `content-type: application/json`. The body has four
+fields: `model`, `max_tokens` (your `max_output_tokens`), `system` (the fixed system prompt)
+and `messages` with one user message, the compact bundle JSON described in What is sent. No
+sampling settings, tools or streaming are requested. Use `oxidepm explain run BUNDLE_ID
+--dry-run` to see the body size and the destination without sending.
+
+The client ignores proxy settings, never follows redirects, reads at most 64 KiB of a reply and
+has connection and total deadlines. A reply that stopped because the model declined, or because
+it reached `max_output_tokens`, is an error and is never used as an answer. Otherwise the text
+blocks of the reply go through the same checks as a local answer. Models that think before they
+answer spend part of `max_output_tokens` on it. If replies often stop at the limit, raise
+`max_output_tokens`.
+
+The adapter checks the host list itself. The kernel does not enforce it: the sandbox allows
+outbound connections but does not limit them to the listed hosts. A kernel rule for this, such
+as an outbound port rule or a local proxy, would be a separate change in OxidePM's core and is
+not promised here.
+
+### Spending cap
+
+`monthly_micro_usd` is the most remote calls may cost in one UTC calendar month, in millionths
+of a US dollar. The default is 5000000 (5 USD) and the most is 50000000 (50 USD). Zero refuses
+every remote call. The daily call and token limits apply to remote calls too.
+
+Before each call the worst case is reserved: one input token for every byte of the system
+prompt and bundle, plus 64, at the input price, and `max_output_tokens` at the output price,
+rounded up to the next millionth of a dollar. The call is refused when the month's spend plus
+this reservation would pass the cap. When the reply reports its usage, the real cost replaces
+the reservation. A reply without usage, and a failed call, keep the full reservation. The month's
+spend is stored in `<state>/budget.json` with the month it belongs to. `oxidepm explain status`
+shows the spend, the cap and the month.
 
 ## What is sent
 
@@ -244,7 +341,8 @@ Unusable text is asked for once more with the same prompt. After a second failur
 stored and the rejection is counted in `<state>/stats.json`, with the calls made, the answers
 accepted, the provider errors and the reasons for skipping.
 
-**Budget.** `<state>/budget.json` counts the calls and estimated tokens of the current UTC day.
+**Budget.** `<state>/budget.json` counts the calls and estimated tokens of the current UTC day,
+and the money spent on remote calls in the current UTC month.
 A call is counted before it is made, under a file lock, so two processes cannot pass the cap
 together. The real usage replaces the estimate when the server reports it. The same set of
 items is explained at most once per cooldown. An explanation is kept per bundle id, so asking
