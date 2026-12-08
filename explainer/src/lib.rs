@@ -41,5 +41,8 @@ pub use provider::{
     ChatClient, ModelReply, ModelRequest, Provider, ProviderError, ScriptedProvider,
     MAX_REPLY_CONTENT, MAX_RESPONSE_BYTES,
 };
-pub use remote::{remote_hosts, RemoteEndpoint, RemoteEndpointError, API_KEY_VAR, MESSAGES_PATH};
+pub use remote::{
+    remote_hosts, AnthropicClient, HttpRequest, RemoteEndpoint, RemoteEndpointError,
+    ANTHROPIC_VERSION, API_KEY_VAR, MESSAGES_PATH,
+};
 pub use store::BundleStore;

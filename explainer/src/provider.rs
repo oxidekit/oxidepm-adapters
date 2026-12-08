@@ -71,6 +71,12 @@ pub enum ProviderError {
     TooLarge,
     BadBody,
     NotAllowed,
+    /// The API key variable is missing, empty or not a single token. Nothing was sent.
+    NoKey,
+    /// The model declined to answer.
+    ModelRefused,
+    /// The model stopped at the output token limit before it finished.
+    OutputLimit,
 }
 
 impl ProviderError {
@@ -83,6 +89,9 @@ impl ProviderError {
             Self::TooLarge => "too_large",
             Self::BadBody => "bad_body",
             Self::NotAllowed => "not_allowed",
+            Self::NoKey => "no_key",
+            Self::ModelRefused => "model_refused",
+            Self::OutputLimit => "output_limit",
         }
     }
 }
@@ -96,6 +105,13 @@ impl fmt::Display for ProviderError {
             Self::TooLarge => f.write_str("the model reply was too large"),
             Self::BadBody => f.write_str("the model reply was not in the expected form"),
             Self::NotAllowed => f.write_str("the model endpoint is not allowed"),
+            Self::NoKey => f.write_str(
+                "no usable API key: start the daemon with OXIDEPM_EXPLAINER_API_KEY set",
+            ),
+            Self::ModelRefused => f.write_str("the model declined to answer"),
+            Self::OutputLimit => {
+                f.write_str("the model reply reached max_output_tokens before it was complete")
+            }
         }
     }
 }
@@ -104,6 +120,11 @@ impl std::error::Error for ProviderError {}
 
 #[async_trait]
 pub trait Provider: Send + Sync {
+    /// Checked before any budget is reserved. A provider that cannot call says so here.
+    fn ready(&self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
     async fn complete(&self, request: &ModelRequest) -> Result<ModelReply, ProviderError>;
 }
 
@@ -242,7 +263,7 @@ impl ChatClient {
     }
 }
 
-fn classify(err: &reqwest::Error) -> ProviderError {
+pub(crate) fn classify(err: &reqwest::Error) -> ProviderError {
     if err.is_timeout() {
         ProviderError::Timeout
     } else if err.is_connect() || err.is_request() {
