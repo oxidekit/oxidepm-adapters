@@ -194,7 +194,7 @@ reference names:
 [[apps]]
 name = "api"
 runtime = "cmd"
-command = "/usr/bin/env"
+script = "/usr/bin/env"
 
 [apps.secret_env]
 DB_TOKEN = "Build.Token"
