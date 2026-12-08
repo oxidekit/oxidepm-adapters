@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "privilege-rules",
-  "version": "0.5.0",
+  "version": "0.6.0-rc.1",
   "kind": "service",
   "summary": "Drafts private rules for operator-selected commands.",
   "description": "Generate and check privilege rules, then track expiry and drift from installation attestations. This feature is worthless while an agent can read your sudo password or terminal, or run as you.",

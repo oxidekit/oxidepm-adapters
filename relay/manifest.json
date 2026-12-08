@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "relay",
-  "version": "0.5.0",
+  "version": "0.6.0-rc.1",
   "kind": "service",
   "summary": "Paste an approved message into a tmux pane.",
   "description": "Relay can paste text into terminal panes of one tmux server after your approval. Enter is a later release. Set OXIDEPM_RELAY_TMUX_SOCKET to that server's absolute socket path in the daemon's environment before starting it.",

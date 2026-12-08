@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "sentinel",
-  "version": "0.5.0",
+  "version": "0.6.0-rc.1",
   "kind": "service",
   "summary": "Tracks app health and host measurements.",
   "description": "Records new, worsening and resolved items in private state. Each ledger entry shows what Sentinel would publish.",

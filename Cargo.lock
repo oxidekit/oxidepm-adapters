@@ -1878,7 +1878,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "oxidepm-adapter-artifacts"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "globset",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-bundle"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "chrono",
  "flate2",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-check"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "oxidepm-adapter-proto",
@@ -1928,7 +1928,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-deploy"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "oxidepm-adapter-proto",
@@ -1942,7 +1942,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-explainer"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "oxidepm-adapter-proto",
@@ -1963,7 +1963,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-exporter-prometheus"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "flate2",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-git-start"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "nix",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-guard"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-init"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "oxidepm-adapter-proto",
@@ -2037,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-kit"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "oxidepm-adapter-kit",
  "oxidepm-adapter-proto",
@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-ledger"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-mcp"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-notifier"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-privilege-rules"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-proto"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-relay"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-repo"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-runs"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-runs-kit"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "libc",
  "oxidepm-adapter-proto",
@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-runs-matrix"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "oxidepm-adapter-runs",
  "rustix",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-runs-remote"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -2267,7 +2267,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-runs-upgrade"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-runtime-go"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-runtime-node"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-runtime-python"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-runtime-rust"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-sdk"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "oxidepm-adapter-proto",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-secrets"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2373,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-sentinel"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2394,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-sentinel-scan"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-ui-tui"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "crossterm",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-ui-web"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-unreal"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2496,7 +2496,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-adapter-watch"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "async-trait",
  "glob",
@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-core"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "chrono",
  "cron",
@@ -2530,7 +2530,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-fetch"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "flate2",
  "reqwest",
@@ -2546,7 +2546,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-runtime-testkit"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "chrono",
  "flate2",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepm-sandbox"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "libc",
  "oxidepm-adapter-proto",

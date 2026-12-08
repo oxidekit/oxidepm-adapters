@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "artifacts",
-  "version": "0.5.0",
+  "version": "0.6.0-rc.1",
   "kind": "tool",
   "summary": "Records artifact hashes, manages retention and judges run results.",
   "description": "Records file hashes, maintains protected paths and applies retention rules. It writes to its own state and to the working directory for quarantine and restore. Pruning files and removing protection require human approval.",

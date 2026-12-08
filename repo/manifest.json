@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "repo",
-  "version": "0.5.0",
+  "version": "0.6.0-rc.1",
   "kind": "service",
   "summary": "Report repository policy checks, verify Git bundles, and watch CI status.",
   "description": "Checks frozen paths and line ceilings, verifies local Git bundles, and polls read-only CI status for configured hosts. Outbound network is used only for read-only CI status polling. The Linux sandbox allows outbound network and cannot enforce destination hosts in the kernel; this adapter enforces the configured host allow-list and refuses redirects and proxies itself. Read-only CI tokens are read from a 0600 file inside $STATE and never from argv, environment variables, or logs.",

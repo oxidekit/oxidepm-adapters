@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "explainer",
   "kind": "service",
-  "version": "0.5.0",
+  "version": "0.6.0-rc.1",
   "summary": "Evidence bundles, optional explanations, and local adapter advice.",
   "description": "Explainer can ask an optional model server on this machine to explain a bundle. Adapter advice counts supplied records and retained bundles. Explainer takes no actions on apps.",
   "tags": ["explainer"],
