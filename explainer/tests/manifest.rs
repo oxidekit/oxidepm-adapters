@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 
+use oxidepm_adapter_explainer::{remote_hosts, API_KEY_VAR};
 use serde_json::{json, Value};
 
 fn manifest() -> Value {
@@ -8,20 +9,48 @@ fn manifest() -> Value {
     serde_json::from_slice(&fs::read(path).expect("read the adapter manifest")).unwrap()
 }
 
+const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
+
 #[test]
-fn the_network_grant_lists_only_loopback_hosts() {
+fn the_network_grant_lists_loopback_names_and_exactly_one_remote_host() {
     let permissions = &manifest()["permissions"];
     assert_eq!(permissions["network"]["mode"], "outbound");
     assert_eq!(
         permissions["network"]["hosts"],
-        json!(["127.0.0.1", "localhost", "::1"])
+        json!(["127.0.0.1", "localhost", "::1", "api.anthropic.com"])
     );
     assert_eq!(
         permissions["requires_enforcement"],
         json!(["fs_read", "fs_write", "spawn"])
     );
     assert_eq!(permissions["events"], json!([]));
-    assert_eq!(permissions["env_pass"], json!([]));
+    assert_eq!(
+        permissions["env_pass"],
+        json!(["OXIDEPM_EXPLAINER_API_KEY"])
+    );
+}
+
+#[test]
+fn the_code_allows_the_manifest_hosts_without_the_loopback_names() {
+    let manifest = manifest();
+    let from_manifest: Vec<String> = manifest["permissions"]["network"]["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|host| host.as_str().unwrap().to_owned())
+        .filter(|host| !LOOPBACK.contains(&host.as_str()))
+        .collect();
+    assert_eq!(remote_hosts(), from_manifest.as_slice());
+    assert_eq!(remote_hosts(), ["api.anthropic.com"]);
+    assert_eq!(API_KEY_VAR, "OXIDEPM_EXPLAINER_API_KEY");
+}
+
+#[test]
+fn the_description_says_what_may_be_sent_and_that_it_is_off_by_default() {
+    let description = manifest()["description"].as_str().unwrap().to_owned();
+    for words in ["api.anthropic.com", "off by default", "evidence bundle"] {
+        assert!(description.contains(words), "{description}");
+    }
 }
 
 #[test]

@@ -16,6 +16,7 @@ mod fsutil;
 mod model;
 mod prompt;
 mod provider;
+mod remote;
 mod store;
 
 pub use answer::{Answer, Recipient, Reject, MAX_ANSWER_EVIDENCE, MAX_NEXT_CHECK, MAX_SUMMARY};
@@ -39,4 +40,5 @@ pub use provider::{
     ChatClient, ModelReply, ModelRequest, Provider, ProviderError, ScriptedProvider,
     MAX_REPLY_CONTENT, MAX_RESPONSE_BYTES,
 };
+pub use remote::{remote_hosts, API_KEY_VAR};
 pub use store::BundleStore;
