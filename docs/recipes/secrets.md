@@ -9,7 +9,10 @@ OxidePM runs on Linux (x86_64 and aarch64). Full details live in the
 `secrets` is policy, not a wall while agents run as the same user. It gives a
 person human-only approvals, an audit trail, secret delivery on standard input
 to one confined ELF command (Mode A), literal `<redacted>` output scrubbing,
-and approval-gated rotation for state-local envfiles.
+and approval-gated rotation for state-local envfiles. With OxidePM 0.6.0-rc.1 or
+newer it also resolves an app's `[apps.secret_env]` references when a person
+starts or restarts the app (Mode B); see
+[Spawn-time secret injection](../../secrets/docs/SECRETS.md#spawn-time-secret-injection).
 
 ## Grant
 
@@ -32,7 +35,9 @@ and approval-gated rotation for state-local envfiles.
 
 ## Verbs
 
-Manifest verb: `secrets` (`oxidepm secrets status | list | policy check | request NAME | use ID | cancel ID | rotate NAME | rotate-apply ID`).
+Manifest verb: `secrets` (`oxidepm secrets status | list | policy check | request NAME | use ID | cancel ID | rotate NAME | rotate-apply ID | inbox [show ID] | accept ID`).
+`inbox` and `accept` are how a person handles
+[requests filed by agents](../../secrets/docs/SECRETS.md#agent-requests).
 
 ```sh test
 adapters_dir="${ADAPTERS_DIR:?Set ADAPTERS_DIR}"
@@ -92,6 +97,7 @@ seen=<redacted>
   your Linux UID without `OXIDEPM_ACTOR` can read `values.env`, edit
   `policy.toml`, and call the daemon's human socket. Use separate Linux users
   for OS-level separation.
-- State-local `envfile` backend and Mode A confined command delivery only;
-  `pass`/GPG stores, token minting, and Mode B daemon spawn injection are not
-  built in this cut.
+- State-local `envfile` backend only; `pass`/GPG stores and token minting are
+  not built.
+- A value injected with Mode B is in the app's environment, which processes
+  running as your user can read.

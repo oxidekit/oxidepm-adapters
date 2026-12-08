@@ -30,7 +30,9 @@ untrusted-source label. Enter is not sent in this release.
 
 ## Verbs
 
-Manifest verb: `relay` (`oxidepm relay request --target %N --peer LABEL (--text TEXT | --file NAME) | send ID | status | cancel ID | outbox`).
+Manifest verb: `relay` (`oxidepm relay request --target %N --peer LABEL (--text TEXT | --file NAME) | send ID | inbox [show ID] | accept ID | status | cancel ID | outbox`).
+`inbox` and `accept` are how a person handles
+[requests filed by agents](../../relay/README.md#agent-requests).
 
 ```sh test
 adapters_dir="${ADAPTERS_DIR:?Set ADAPTERS_DIR}"
