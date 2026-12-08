@@ -23,7 +23,8 @@ pub use answer::{Answer, Recipient, Reject, MAX_ANSWER_EVIDENCE, MAX_NEXT_CHECK,
 pub use budget::{estimate_tokens, utc_day, Budget, Denied, Reservation, State as BudgetState};
 pub use build::{bundle_token, sent_records, Builder, RawItem};
 pub use config::{
-    Budget as BudgetConfig, Config, ConfigError, Kind, Provider as ProviderConfig, DEFAULT_ENDPOINT,
+    Budget as BudgetConfig, Config, ConfigError, Kind, Provider as ProviderConfig,
+    DEFAULT_ENDPOINT, DEFAULT_MONTHLY_MICRO_USD, MAX_MONTHLY_MICRO_USD,
 };
 pub use endpoint::{Endpoint, EndpointError};
 pub use explain::{
@@ -40,5 +41,5 @@ pub use provider::{
     ChatClient, ModelReply, ModelRequest, Provider, ProviderError, ScriptedProvider,
     MAX_REPLY_CONTENT, MAX_RESPONSE_BYTES,
 };
-pub use remote::{remote_hosts, API_KEY_VAR};
+pub use remote::{remote_hosts, RemoteEndpoint, RemoteEndpointError, API_KEY_VAR, MESSAGES_PATH};
 pub use store::BundleStore;

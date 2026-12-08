@@ -17,6 +17,7 @@ fn limits(calls: u32, tokens: u64, cooldown: u64) -> BudgetConfig {
         daily_calls: calls,
         daily_tokens: tokens,
         per_item_cooldown_secs: cooldown,
+        ..BudgetConfig::default()
     }
 }
 

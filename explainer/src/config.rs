@@ -11,9 +11,16 @@ use rustix::fs::OFlags;
 use serde::Deserialize;
 
 use crate::endpoint::{Endpoint, EndpointError};
+use crate::remote::{RemoteEndpoint, RemoteEndpointError};
 
 pub const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8091/v1/chat/completions";
+/// The monthly spending cap for remote calls when none is set: 5 USD.
+pub const DEFAULT_MONTHLY_MICRO_USD: u64 = 5_000_000;
+/// The highest monthly spending cap that may be set: 50 USD.
+pub const MAX_MONTHLY_MICRO_USD: u64 = 50_000_000;
+/// The highest price per million tokens that may be set: 1000 USD.
+pub const MAX_PRICE_MICRO_USD_PER_MTOK: u64 = 1_000_000_000;
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -23,6 +30,7 @@ pub enum ConfigError {
     Parse(String),
     Invalid(String),
     Endpoint(EndpointError),
+    RemoteEndpoint(RemoteEndpointError),
 }
 
 impl fmt::Display for ConfigError {
@@ -34,6 +42,7 @@ impl fmt::Display for ConfigError {
             Self::Parse(why) => write!(f, "explainer settings: {why}"),
             Self::Invalid(why) => write!(f, "explainer settings: {why}"),
             Self::Endpoint(err) => write!(f, "explainer settings: {err}"),
+            Self::RemoteEndpoint(err) => write!(f, "explainer settings: {err}"),
         }
     }
 }
@@ -42,8 +51,12 @@ impl std::error::Error for ConfigError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum Kind {
+    /// A chat completions server on this machine.
     #[serde(rename = "chat-completions")]
     ChatCompletions,
+    /// Anthropic's Messages API on a host from the manifest list. Calls cost money.
+    #[serde(rename = "anthropic-messages")]
+    AnthropicMessages,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -55,6 +68,12 @@ pub struct Provider {
     pub model: String,
     pub timeout_secs: u64,
     pub max_output_tokens: u32,
+    /// For the remote kind: the endpoint's host name, typed out as consent to send bundles there.
+    pub confirm_remote: String,
+    /// For the remote kind: the price of input tokens, in millionths of a US dollar per million.
+    pub price_in_micro_usd_per_mtok: u64,
+    /// For the remote kind: the price of output tokens, in millionths of a US dollar per million.
+    pub price_out_micro_usd_per_mtok: u64,
 }
 
 impl Default for Provider {
@@ -66,6 +85,9 @@ impl Default for Provider {
             model: "local".to_owned(),
             timeout_secs: 30,
             max_output_tokens: 400,
+            confirm_remote: String::new(),
+            price_in_micro_usd_per_mtok: 0,
+            price_out_micro_usd_per_mtok: 0,
         }
     }
 }
@@ -76,6 +98,9 @@ pub struct Budget {
     pub daily_calls: u32,
     pub daily_tokens: u64,
     pub per_item_cooldown_secs: u64,
+    /// Most money remote calls may cost in one UTC calendar month, in millionths of a US
+    /// dollar. Zero refuses every remote call.
+    pub monthly_micro_usd: u64,
 }
 
 impl Default for Budget {
@@ -84,6 +109,7 @@ impl Default for Budget {
             daily_calls: 20,
             daily_tokens: 100_000,
             per_item_cooldown_secs: 600,
+            monthly_micro_usd: DEFAULT_MONTHLY_MICRO_USD,
         }
     }
 }
@@ -139,6 +165,20 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: Config =
             toml::from_str(text).map_err(|err| ConfigError::Parse(err.message().to_owned()))?;
+        if config.provider.kind == Kind::AnthropicMessages {
+            // The remote model has no default: the file must name it.
+            let table: toml::Table =
+                toml::from_str(text).map_err(|err| ConfigError::Parse(err.message().to_owned()))?;
+            let named = table
+                .get("provider")
+                .and_then(|provider| provider.get("model"))
+                .is_some();
+            if !named {
+                return Err(ConfigError::Invalid(
+                    "model must be set for the anthropic-messages kind".to_owned(),
+                ));
+            }
+        }
         config.validate()?;
         Ok(config)
     }
@@ -176,12 +216,62 @@ impl Config {
                 "per_item_cooldown_secs is at most 86400".to_owned(),
             ));
         }
+        if b.monthly_micro_usd > MAX_MONTHLY_MICRO_USD {
+            return Err(ConfigError::Invalid(format!(
+                "monthly_micro_usd is at most {MAX_MONTHLY_MICRO_USD}"
+            )));
+        }
         // The endpoint is checked even while the provider is off, so a bad file is caught early.
-        self.endpoint().map(|_| ())
+        match p.kind {
+            Kind::ChatCompletions => self.endpoint().map(|_| ()),
+            Kind::AnthropicMessages => self.validate_remote(),
+        }
     }
 
+    fn validate_remote(&self) -> Result<(), ConfigError> {
+        let p = &self.provider;
+        let endpoint = self.remote_endpoint()?;
+        if p.confirm_remote != endpoint.host() {
+            return Err(ConfigError::Invalid(format!(
+                "confirm_remote must be the exact host name \"{}\" to allow sending bundles to it",
+                endpoint.host()
+            )));
+        }
+        for (name, price) in [
+            ("price_in_micro_usd_per_mtok", p.price_in_micro_usd_per_mtok),
+            (
+                "price_out_micro_usd_per_mtok",
+                p.price_out_micro_usd_per_mtok,
+            ),
+        ] {
+            if !(1..=MAX_PRICE_MICRO_USD_PER_MTOK).contains(&price) {
+                return Err(ConfigError::Invalid(format!(
+                    "{name} must be 1 to {MAX_PRICE_MICRO_USD_PER_MTOK} for the anthropic-messages kind"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The loopback endpoint of the `chat-completions` kind.
     pub fn endpoint(&self) -> Result<Endpoint, ConfigError> {
         Endpoint::parse(&self.provider.endpoint).map_err(ConfigError::Endpoint)
+    }
+
+    /// The remote endpoint of the `anthropic-messages` kind.
+    pub fn remote_endpoint(&self) -> Result<RemoteEndpoint, ConfigError> {
+        RemoteEndpoint::parse(&self.provider.endpoint).map_err(ConfigError::RemoteEndpoint)
+    }
+
+    /// Where requests go, as `host:port`, for status lines and previews.
+    pub fn destination(&self) -> Result<String, ConfigError> {
+        Ok(match self.provider.kind {
+            Kind::ChatCompletions => {
+                let endpoint = self.endpoint()?;
+                format!("{}:{}", endpoint.host_name(), endpoint.addrs()[0].port())
+            }
+            Kind::AnthropicMessages => format!("{}:443", self.remote_endpoint()?.host()),
+        })
     }
 
     pub fn timeout(&self) -> Duration {

@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use oxidepm_adapter_explainer::advisor::{Evidence, KnowledgeBase, MAX_INPUT_BYTES};
 use oxidepm_adapter_explainer::{
     build_request, bundle_token, explain, is_bundle_id, is_explanation_id, is_sentinel_item_id,
-    sent_records, Budget, Builder, Bundle, BundleStore, ChatClient, Config, ConfigError, Endpoint,
-    Error, Explanation, ExplanationStore, Machine, Outcome, RawItem, ScriptedProvider, Severity,
+    sent_records, Budget, Builder, Bundle, BundleStore, ChatClient, Config, ConfigError, Error,
+    Explanation, ExplanationStore, Machine, Outcome, RawItem, ScriptedProvider, Severity,
     SkipReason, Stats, DEFAULT_ENDPOINT,
 };
 use oxidepm_adapter_sentinel::delta::{Feedback, Item};
@@ -232,14 +232,10 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn endpoint_address(endpoint: &Endpoint) -> String {
-    format!("{}:{}", endpoint.host_name(), endpoint.addrs()[0].port())
-}
-
 fn status(state: &Path, config: &Config) -> Result<Reply, Refusal> {
     let enabled = config.provider.enabled;
     let mode = if enabled { "enabled" } else { "off" };
-    let endpoint = endpoint_address(&config.endpoint()?);
+    let endpoint = config.destination()?;
     let model = &config.provider.model;
     let usage = Budget::open(state, config.budget.clone())?.usage(now_ms())?;
     let stats = Stats::load(state);
@@ -611,7 +607,7 @@ fn preview_bundle(state: &Path, config: &Config, bundle: &Bundle) -> Result<Repl
         return Err(Refusal::denied("explanations are off"));
     }
     let id = &bundle.bundle_id;
-    let endpoint = endpoint_address(&config.endpoint()?);
+    let endpoint = config.destination()?;
     let already_explained = ExplanationStore::open(state)?.find(id)?.is_some();
     let bytes = if bundle.items.is_empty() || already_explained {
         0
