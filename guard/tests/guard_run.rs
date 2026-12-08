@@ -352,20 +352,25 @@ fn explicit_refusals_do_not_run_the_command() {
 fn forwards_interrupt_and_passes_through_the_child_status() {
     let env = guard_env();
     let ready = env.project().join("ready");
+    // The child waits with shell builtins only, because bash can drop a trapped SIGINT that
+    // arrives while it starts or reaps another program. Each short read lets a pending trap run.
+    // The loop is bounded at a minute, so a signal that never arrives still ends in status 4.
     let mut child = real_wrapper(&env)
         .args([
             "--",
             "bash",
             "-c",
-            r#"trap 'exit 44' INT; touch "$1"; for ((i=0;i<100;i++)); do sleep .05; done; exit 4"#,
+            r#"trap 'exit 44' INT; : > "$1"; for ((i=0;i<1200;i++)); do read -r -t .05; done; exit 4"#,
             "command",
         ])
         .arg(&ready)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .spawn()
         .unwrap();
+    // Keep the pipe open: `Child::wait` would close it and end the reads at once.
+    let _stdin = child.stdin.take();
 
-    let started = wait_for(5, || ready.exists());
+    let started = wait_for(30, || ready.exists());
     if started {
         signal(&child, libc::SIGINT);
     }
