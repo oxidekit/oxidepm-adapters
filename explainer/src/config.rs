@@ -165,20 +165,6 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: Config =
             toml::from_str(text).map_err(|err| ConfigError::Parse(err.message().to_owned()))?;
-        if config.provider.kind == Kind::AnthropicMessages {
-            // The remote model has no default: the file must name it.
-            let table: toml::Table =
-                toml::from_str(text).map_err(|err| ConfigError::Parse(err.message().to_owned()))?;
-            let named = table
-                .get("provider")
-                .and_then(|provider| provider.get("model"))
-                .is_some();
-            if !named {
-                return Err(ConfigError::Invalid(
-                    "model must be set for the anthropic-messages kind".to_owned(),
-                ));
-            }
-        }
         config.validate()?;
         Ok(config)
     }
@@ -231,6 +217,12 @@ impl Config {
     fn validate_remote(&self) -> Result<(), ConfigError> {
         let p = &self.provider;
         let endpoint = self.remote_endpoint()?;
+        // The remote model has no default: the loopback default name means none was set.
+        if p.model == Provider::default().model {
+            return Err(ConfigError::Invalid(
+                "model must be set for the anthropic-messages kind".to_owned(),
+            ));
+        }
         if p.confirm_remote != endpoint.host() {
             return Err(ConfigError::Invalid(format!(
                 "confirm_remote must be the exact host name \"{}\" to allow sending bundles to it",

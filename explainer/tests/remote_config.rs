@@ -152,6 +152,8 @@ fn both_prices_are_required_and_above_zero() {
 fn the_model_must_be_named_for_the_remote_kind() {
     let text = without(&remote(""), "model = \"claude-haiku-5-5\"\n");
     assert!(refused(&text).contains("model"));
+    let local = remote("").replace("model = \"claude-haiku-5-5\"", "model = \"local\"");
+    assert!(refused(&local).contains("model must be set"));
 }
 
 #[test]
