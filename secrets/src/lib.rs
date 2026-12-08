@@ -9,6 +9,7 @@ mod envfile;
 mod exec;
 mod inbox;
 mod policy;
+mod provider;
 mod request;
 mod rotate;
 mod state;
@@ -315,7 +316,8 @@ mod tests {
         assert!(verb.writes && verb.dry_run);
         assert_eq!(verb.tier, VerbTier::Caution);
         assert!(!manifest.ai_driven);
-        assert!(manifest.provides.serves.is_empty());
+        assert_eq!(manifest.provides.serves, ["provider.secret"]);
+        assert_eq!(manifest.min_daemon.to_string(), "0.5.0");
         let permissions = manifest.permissions;
         assert_eq!(permissions.host.scope, HostScope::OptedIn);
         assert_eq!(permissions.fs.read, ["$STATE"]);

@@ -405,6 +405,10 @@ fn another_adapters_approval_id_is_refused() {
     manifest["name"] = json!(name);
     manifest["exec"] = json!("oxidepm-secrets-source-probe");
     manifest["provides"]["verbs"][0]["name"] = json!(name);
+    manifest["provides"]
+        .as_object_mut()
+        .unwrap()
+        .remove("serves");
     adapter.manifest = manifest.to_string();
     let package = adapter.package();
     let archive = env.dir.path().join("probe.tar.gz");

@@ -60,6 +60,14 @@ impl Recipient {
     }
 
     pub async fn app_info(&self, host: &Host) -> Result<Option<App>, Error> {
+        self.app_info_within(host, Duration::from_secs(10)).await
+    }
+
+    pub async fn app_info_within(
+        &self,
+        host: &Host,
+        timeout: Duration,
+    ) -> Result<Option<App>, Error> {
         let Self::App { name, id } = self else {
             return Ok(None);
         };
@@ -68,7 +76,7 @@ impl Recipient {
             None => json!({"by": "name", "value": name}),
         };
         let response = tokio::time::timeout(
-            Duration::from_secs(10),
+            timeout,
             host.request(json!({"type": "show", "selector": selector})),
         )
         .await
@@ -102,9 +110,9 @@ impl Recipient {
 
 #[derive(Deserialize)]
 pub(crate) struct App {
-    id: u32,
-    name: String,
-    tags: Vec<String>,
+    pub(crate) id: u32,
+    pub(crate) name: String,
+    pub(crate) tags: Vec<String>,
 }
 
 pub(crate) struct Decision {

@@ -4,7 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
+use oxidepm_adapter_proto::messages::{
+    EventParams, InvokeParams, InvokeResult, ProviderSecretParams, ProviderSecretResult,
+};
+use oxidepm_adapter_proto::ErrorObject;
 use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
 use oxidepm_adapter_secrets::{Error, SecretsService, State};
 use serde_json::json;
@@ -42,6 +45,13 @@ impl Service for Adapter {
                 }
             }
         }
+    }
+
+    async fn provider_secret(
+        self: Arc<Self>,
+        params: ProviderSecretParams,
+    ) -> Result<ProviderSecretResult, ErrorObject> {
+        self.secrets.resolve_secret(&self.host, params).await
     }
 
     async fn shutdown(self: Arc<Self>) {}

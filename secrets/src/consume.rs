@@ -166,7 +166,7 @@ impl Flow<'_> {
         Ok(())
     }
 
-    async fn record_claim(
+    pub(crate) async fn record_claim(
         &self,
         uses: &mut Uses,
         batch_index: usize,

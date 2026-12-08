@@ -71,7 +71,7 @@ work as dry runs. They inspect policy metadata only.
 1. `oxidepm secrets request NAME --purpose TEXT (--app APP | --run) [--ttl SECS] [--count N]` checks the exact policy purpose and recipient, then creates a request bound to the current policy and, for `--run`, the configured argv.
 2. `oxidepm approvals show ID` displays the pending request, its binding digest and expiry.
 3. `oxidepm approvals approve ID` records confirmation from a terminal on the same account. This is a deliberate second step by that account.
-4. `oxidepm secrets use ID` checks the current binding, claims the approval once and records the use. For a run request it then starts the approved command, as described below. For an app request it performs approval accounting only.
+4. `oxidepm secrets use ID` checks the current binding, claims the approval once and records the use. For a run request it then starts the approved command, as described below. For an app request, starting or restarting the configured app resolves the secret at launch (see [Spawn-time secret injection](#spawn-time-secret-injection)); `oxidepm secrets use ID` performs approval accounting only.
 
 An app request binds the registered app ID when available. A request by name
 before registration requires an explicit name rule. A registered app's tags
@@ -179,6 +179,59 @@ Commands that need network access, other files or other programs cannot
 work under these restrictions. List only programs you trust.
 
 Other secrets commands wait while a command runs.
+
+## Spawn-time secret injection
+
+The adapter also advertises `provider.secret` so the daemon can resolve
+`[apps.secret_env]` references when a person starts or restarts a managed app.
+Only one enabled adapter may serve `provider.secret`, and the daemon requires
+version `0.5.0` or newer.
+
+Configure the app with environment variable names mapped to policy secret
+reference names:
+
+```toml
+[[apps]]
+name = "api"
+runtime = "cmd"
+command = "/usr/bin/env"
+
+[apps.secret_env]
+DB_TOKEN = "Build.Token"
+```
+
+Then approve and launch from a human terminal:
+
+1. `oxidepm secrets request Build.Token --purpose "Read build metadata" --app api`
+   creates an inbox approval bound to the current policy and, when the app is
+   already registered, its numeric app ID.
+2. `oxidepm approvals approve ID` records human confirmation on a terminal.
+3. A person runs `oxidepm start` or `oxidepm restart`. At launch, the daemon
+   asks this adapter to resolve each reference in `[apps.secret_env]`.
+
+Before returning a value to the daemon, the adapter:
+
+- confirms the registered app's numeric ID, exact name, and current tags with
+  the daemon and re-evaluates `policy.toml` (including `@tag` selectors);
+- requires a single unambiguous approved, unexpired app grant for that secret
+  and app (multiple approved request batches for the same secret and app fail
+  closed without consuming any grant);
+- invalidates older grants if `policy.toml` changed since the request, and
+  still requires an explicit app-name rule for a pre-registration approval
+  made before the app had a numeric ID;
+- reads and validates the envfile value (6 to 8,192 UTF-8 bytes, no NUL byte)
+  before claiming the approval, so a backend or bounds error leaves the
+  approval unused;
+- records durable claiming intent, consumes the approval once, and returns the
+  value directly to the daemon for the child's initial environment.
+
+Each child launch consumes one approval, so a later `oxidepm restart` needs a
+fresh approval. Only human-origin launches may resolve `secret_env`; agent
+actors and automatic restarts are refused by daemon policy without calling the
+adapter. Secret values never enter saved app specs, `state.db`, `show`,
+`show --reveal`, `status`, `uses.json`, daemon audit logs, or scrubbed app
+stdout/stderr logs. Same-user processes can still read the child's initial
+`/proc/<pid>/environ` once it is running.
 
 ## State-local envfiles
 

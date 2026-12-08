@@ -66,6 +66,28 @@ A person inspects pending requests with `oxidepm secrets inbox` and
 requests, cannot request secret rotation, cannot supply custom commands or
 arguments, and never see secret values.
 
+## Spawn-time secret injection
+
+Apps configured with `[apps.secret_env]` receive resolved values from this
+adapter at launch through the daemon-to-adapter `provider.secret` method.
+A person requests an app grant with
+`oxidepm secrets request NAME --purpose TEXT --app APP`, approves it on a
+terminal with `oxidepm approvals approve ID`, and launches or restarts the app
+with `oxidepm start` or `oxidepm restart`. Each child launch consumes one
+approval; restarting again requires a fresh approval.
+
+Before returning a value, the adapter re-checks the registered app ID, name,
+and tags against the current `policy.toml`, invalidates grants whose policy
+binding drifted, refuses ambiguous multiple approved batches without consuming
+any grant, and validates the envfile value (6 to 8,192 UTF-8 bytes, no NUL)
+before consuming the approval. Pre-registration approvals created before an app
+has a numeric ID still require an explicit app-name rule rather than a `@tag`
+rule. Non-human actors (such as `OXIDEPM_ACTOR=ai:...`) are refused when
+starting or restarting apps with `secret_env`, and secret values stay out of
+`show`, `status`, scrubbed app logs, `uses.json`, daemon audit logs, and
+`state.db`. Once the child starts, same-user processes can still read its
+`/proc/<pid>/environ`.
+
 ## Real separation
 
 This adapter does not provide real user-level secret isolation. Enforcing a

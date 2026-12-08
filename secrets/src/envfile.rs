@@ -25,6 +25,20 @@ impl Secret {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// Consume the secret into a UTF-8 string for a provider reply, zeroing the backing buffer
+    /// if conversion fails.
+    pub(crate) fn into_utf8_string(mut self) -> Option<String> {
+        let bytes = std::mem::take(&mut *self.0);
+        match String::from_utf8(bytes) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                let mut raw = error.into_bytes();
+                raw.zeroize();
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
