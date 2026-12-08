@@ -7,8 +7,13 @@ use serde_json::{json, Value};
 use super as common;
 
 pub fn setup(config: Option<&str>) -> Env {
+    setup_with_env(config, &[])
+}
+
+/// Like `setup`, with these variables in the daemon's environment.
+pub fn setup_with_env(config: Option<&str>, daemon_env: &[(&str, &str)]) -> Env {
     static PACKAGE: OnceLock<Package> = OnceLock::new();
-    let env = Env::bare(&[]);
+    let env = Env::bare(daemon_env);
     if std::env::var("OXIDEPM_TEST_LANDLOCK_ABI").as_deref() == Ok("8") {
         let status = env.rpc(json!({"type": "daemon_status"}));
         assert_eq!(status["sandbox"]["landlock_abi"], 8, "{status}");
