@@ -26,6 +26,11 @@ sha2 = "0.10"
 url = "2"
 hyper = { version = "0.14", default-features = false, features = ["server", "http1", "tcp"] }
 
+# Debug builds of the explainer are packaged as adapters by the daemon tests, and the daemon
+# refuses an adapter binary over 128 MiB. Line tables keep backtraces and stay well under it.
+[profile.dev.package.oxidepm-adapter-explainer]
+debug = "line-tables-only"
+
 [profile.release]
 lto = true
 codegen-units = 1
