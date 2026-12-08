@@ -22,8 +22,9 @@ target/release/oxidepm-adapter-bundle --out target/mcp-bundle \
     --target x86_64-unknown-linux-gnu --url-base https://example.org/adapters --sequence 1 \
     mcp:target/release/oxidepm-mcp
 
-# Import using the digest from target/mcp-bundle/SHA256SUMS, then enable:
-oxidepm adapter import ./target/mcp-bundle/mcp-0.5.0.tar.gz --sha256 <digest>
+# The archive is named after the version in mcp/manifest.json.
+# Import it using its digest from target/mcp-bundle/SHA256SUMS, then enable:
+oxidepm adapter import ./target/mcp-bundle/mcp-<version>.tar.gz --sha256 <digest>
 oxidepm adapter enable mcp --yes
 ```
 
@@ -124,4 +125,4 @@ Process lifecycle mutations (`start`, `stop`, `restart`, `delete`, `flush`), ada
 
 1. Granting `lifecycle`, `admin`, or `admission` host privileges to an MCP server would disqualify it from OxidePM's `ai_driven` session boundary and allow silent privilege escalation if an untrusted log line or prompt influenced a tool call.
 2. Instead, MCP clients inspect live state with read-only tools and bridge proposed changes to a person via `oxidepm_adapter_propose` and `oxidepm_approval_request`.
-3. Each proposal records a SHA-256 digest-bound entry in the daemon's Approval Inbox and returns the exact commands (`oxidepm approvals show <id>`, `oxidepm approvals approve <id>`, and the target CLI command) for a person to verify and run at an interactive terminal.
+3. An adapter proposal records a SHA-256 digest-bound entry in the daemon's Approval Inbox and returns the commands (`oxidepm approvals show <id>`, `oxidepm approvals approve <id>`, and the adapter command itself) for a person to check and run at a terminal. A general request returns only the `show` and `approve` commands, and carries a digest only when the client supplies one. Approving a request does not run anything by itself.
