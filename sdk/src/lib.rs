@@ -18,7 +18,8 @@ use oxidepm_adapter_proto::limits::{Limits, SUPPORTED_PROTOCOLS};
 use oxidepm_adapter_proto::messages::{
     method, AuditNoteParams, CancelParams, EventParams, HostRequestParams, HostRequestResult,
     InitializeParams, InitializeResult, InvokeOutputParams, InvokeParams, InvokeResult,
-    OutputStream, PlanParams, PlanResult, PrepareParams, PrepareResult, MAX_END_USER_CHARS,
+    OutputStream, PlanParams, PlanResult, PrepareParams, PrepareResult, ProviderSecretParams,
+    ProviderSecretResult, MAX_END_USER_CHARS,
 };
 use oxidepm_adapter_proto::{AsyncFrameReader, ErrorObject, Frame, FrameError, Params, Read};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -49,6 +50,15 @@ pub trait Service: Send + Sync + 'static {
     /// `runtime.plan`: what the daemon is to execute, once the steps have run.
     async fn runtime_plan(self: Arc<Self>, _params: PlanParams) -> Result<PlanResult, ErrorObject> {
         Err(ErrorObject::new(-32601, "this adapter provides no runtime"))
+    }
+
+    /// `provider.secret`: resolve a secret reference for an app launch.
+    /// Only an adapter that advertises `"provider.secret"` in `provides.serves` answers it.
+    async fn provider_secret(
+        self: Arc<Self>,
+        _params: ProviderSecretParams,
+    ) -> Result<ProviderSecretResult, ErrorObject> {
+        Err(ErrorObject::new(-32601, "this adapter provides no secrets"))
     }
 }
 
@@ -589,7 +599,10 @@ where
                 params,
             } if matches!(
                 m.as_str(),
-                method::COMMAND_INVOKE | method::RUNTIME_PREPARE | method::RUNTIME_PLAN
+                method::COMMAND_INVOKE
+                    | method::RUNTIME_PREPARE
+                    | method::RUNTIME_PLAN
+                    | method::PROVIDER_SECRET
             ) =>
             {
                 let Some(service) = service.clone() else {
@@ -636,6 +649,16 @@ where
                         method::RUNTIME_PREPARE => {
                             match oxidepm_adapter_proto::from_params::<PrepareParams>(&params) {
                                 Ok(p) => service.runtime_prepare(p).await.and_then(|r| Frame::response(id, &r).map_err(|e| ErrorObject::new(-32603, e.to_string()))),
+                                Err(e) => Err(ErrorObject::new(-32602, e.to_string())),
+                            }
+                        }
+                        method::PROVIDER_SECRET => {
+                            match oxidepm_adapter_proto::from_params::<ProviderSecretParams>(&params) {
+                                Ok(p) => service.provider_secret(p).await.and_then(|r| {
+                                    Frame::response(id, &r).map_err(|_| {
+                                        ErrorObject::new(-32603, "could not encode secret reply")
+                                    })
+                                }),
                                 Err(e) => Err(ErrorObject::new(-32602, e.to_string())),
                             }
                         }
@@ -1343,6 +1366,108 @@ mod tests {
         .await;
         assert_eq!(answer["error"]["code"], -32601, "{answer}");
         let _ = ask(&mut ours, 3, "shutdown", json!({})).await;
+        assert!(matches!(task.await.unwrap(), Exit::Clean));
+    }
+
+    #[tokio::test]
+    async fn an_adapter_without_secrets_refuses_provider_secret_calls() {
+        let (mut ours, task) = connected(Echo).await;
+        let answer = ask(
+            &mut ours,
+            2,
+            method::PROVIDER_SECRET,
+            json!({ "ref": "db.token", "app_id": 7, "app_name": "api" }),
+        )
+        .await;
+        assert_eq!(answer["error"]["code"], -32601, "{answer}");
+        let _ = ask(&mut ours, 3, "shutdown", json!({})).await;
+        assert!(matches!(task.await.unwrap(), Exit::Clean));
+    }
+
+    struct FixedSecretProvider;
+
+    #[async_trait]
+    impl Service for FixedSecretProvider {
+        async fn event(self: Arc<Self>, _event: EventParams) {}
+
+        async fn invoke(self: Arc<Self>, _call: InvokeParams, _out: Output) -> InvokeResult {
+            InvokeResult {
+                exit_code: 0,
+                result: None,
+            }
+        }
+
+        async fn shutdown(self: Arc<Self>) {}
+
+        async fn provider_secret(
+            self: Arc<Self>,
+            params: ProviderSecretParams,
+        ) -> Result<ProviderSecretResult, ErrorObject> {
+            use oxidepm_adapter_proto::codes;
+            if params.reference == "db.token" && params.app_id == 7 && params.app_name == "api" {
+                Ok(ProviderSecretResult {
+                    value: "sample-secret-value".into(),
+                })
+            } else if params.reference == "missing.ref" {
+                Err(ErrorObject::with_name(
+                    codes::rpc::SECRET_UNKNOWN,
+                    codes::E_SECRET_UNKNOWN,
+                    "secret unknown",
+                ))
+            } else {
+                Err(ErrorObject::with_name(
+                    codes::rpc::SECRET_DENIED,
+                    codes::E_SECRET_DENIED,
+                    "secret denied",
+                ))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_provider_answers_provider_secret_with_value_or_coded_error() {
+        use oxidepm_adapter_proto::codes;
+        let (mut ours, task) = connected(FixedSecretProvider).await;
+
+        let ok = ask(
+            &mut ours,
+            2,
+            method::PROVIDER_SECRET,
+            json!({ "ref": "db.token", "app_id": 7, "app_name": "api" }),
+        )
+        .await;
+        assert_eq!(ok["result"]["value"], "sample-secret-value", "{ok}");
+
+        let unknown = ask(
+            &mut ours,
+            3,
+            method::PROVIDER_SECRET,
+            json!({ "ref": "missing.ref", "app_id": 7, "app_name": "api" }),
+        )
+        .await;
+        assert_eq!(unknown["error"]["code"], codes::rpc::SECRET_UNKNOWN);
+        assert_eq!(unknown["error"]["data"]["code"], codes::E_SECRET_UNKNOWN);
+
+        let denied = ask(
+            &mut ours,
+            4,
+            method::PROVIDER_SECRET,
+            json!({ "ref": "db.token", "app_id": 8, "app_name": "other" }),
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], codes::rpc::SECRET_DENIED);
+        assert_eq!(denied["error"]["data"]["code"], codes::E_SECRET_DENIED);
+
+        let bad = ask(
+            &mut ours,
+            5,
+            method::PROVIDER_SECRET,
+            json!({ "unexpected": true }),
+        )
+        .await;
+        assert_eq!(bad["error"]["code"], -32602, "{bad}");
+
+        let _ = ask(&mut ours, 6, "shutdown", json!({})).await;
         assert!(matches!(task.await.unwrap(), Exit::Clean));
     }
 
