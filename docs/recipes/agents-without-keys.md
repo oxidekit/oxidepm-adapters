@@ -367,17 +367,42 @@ adapter:
 ../oxidepm/scripts/engine-view.sh enter --no-net my-project -- sh -c 'pwd && ls Engine'
 ```
 
+## Not run above: app environments and agent requests
+
+The blocks above do not exercise these two features. Both still need a person
+at a terminal.
+
+**Secrets in an app's environment (Mode B).** With OxidePM 0.6.0-rc.1 or newer,
+an app can name secrets under `[apps.secret_env]`, and `secrets` resolves them
+when a person starts or restarts it. Request access with
+`oxidepm secrets request NAME --purpose TEXT --app APP` and approve it with
+`oxidepm approvals approve ID` before you launch. Each launch uses up one
+approval for each secret. Launches by agents and automatic restarts are
+refused. Processes running as your user can read the running app's environment.
+See [Spawn-time secret injection](../../secrets/docs/SECRETS.md#spawn-time-secret-injection).
+
+**Requests filed by agents.** Agents cannot run any `secrets`,
+`privilege-rules`, or `relay` command. An agent connected to `agent.sock` can
+instead file an approval request addressed to one of these three adapters. Look
+at it with `oxidepm <adapter> inbox show ID`, approve it with
+`oxidepm approvals approve ID`, then run `oxidepm <adapter> accept ID`
+(`privilege-rules` also needs `--tag TAG`). `repo` has no agent inbox. The
+request formats are described for
+[`secrets`](../../secrets/docs/SECRETS.md#agent-requests),
+[`privilege-rules`](../../privilege-rules/README.md#agent-requests-over-the-approval-inbox),
+and [`relay`](../../relay/README.md#agent-requests).
+
 ## Security notes and proof levels
 
-Proof levels below come from [docs/proof/wp5.md](../proof/wp5.md). Items that
-are parked or deferred (token minting, review-snapshot Git push publishing, an
-engine-views adapter, Mode B spawn-time secret injection, `pass`/GPG secret
-backends, and agent-addressed approval requests for optional adapters) are not
-built and are not claimed here.
+Proof levels below come from [docs/proof/wp5.md](../proof/wp5.md). That
+container proof was written before spawn-time secret injection and the agent
+inboxes existed, so its levels do not cover them. Token minting,
+review-snapshot Git push publishing, an engine-views adapter, and `pass`/GPG
+secret backends are not built and are not claimed here.
 
 | Adapter / recipe | Grant summary | What it protects | What it does NOT protect | Proof level |
 | --- | --- | --- | --- | --- |
-| `secrets` | Read opted-in host; r/w `$STATE`; no network; spawn any ELF in `/usr`/`/lib` confined per run | Human-only Mode A approvals, stdin-only delivery to confined ELF commands, literal `<redacted>` output scrubbing, atomic `0600` rotation | A same-user process without `OXIDEPM_ACTOR` can read `values.env` and edit `policy.toml` directly; no `pass`/GPG backend; no Mode B spawn injection | `container-tested` (x86_64, Landlock ABI 11 + seccomp) |
+| `secrets` | Read opted-in host; r/w `$STATE`; no network; spawn any ELF in `/usr`/`/lib` confined per run | Human-only Mode A approvals, stdin-only delivery to confined ELF commands, literal `<redacted>` output scrubbing, atomic `0600` rotation | A same-user process without `OXIDEPM_ACTOR` can read `values.env` and edit `policy.toml` directly; no `pass`/GPG backend | `container-tested` (x86_64, Landlock ABI 11 + seccomp) |
 | `privilege-rules` | Read opted-in host; r/w `$STATE`; no network; `spawn = none` | Built-in deny list for shells/interpreters/wildcards, digest-bound approval before shape check, attestation drift/expiry audit | Worthless while an agent can read your sudo password or terminal, or run as you; does not run `visudo` or read `/etc/sudoers.d/` | `container-tested` (x86_64, Landlock ABI 11 + seccomp) |
 | `repo` | Read opted-in host; r/w `$STATE` + configured read repos; spawn `git`; outbound network (`api.github.com`) | Report-only `frozen`/`size` gates, SHA-256 + author + ancestry bundle verification, read-only `0600` CI token probe (`WRITE_TOKEN_REFUSED`), redirect/proxy refusal, scrubbed untrusted CI text | Outbound destination hosts are checked by the adapter allow-list and not enforced per host by the Linux kernel; live GitHub API calls were not tested in `--network none` | `container-tested` (x86_64, Landlock ABI 11 + seccomp; loopback CI fixture) |
 | `relay` | Read opted-in host; r/w `$STATE`; no IP network; spawn `tmux`; `OXIDEPM_RELAY_TMUX_SOCKET` | Per-message human approval, ANSI/control stripping, single-line bracketed paste with untrusted-source label, paste-only (no Enter) | Any process running as your user can call `tmux send-keys` directly; recipient foreground check cannot guarantee prompt state in the final milliseconds | `container-tested` (x86_64, Landlock ABI 11 + seccomp, `tmux` 3.8) |
