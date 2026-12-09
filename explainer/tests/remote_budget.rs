@@ -411,3 +411,25 @@ async fn the_loopback_kind_spends_no_money() {
     assert!(matches!(run(&rig, &id).await, Outcome::Stored(_)));
     assert_eq!(spend(&rig), 0);
 }
+
+#[tokio::test]
+async fn the_longest_reply_reserves_its_whole_output_at_the_output_price() {
+    // 4000 output tokens at 20 USD per million are 0.08 USD, before any input.
+    assert_eq!(OPUS.cost(0, 4000), 80_000);
+    assert_eq!(OPUS.cost(10_000, 4000), 120_000);
+
+    let mut rig = rig(5_000_000);
+    rig.config.provider.model = "claude-opus-5-5".to_owned();
+    rig.config.provider.price_in_micro_usd_per_mtok = OPUS.in_per_mtok;
+    rig.config.provider.price_out_micro_usd_per_mtok = OPUS.out_per_mtok;
+    rig.config.provider.max_output_tokens = 4000;
+    rig.config.validate().unwrap();
+    let id = put(&rig);
+    let request = build_request(&rig.bundles.read(&id).unwrap(), 4000, rig.config.timeout());
+    let input_bytes = (request.system.len() + request.user.len()) as u64;
+    rig.provider.push(Err(ProviderError::OutputLimit));
+    assert!(matches!(run(&rig, &id).await, Outcome::Failed(_)));
+    // A failed call keeps the reservation: 4 millionths for each input byte and the framing,
+    // plus the 80000 for the output.
+    assert_eq!(spend(&rig), (input_bytes + 64) * 4 + 80_000);
+}

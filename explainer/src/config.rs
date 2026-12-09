@@ -19,6 +19,10 @@ pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8091/v1/chat/completions";
 pub const DEFAULT_MONTHLY_MICRO_USD: u64 = 5_000_000;
 /// The highest monthly spending cap that may be set: 50 USD.
 pub const MAX_MONTHLY_MICRO_USD: u64 = 50_000_000;
+/// The most output tokens one loopback request may ask for.
+const MAX_LOCAL_OUTPUT_TOKENS: u32 = 1000;
+/// The same for the remote kind. It is higher because the model's thinking counts too.
+const MAX_REMOTE_OUTPUT_TOKENS: u32 = 4000;
 /// The highest price per million tokens that may be set: 1000 USD.
 pub const MAX_PRICE_MICRO_USD_PER_MTOK: u64 = 1_000_000_000;
 
@@ -205,10 +209,14 @@ impl Config {
                 "timeout_secs must be 1 to 120".to_owned(),
             ));
         }
-        if !(16..=1000).contains(&p.max_output_tokens) {
-            return Err(ConfigError::Invalid(
-                "max_output_tokens must be 16 to 1000".to_owned(),
-            ));
+        let most = match p.kind {
+            Kind::ChatCompletions => MAX_LOCAL_OUTPUT_TOKENS,
+            Kind::AnthropicMessages => MAX_REMOTE_OUTPUT_TOKENS,
+        };
+        if !(16..=most).contains(&p.max_output_tokens) {
+            return Err(ConfigError::Invalid(format!(
+                "max_output_tokens must be 16 to {most}"
+            )));
         }
         let b = &self.budget;
         if b.daily_calls > 1000 {

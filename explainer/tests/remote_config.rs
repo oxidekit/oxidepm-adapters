@@ -183,6 +183,31 @@ fn a_key_in_the_settings_file_is_refused_without_repeating_it() {
 }
 
 #[test]
+fn only_the_remote_kind_allows_up_to_4000_output_tokens() {
+    let line = |tokens: u32| format!("max_output_tokens = {tokens}\n");
+    for tokens in [16, 1000, 1001, 4000] {
+        let config = Config::parse(&remote(&line(tokens))).unwrap();
+        assert_eq!(config.provider.max_output_tokens, tokens);
+    }
+    for tokens in [15, 4001] {
+        let err = refused(&remote(&line(tokens)));
+        assert!(
+            err.contains("max_output_tokens must be 16 to 4000"),
+            "{err}"
+        );
+    }
+    let local = |tokens: u32| format!("[provider]\n{}", line(tokens));
+    assert!(Config::parse(&local(1000)).is_ok());
+    for tokens in [15, 1001, 4000] {
+        let err = refused(&local(tokens));
+        assert!(
+            err.contains("max_output_tokens must be 16 to 1000"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn effort_is_low_unless_set_to_medium_or_high() {
     let effort = |extra: &str| Config::parse(&remote(extra)).unwrap().provider.effort;
     assert_eq!(effort(""), Effort::Low);
