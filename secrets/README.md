@@ -184,8 +184,9 @@ Other secrets commands wait while a command runs.
 
 The adapter also advertises `provider.secret` so the daemon can resolve
 `[apps.secret_env]` references when a person starts or restarts a managed app.
-Only one enabled adapter may serve `provider.secret`, and the daemon requires
-version `0.5.0` or newer.
+Only one enabled adapter may serve `provider.secret`. Spawn-time injection needs
+OxidePM `0.6.0-rc.1` or newer. The adapter itself also runs on `0.5.0` for its
+other commands; that daemon refuses a config file that sets `[apps.secret_env]`.
 
 Configure the app with environment variable names mapped to policy secret
 reference names:
