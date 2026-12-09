@@ -32,7 +32,7 @@
   <img src="docs/assets/readme/tui-light.svg" alt="The ui-tui adapter: the OxidePM Monitor dashboard showing the log of an app" width="720">
 </picture>
 
-<sub>The terminal dashboard of the <code>ui-tui</code> adapter, recorded from a 0.5.0-rc.4 development build (commit 20ac3b6), which is not released yet. The 0.4.0 release prints plainer output.</sub>
+<sub>The terminal dashboard of the <code>ui-tui</code> adapter, recorded from a development build made before 0.5.0 (core commit 20ac3b6). The 0.4.0 release prints plainer output.</sub>
 
 </div>
 
@@ -116,9 +116,8 @@ Follow [Run agents without giving them your keys or your sudo password](docs/rec
 <details>
 <summary><b>Try a preview adapter from source</b></summary>
 
-You need the core repository checked out next to this one as `../oxidepm`. `sentinel`, `ledger`
-and `runs` declare a minimum daemon of 0.5.0-rc.4, which is on the `prod` branch of the core repository
-but not in any release yet, so build the core from `prod` to enable them.
+You need the core repository checked out next to this one as `../oxidepm`. OxidePM 0.5.0 and newer
+meet the minimum daemon version that each preview adapter declares in its `manifest.json`.
 Build the adapter, package it, import the archive and enable it after you review the grant.
 For example, with `guard`:
 
@@ -127,12 +126,13 @@ cargo build --release -p oxidepm-adapter-guard -p oxidepm-adapter-bundle
 target/release/oxidepm-adapter-bundle --out target/guard-bundle \
     --target x86_64-unknown-linux-gnu --url-base https://example.org/adapters --sequence 1 \
     guard:target/release/oxidepm-guard
-oxidepm adapter import ./target/guard-bundle/guard-0.5.0-rc.4.tar.gz --sha256 <digest>
+oxidepm adapter import ./target/guard-bundle/guard-<version>.tar.gz --sha256 <digest>
 oxidepm adapter info guard
 oxidepm adapter enable guard --accept <fingerprint>
 ```
 
 The `--allow-reserved-name` flag is only for names that core reserves for signed adapters, such as `watch`; the preview adapters do not need it.
+The archive is named after the version in `guard/manifest.json`.
 Take the digest from `target/guard-bundle/SHA256SUMS` and the fingerprint from the output of
 `adapter info`. Each adapter has its own README with its configuration; `guard` and `sentinel`
 read an optional `config.toml` from their state directory, so write it before you enable them.
@@ -477,10 +477,11 @@ target/release/oxidepm-adapter-bundle --out target/watch-bundle \
     watch:target/release/oxidepm-watch
 ```
 
-Use the archive digest from `target/watch-bundle/SHA256SUMS`:
+The archive is named after the version in `watch/manifest.json`. Use its digest from
+`target/watch-bundle/SHA256SUMS`:
 
 ```sh
-oxidepm adapter import ./target/watch-bundle/watch-0.5.0-rc.3.tar.gz --sha256 <digest> --allow-reserved-name --enable
+oxidepm adapter import ./target/watch-bundle/watch-<version>.tar.gz --sha256 <digest> --allow-reserved-name --enable
 ```
 
 The bundle builder takes a catalog URL even for archives you import locally.
