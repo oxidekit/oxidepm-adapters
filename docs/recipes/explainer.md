@@ -31,9 +31,15 @@ suggestions labelled `Model suggestion, unverified.`
   `endpoint` (`"http://127.0.0.1:8091/v1/chat/completions"`), `model` (`"local"`),
   `timeout_secs` (30), `max_output_tokens` (400), and for the remote provider
   `confirm_remote`, `price_in_micro_usd_per_mtok` and `price_out_micro_usd_per_mtok`
-  (no defaults).
+  (no defaults), and `effort` (`"low"`, `"medium"` or `"high"`; `"low"` by default).
 - `[budget]`: `daily_calls` (20), `daily_tokens` (100000),
   `per_item_cooldown_secs` (600), `monthly_micro_usd` (5000000, remote calls only).
+
+The remote model thinks before it answers, and that thinking counts against
+`max_output_tokens`. The default `effort = "low"` keeps it short. If replies stop
+with the output limit, raise `max_output_tokens`, up to 4000 for the remote
+provider. A higher `effort` makes the model think longer, so raise
+`max_output_tokens` along with it.
 
 ## Verbs
 

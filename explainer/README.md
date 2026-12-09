@@ -30,10 +30,11 @@ kind = "chat-completions"             # or "anthropic-messages", see Remote prov
 endpoint = "http://127.0.0.1:8091/v1/chat/completions"
 model = "local"
 timeout_secs = 30                     # 1 to 120
-max_output_tokens = 400               # 16 to 1000
+max_output_tokens = 400               # 16 to 1000, remote provider up to 4000
 confirm_remote = ""                   # remote provider only
 price_in_micro_usd_per_mtok = 0       # remote provider only
 price_out_micro_usd_per_mtok = 0      # remote provider only
+effort = "low"                        # remote provider only: low, medium or high
 
 [budget]
 daily_calls = 20                      # at most 1000
@@ -125,18 +126,23 @@ only into the `x-api-key` request header. It never appears in an error, a log li
 ### What is sent
 
 Each call is one `POST https://api.anthropic.com/v1/messages` with the headers `x-api-key`,
-`anthropic-version: 2026-10-21` and `content-type: application/json`. The body has four
-fields: `model`, `max_tokens` (your `max_output_tokens`), `system` (the fixed system prompt)
-and `messages` with one user message, the compact bundle JSON described in What is sent. No
-sampling settings, tools or streaming are requested. Use `oxidepm explain run BUNDLE_ID
---dry-run` to see the body size and the destination without sending.
+`anthropic-version: 2026-10-21` and `content-type: application/json`. The body has five
+fields: `model`, `max_tokens` (your `max_output_tokens`), `system` (the fixed system prompt),
+`messages` with one user message, the compact bundle JSON described in What is sent, and
+`output_config` with your `effort`. No sampling settings, tools or streaming are requested.
+Use `oxidepm explain run BUNDLE_ID --dry-run` to see the body size and the destination without
+sending.
 
 The client ignores proxy settings, never follows redirects, reads at most 64 KiB of a reply and
 has connection and total deadlines. A reply that stopped because the model declined, or because
 it reached `max_output_tokens`, is an error and is never used as an answer. Otherwise the text
-blocks of the reply go through the same checks as a local answer. Models that think before they
-answer spend part of `max_output_tokens` on it. If replies often stop at the limit, raise
-`max_output_tokens`.
+blocks of the reply go through the same checks as a local answer.
+
+The model thinks before it answers, and that thinking counts against `max_output_tokens`. The
+default `effort = "low"` keeps it short. If replies stop with the output limit, raise
+`max_output_tokens`, up to 4000. A higher `effort`, `"medium"` or `"high"`, makes the model
+think longer, so raise `max_output_tokens` along with it. Every request carries the effort, so
+choose a model that accepts it.
 
 The adapter checks the host list itself. The kernel does not enforce it: the sandbox allows
 outbound connections but does not limit them to the listed hosts. A kernel rule for this, such
