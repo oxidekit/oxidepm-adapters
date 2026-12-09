@@ -59,6 +59,27 @@ pub enum Kind {
     AnthropicMessages,
 }
 
+/// How much work the remote model puts into a reply, thinking included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    /// The name used in the settings file and in the request.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Provider {
@@ -74,6 +95,8 @@ pub struct Provider {
     pub price_in_micro_usd_per_mtok: u64,
     /// For the remote kind: the price of output tokens, in millionths of a US dollar per million.
     pub price_out_micro_usd_per_mtok: u64,
+    /// For the remote kind: sent with every request. The loopback kind does not use it.
+    pub effort: Effort,
 }
 
 impl Default for Provider {
@@ -88,6 +111,7 @@ impl Default for Provider {
             confirm_remote: String::new(),
             price_in_micro_usd_per_mtok: 0,
             price_out_micro_usd_per_mtok: 0,
+            effort: Effort::Low,
         }
     }
 }

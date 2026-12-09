@@ -26,7 +26,7 @@ pub use budget::{
 };
 pub use build::{bundle_token, sent_records, Builder, RawItem};
 pub use config::{
-    Budget as BudgetConfig, Config, ConfigError, Kind, Provider as ProviderConfig,
+    Budget as BudgetConfig, Config, ConfigError, Effort, Kind, Provider as ProviderConfig,
     DEFAULT_ENDPOINT, DEFAULT_MONTHLY_MICRO_USD, MAX_MONTHLY_MICRO_USD,
 };
 pub use endpoint::{Endpoint, EndpointError};

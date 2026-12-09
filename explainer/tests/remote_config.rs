@@ -1,6 +1,6 @@
 //! Settings for the remote provider. Nothing here opens a connection.
 
-use oxidepm_adapter_explainer::{Config, Kind};
+use oxidepm_adapter_explainer::{Config, Effort, Kind};
 
 const CANARY: &str = "canary-key-5f0c2e9d7a41";
 
@@ -180,6 +180,32 @@ fn a_key_in_the_settings_file_is_refused_without_repeating_it() {
         let err = refused(&text);
         assert!(!err.contains(CANARY), "{err}");
     }
+}
+
+#[test]
+fn effort_is_low_unless_set_to_medium_or_high() {
+    let effort = |extra: &str| Config::parse(&remote(extra)).unwrap().provider.effort;
+    assert_eq!(effort(""), Effort::Low);
+    assert_eq!(effort("effort = \"low\"\n"), Effort::Low);
+    assert_eq!(effort("effort = \"medium\"\n"), Effort::Medium);
+    assert_eq!(effort("effort = \"high\"\n"), Effort::High);
+}
+
+#[test]
+fn an_unknown_effort_is_refused() {
+    for value in ["\"xhigh\"", "\"max\"", "\"Low\"", "\"\"", "1"] {
+        let line = format!("effort = {value}\n");
+        refused(&remote(&line));
+        refused(&format!("[provider]\n{line}"));
+    }
+    let err = refused(&remote("effort = \"max\"\n"));
+    assert!(err.contains("`low`, `medium`, `high`"), "{err}");
+}
+
+#[test]
+fn the_loopback_kind_accepts_effort_and_does_not_use_it() {
+    let config = Config::parse("[provider]\neffort = \"high\"\n").unwrap();
+    assert_eq!(config.provider.kind, Kind::ChatCompletions);
 }
 
 #[test]

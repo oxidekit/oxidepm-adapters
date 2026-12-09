@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use url::Url;
 
+use crate::config::Effort;
 use crate::provider::{
     classify, ModelReply, ModelRequest, Provider, ProviderError, MAX_RESPONSE_BYTES,
 };
@@ -187,6 +188,7 @@ pub struct AnthropicClient {
     client: reqwest::Client,
     url: Url,
     model: String,
+    effort: Effort,
     /// Off only for the loopback test server inside this crate's unit tests.
     check_host: bool,
 }
@@ -222,6 +224,7 @@ impl AnthropicClient {
     pub fn new(
         endpoint: &RemoteEndpoint,
         model: &str,
+        effort: Effort,
         timeout: Duration,
     ) -> Result<Self, ProviderError> {
         let client = Self::builder(timeout)
@@ -232,6 +235,7 @@ impl AnthropicClient {
             client,
             url: endpoint.url().clone(),
             model: model.to_owned(),
+            effort,
             check_host: true,
         })
     }
@@ -239,7 +243,12 @@ impl AnthropicClient {
     /// A client for a plain-http server on 127.0.0.1, for the unit tests in this crate only.
     /// It skips the host list and the https rule; everything else is the same.
     #[cfg(test)]
-    pub(crate) fn for_loopback_test(url: Url, model: &str, timeout: Duration) -> Self {
+    pub(crate) fn for_loopback_test(
+        url: Url,
+        model: &str,
+        effort: Effort,
+        timeout: Duration,
+    ) -> Self {
         let client = Self::builder(timeout)
             .build()
             .expect("a test client builds");
@@ -247,6 +256,7 @@ impl AnthropicClient {
             client,
             url,
             model: model.to_owned(),
+            effort,
             check_host: false,
         }
     }
@@ -263,12 +273,13 @@ impl AnthropicClient {
     }
 
     /// The JSON body for a request. It holds no key, so it is safe to measure and show.
-    pub fn request_body(model: &str, request: &ModelRequest) -> serde_json::Value {
+    pub fn request_body(model: &str, effort: Effort, request: &ModelRequest) -> serde_json::Value {
         serde_json::json!({
             "model": model,
             "max_tokens": request.max_output_tokens,
             "system": request.system,
             "messages": [{"role": "user", "content": request.user}],
+            "output_config": {"effort": effort.as_str()},
         })
     }
 
@@ -276,13 +287,20 @@ impl AnthropicClient {
     pub fn build_request(
         endpoint: &RemoteEndpoint,
         model: &str,
+        effort: Effort,
         request: &ModelRequest,
         key: &str,
     ) -> HttpRequest {
-        Self::build_for(endpoint.url(), model, request, key)
+        Self::build_for(endpoint.url(), model, effort, request, key)
     }
 
-    fn build_for(url: &Url, model: &str, request: &ModelRequest, key: &str) -> HttpRequest {
+    fn build_for(
+        url: &Url,
+        model: &str,
+        effort: Effort,
+        request: &ModelRequest,
+        key: &str,
+    ) -> HttpRequest {
         HttpRequest {
             method: "POST",
             url: url.clone(),
@@ -291,7 +309,7 @@ impl AnthropicClient {
                 ("anthropic-version", ANTHROPIC_VERSION.to_owned()),
                 ("content-type", "application/json".to_owned()),
             ],
-            body: Self::request_body(model, request),
+            body: Self::request_body(model, effort, request),
         }
     }
 
@@ -376,7 +394,7 @@ impl Provider for AnthropicClient {
     async fn complete(&self, request: &ModelRequest) -> Result<ModelReply, ProviderError> {
         // The key is read now, at call time, and only ever placed in its header.
         let key = api_key()?;
-        let built = Self::build_for(&self.url, &self.model, request, &key);
+        let built = Self::build_for(&self.url, &self.model, self.effort, request, &key);
         drop(key);
         self.send(built, request.timeout).await
     }
@@ -518,6 +536,7 @@ mod tests {
         AnthropicClient::for_loopback_test(
             server.url(MESSAGES_PATH),
             "claude-haiku-5-5",
+            Effort::Medium,
             Duration::from_secs(5),
         )
     }
@@ -585,8 +604,12 @@ mod tests {
         assert!(!body.contains(CANARY));
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(
+            body["output_config"],
+            serde_json::json!({"effort": "medium"})
+        );
+        assert_eq!(
             body,
-            AnthropicClient::request_body("claude-haiku-5-5", &request())
+            AnthropicClient::request_body("claude-haiku-5-5", Effort::Medium, &request())
         );
     }
 

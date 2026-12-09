@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use oxidepm_adapter_explainer::{
-    AnthropicClient, ModelRequest, ProviderError, RemoteEndpoint, ANTHROPIC_VERSION,
+    AnthropicClient, Effort, HttpRequest, ModelRequest, ProviderError, RemoteEndpoint,
+    ANTHROPIC_VERSION,
 };
 use serde_json::json;
 
@@ -23,9 +24,13 @@ fn endpoint() -> RemoteEndpoint {
     RemoteEndpoint::parse("https://api.anthropic.com/v1/messages").unwrap()
 }
 
+fn build(effort: Effort) -> HttpRequest {
+    AnthropicClient::build_request(&endpoint(), "claude-haiku-5-5", effort, &request(), CANARY)
+}
+
 #[test]
 fn the_request_is_exactly_as_planned() {
-    let built = AnthropicClient::build_request(&endpoint(), "claude-haiku-5-5", &request(), CANARY);
+    let built = build(Effort::Low);
     assert_eq!(built.method, "POST");
     assert_eq!(built.url.as_str(), "https://api.anthropic.com/v1/messages");
     assert_eq!(
@@ -44,19 +49,31 @@ fn the_request_is_exactly_as_planned() {
             "max_tokens": 123,
             "system": "system text",
             "messages": [{"role": "user", "content": "{\"bundle\":true}"}],
+            "output_config": {"effort": "low"},
         })
     );
     let keys: Vec<&String> = built.body.as_object().unwrap().keys().collect();
     assert_eq!(
         keys.len(),
-        4,
+        5,
         "no sampling, thinking, tools or streaming fields"
     );
 }
 
 #[test]
+fn the_request_names_the_chosen_effort() {
+    for (effort, name) in [
+        (Effort::Low, "low"),
+        (Effort::Medium, "medium"),
+        (Effort::High, "high"),
+    ] {
+        assert_eq!(build(effort).body["output_config"], json!({"effort": name}));
+    }
+}
+
+#[test]
 fn the_key_appears_only_in_its_header_value() {
-    let built = AnthropicClient::build_request(&endpoint(), "claude-haiku-5-5", &request(), CANARY);
+    let built = build(Effort::Low);
     assert!(!built.url.as_str().contains(CANARY));
     assert!(!built.body.to_string().contains(CANARY));
     let holding: Vec<&str> = built
@@ -73,8 +90,8 @@ fn the_key_appears_only_in_its_header_value() {
 
 #[test]
 fn the_preview_body_holds_no_key() {
-    let body = AnthropicClient::request_body("claude-haiku-5-5", &request());
-    let built = AnthropicClient::build_request(&endpoint(), "claude-haiku-5-5", &request(), CANARY);
+    let body = AnthropicClient::request_body("claude-haiku-5-5", Effort::Low, &request());
+    let built = build(Effort::Low);
     assert_eq!(body, built.body);
 }
 
@@ -106,6 +123,11 @@ fn no_provider_error_text_names_a_key_or_the_variable_value() {
 
 #[test]
 fn a_client_for_the_remote_host_is_built_without_connecting() {
-    let client = AnthropicClient::new(&endpoint(), "claude-haiku-5-5", Duration::from_secs(5));
+    let client = AnthropicClient::new(
+        &endpoint(),
+        "claude-haiku-5-5",
+        Effort::Low,
+        Duration::from_secs(5),
+    );
     assert!(client.is_ok());
 }

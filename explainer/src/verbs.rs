@@ -638,9 +638,11 @@ fn preview_bundle(state: &Path, config: &Config, bundle: &Bundle) -> Result<Repl
         let request = build_request(bundle, config.provider.max_output_tokens, config.timeout());
         let body = match config.provider.kind {
             Kind::ChatCompletions => ChatClient::request_body(&config.provider.model, &request),
-            Kind::AnthropicMessages => {
-                AnthropicClient::request_body(&config.provider.model, &request)
-            }
+            Kind::AnthropicMessages => AnthropicClient::request_body(
+                &config.provider.model,
+                config.provider.effort,
+                &request,
+            ),
         };
         body.to_string().len()
     };
@@ -737,6 +739,7 @@ impl Run {
                     let client = AnthropicClient::new(
                         &config.remote_endpoint()?,
                         &config.provider.model,
+                        config.provider.effort,
                         config.timeout(),
                     )
                     .map_err(Refusal::denied)?;
