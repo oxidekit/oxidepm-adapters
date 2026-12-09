@@ -73,13 +73,14 @@ Environment verified on x86_64 Linux:
 ## Not built, parked, or deferred
 
 The following items are out of scope for this cut and are neither built nor
-claimed by this proof:
+claimed by this proof. Rows marked built later were built after this proof was
+run, and its results do not cover them.
 
 | Item | Status | Notes |
 |---|---|---|
 | Token minting helper | Parked (not built) | Not implemented in this cut. |
 | Review-snapshot Git push publisher | Parked (not built) | Not implemented in this cut. |
 | Engine-views adapter | Parked (no-go) | Replaced by the manual core recipe (`scripts/engine-view.sh` and `docs/recipes/engine-views.md`). |
-| Core spawn-time secret injection (Mode B) | Deferred | Deferred to a later release (0.6.x); only Mode A confined command delivery is built. |
-| Agent-addressed approval requests for optional adapters | Not built | Optional adapters remain human-only. |
+| Core spawn-time secret injection (Mode B) | Built later (0.6.0-rc.1) | Not covered by this proof. See the [agents recipe](../recipes/agents-without-keys.md#not-run-above-app-environments-and-agent-requests). |
+| Agent-addressed approval requests for optional adapters | Built later (0.6.0-rc.1) | Not covered by this proof. See the [agents recipe](../recipes/agents-without-keys.md#not-run-above-app-environments-and-agent-requests). |
 | `pass` / GPG backend for `secrets` | Not built | Current cut ships the state-local `envfile` backend only. |
