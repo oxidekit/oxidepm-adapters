@@ -196,6 +196,23 @@ def check_page_text(text, path_label):
                 raise ValueError(f"{path_label}:{line_no}: private path prefix {prefix!r}")
 
 
+def missing_subcommands(args_summary, text):
+    """Return the subcommands of an args summary that the page never names.
+
+    Slash-joined entries are separate subcommands, and an option such as
+    '--accept' does not count as naming 'accept'.
+    """
+    missing = []
+    for chunk in args_summary.split("|"):
+        words = chunk.split()
+        for tok in words[0].split("/") if words else ():
+            if not re.match(r"^[a-z][a-z-]*$", tok):
+                continue
+            if not re.search(rf"(?<![\w-]){tok}(?![\w-])", text):
+                missing.append(tok)
+    return missing
+
+
 def cmd_selftest(repo_root):
     root = Path(repo_root).resolve()
 
@@ -218,6 +235,9 @@ def cmd_selftest(repo_root):
     assert match_expect("a\n...\nc", "a\nc")
     assert match_expect("ci: ...", "ci: failure")
     assert not match_expect("a\nb", "a\nc")
+    assert missing_subcommands("list | inbox/accept", "list --accept") == ["inbox", "accept"]
+    assert missing_subcommands("inbox [show ID] | accept ID", "`inbox | accept`") == []
+    assert missing_subcommands("rotate | rotate-apply", "rotate-apply") == ["rotate"]
 
     total_test = 0
     total_notest = 0
@@ -242,12 +262,8 @@ def cmd_selftest(repo_root):
             name = verb["name"]
             if name not in text:
                 raise ValueError(f"{rel}: manifest verb {name!r} from {manifest_rel} not mentioned")
-            summary = verb.get("args_summary", "")
-            for chunk in summary.split("|"):
-                tok = chunk.strip().split()[0] if chunk.strip() else ""
-                if tok and re.match(r"^[a-z][a-z-]*$", tok):
-                    if tok not in text:
-                        raise ValueError(f"{rel}: subcommand {tok!r} from {manifest_rel} not mentioned")
+            for tok in missing_subcommands(verb.get("args_summary", ""), text):
+                raise ValueError(f"{rel}: subcommand {tok!r} from {manifest_rel} not mentioned")
 
     print(f"Total: pages={len(PAGES)} sh_test={total_test} sh_notest={total_notest}")
     print("PASS doc-test-wp5 selftest")

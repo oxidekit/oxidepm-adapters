@@ -30,7 +30,9 @@ instructions, and audits drift and expiry from your attestations.
 
 ## Verbs
 
-Manifest verb: `privilege-rules` (`oxidepm privilege-rules list | add | remove | generate | explain | proposals | adopt | request | check | attest | audit | status`).
+Manifest verb: `privilege-rules` (`oxidepm privilege-rules list | add | remove | generate | explain | proposals | adopt | inbox [show ID] | accept ID --tag TAG | request | check | attest | audit | status`).
+`inbox` and `accept` are how a person handles
+[requests filed by agents](../../privilege-rules/README.md#agent-requests-over-the-approval-inbox).
 
 ```sh test
 adapters_dir="${ADAPTERS_DIR:?Set ADAPTERS_DIR}"
