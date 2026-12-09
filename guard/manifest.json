@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "guard",
-  "version": "0.6.0-rc.1",
+  "version": "0.6.0",
   "kind": "service",
   "summary": "Machine resource and build admission rules.",
   "description": "Reports machine resource status, manages app holds by tag, and schedules build tickets. Stores configuration and state in the adapter's private directory.",

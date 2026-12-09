@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "kit-probe",
-  "version": "0.6.0-rc.1",
+  "version": "0.6.0",
   "kind": "service",
   "summary": "Exercises shared adapter helpers in tests.",
   "protocol": [1],

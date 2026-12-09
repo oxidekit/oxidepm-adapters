@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "runs-upgrade",
-  "version": "0.6.0-rc.1",
+  "version": "0.6.0",
   "kind": "tool",
   "summary": "Upgrade opted-in apps one at a time with a health gate.",
   "tags": ["runs-upgrade"],

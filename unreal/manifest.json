@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "unreal",
-  "version": "0.6.0-rc.1",
+  "version": "0.6.0",
   "kind": "tool",
   "summary": "Build, cook and run Unreal Engine projects with standard flags.",
   "description": "Provides the unreal runtime (UnrealBuildTool, the automation tool, editor commandlets and packaged games, with the standard flags of the engine version) and the unreal command, which runs one of those programs from an engine directory you name, stops it at a time limit, keeps its log and prints a JSON result. The command starts engine programs, so it may run any program, read any file (the engine is read, not written) and write only in the directory you run it in and its own state directory. It has no network. Child commands start with a small environment and can receive explicitly declared fixture variables.",

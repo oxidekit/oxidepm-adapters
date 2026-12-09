@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "explainer",
   "kind": "service",
-  "version": "0.6.0-rc.1",
+  "version": "0.6.0",
   "summary": "Evidence bundles, optional explanations, and local adapter advice.",
   "description": "Explainer can ask an optional model server on this machine to explain a bundle. When you turn on the remote provider, it may send the evidence bundle to api.anthropic.com with the API key from OXIDEPM_EXPLAINER_API_KEY; the remote provider is off by default. Adapter advice counts supplied records and retained bundles. Explainer takes no actions on apps.",
   "tags": ["explainer"],
