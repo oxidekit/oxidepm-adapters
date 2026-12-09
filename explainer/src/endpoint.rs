@@ -25,7 +25,7 @@ impl fmt::Display for EndpointError {
             Self::Credentials => "the model endpoint must not contain a user name or password",
             Self::QueryOrFragment => "the model endpoint must not have a query or a fragment",
             Self::NoHost => "the model endpoint has no host",
-            Self::Remote => "remote model endpoints are not enabled in this release",
+            Self::Remote => "remote model endpoints use the anthropic-messages kind",
             Self::Path => "the model endpoint path must start with /v1/",
         })
     }
@@ -153,7 +153,7 @@ mod tests {
         }
         assert_eq!(
             refused("http://example.com/v1/x").to_string(),
-            "remote model endpoints are not enabled in this release"
+            "remote model endpoints use the anthropic-messages kind"
         );
     }
 

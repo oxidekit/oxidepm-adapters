@@ -68,7 +68,7 @@ fn a_remote_endpoint_is_refused_with_a_clear_message() {
         .unwrap_err();
     assert!(err
         .to_string()
-        .contains("remote model endpoints are not enabled in this release"));
+        .contains("remote model endpoints use the anthropic-messages kind"));
     assert!(!err.to_string().contains("example.com"));
 }
 

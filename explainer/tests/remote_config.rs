@@ -241,7 +241,7 @@ fn the_loopback_kind_keeps_its_own_rules() {
         "[provider]\nkind = \"chat-completions\"\nendpoint = \"https://api.anthropic.com/v1/messages\"\n",
     );
     assert!(
-        err.contains("remote model endpoints are not enabled"),
+        err.contains("remote model endpoints use the anthropic-messages kind"),
         "{err}"
     );
 }
