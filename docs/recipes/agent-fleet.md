@@ -16,8 +16,9 @@ keep destructive or interactive actions behind human confirmation.
 - **A roadmap with evidence:** Ledger keeps rows, decisions, and stage sign-offs
   in a hash-chained journal where step changes require a new evidence link.
 - **Suggestions you can ignore:** Explainer builds structured evidence bundles
-  without raw log lines and, when you explicitly turn on a local model, labels
-  every answer `Model suggestion, unverified.` with zero ability to act on apps.
+  without raw log lines and, when you explicitly turn on a model (a local one,
+  or Anthropic's Claude API), labels every answer `Model suggestion, unverified.`
+  with zero ability to act on apps.
 - **Protected artifacts and reversible pruning:** Artifacts hashes files in a
   manifest, blocks protected paths from prune plans, requires a terminal
   approval to apply a plan, and moves files into `.oxidepm-quarantine` for
@@ -32,7 +33,7 @@ with `oxidepm adapter enable <name> --accept FINGERPRINT`:
 | Adapter | What the grant allows in plain words |
 | --- | --- |
 | `sentinel` | Lifecycle, live log, approval, and admission access for opted-in apps (explicit consent required); reads `$STATE`, `/proc/loadavg`, and `/proc/meminfo`; writes `$STATE`; no network and no program spawning. |
-| `explainer` | Read-only host access for opted-in apps (makes zero host calls); reads and writes `$STATE`; outbound network allowed so the adapter can reach a configured loopback model endpoint (off by default); no program spawning. |
+| `explainer` | Read-only host access for opted-in apps (makes zero host calls); reads and writes `$STATE`; outbound network allowed so the adapter can reach the configured model endpoint: a loopback one, or `api.anthropic.com` when you turn on the remote provider (the model is off by default); receives `OXIDEPM_EXPLAINER_API_KEY` from the daemon; no program spawning. |
 | `ledger` | Read-only host access for opted-in apps (used for status feeders and approval consumption); reads and writes only its own `$STATE` directory; no network and no program spawning. |
 | `artifacts` | Read-only host access for opted-in apps (used for approvals); reads and writes `$STATE` and the working directory `$CWD` you run it from; no network and no program spawning. |
 | `ui-web` | Lifecycle host access for opted-in apps and lifecycle events; reads and writes `$STATE`; listens on `127.0.0.1:9615` behind `X-API-Key` and `Host` guards; dashboard controls start disabled (`controls = false`). |
@@ -495,9 +496,17 @@ oxidepm explain daily --items "$items" --since 24h
   `Model suggestion, unverified.` It reads structured evidence bundles only and
   holds no grant to act on apps. Treat every answer as a hint for a person to
   verify.
-- **Adapter-enforced endpoint list:** Explainer restricts connections to a
-  loopback URL in its own client and refuses redirects, proxies, and remote
-  hosts. The Linux kernel does not enforce the host list in the grant.
+- **Adapter-enforced endpoint list:** by default Explainer restricts
+  connections to a loopback URL in its own client. The
+  [remote provider](../../explainer/README.md#remote-provider) is off by
+  default. To turn it on you set `kind = "anthropic-messages"`, its endpoint, a
+  model and both prices, type `api.anthropic.com` into `confirm_remote` as your
+  consent, and start the daemon with the key in `OXIDEPM_EXPLAINER_API_KEY`,
+  the only place the key is read from. Explainer then sends evidence bundles to
+  `api.anthropic.com` over HTTPS and to no other remote host. Remote spending is
+  capped per UTC month, 5 USD by default and 50 USD at most, counted from the
+  prices you enter. Redirects are refused and proxy settings ignored. The Linux
+  kernel does not enforce the host list in the grant.
 - **Keyring health never touches passwords:** Sentinel checks only the Secret
   Service `Locked` property over read-only D-Bus calls. It never reads, stores,
   prompts for, or types a password; a person enters any password directly in
