@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::scrub::digest_hex;
 use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env};
 use serde_json::{json, Value};
@@ -69,14 +69,14 @@ fn request_creates_one_approval_bound_to_the_digest() {
         approval["expires_at"]
             .as_str()
             .unwrap()
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .unwrap()
             - approval["created_at"]
                 .as_str()
                 .unwrap()
-                .parse::<DateTime<Utc>>()
+                .parse::<Timestamp>()
                 .unwrap(),
-        chrono::TimeDelta::seconds(90),
+        SignedDuration::from_secs(90),
     );
     assert_eq!(request["requests"].as_array().unwrap().len(), 1);
     assert_eq!(inbox(&env).len(), 1);

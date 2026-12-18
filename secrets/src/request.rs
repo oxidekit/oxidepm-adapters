@@ -150,7 +150,8 @@ impl Flow<'_> {
             }));
             batch.grants.push(Grant {
                 id,
-                expires: approval.expires_at,
+                expires: oxidepm_time::Timestamp::try_from(approval.expires_at)
+                    .map_err(|_| Error::UsesFile)?,
                 claiming: false,
             });
         }

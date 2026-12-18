@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use hmac::{Hmac, Mac};
 use oxidepm_adapter_sdk::Output;
 use oxidepm_core::approval::ApprovalState;
@@ -40,7 +40,7 @@ pub(crate) struct Rotations {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RotationRecord {
     pub generation: u64,
-    pub rotated_at: DateTime<Utc>,
+    pub rotated_at: Timestamp,
     pub salt: String,
     pub marker: String,
     pub previous_marker: String,
@@ -195,7 +195,7 @@ impl Flow<'_> {
         let expires_at = approval.expires_at;
         batch.grants.push(Grant {
             id: id.clone(),
-            expires: expires_at,
+            expires: Timestamp::try_from(expires_at).map_err(|_| Error::UsesFile)?,
             claiming: false,
         });
 
@@ -367,7 +367,7 @@ impl Flow<'_> {
         }
 
         let new_generation = bound_gen.checked_add(1).ok_or(Error::RotationsFile)?;
-        let rotated_at = Utc::now();
+        let rotated_at = Timestamp::now();
         rotations.secrets.insert(
             name.clone(),
             RotationRecord {
@@ -507,12 +507,12 @@ mod tests {
         ));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn parts(time: DateTime<Utc>) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+    fn parts(time: Timestamp) -> (i64, u32) {
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     #[test]

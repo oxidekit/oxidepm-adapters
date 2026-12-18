@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::approval::ApprovalClient;
 use oxidepm_adapter_proto::codes;
 use oxidepm_adapter_proto::messages::{
@@ -204,7 +204,7 @@ impl SecretsService {
                     .await;
                 return Err(denied());
             }
-            let mut earliest: Option<(usize, DateTime<Utc>)> = None;
+            let mut earliest: Option<(usize, Timestamp)> = None;
             for (grant_index, grant) in batch.grants.iter().enumerate() {
                 let approval =
                     match tokio::time::timeout(PROVIDER_RPC_TIMEOUT, flow.show(batch, grant)).await
@@ -224,7 +224,9 @@ impl SecretsService {
                             return Err(denied());
                         }
                     };
-                if approval.state == ApprovalState::Approved && approval.expires_at > Utc::now() {
+                if approval.state == ApprovalState::Approved
+                    && approval.expires_at > Timestamp::now().into()
+                {
                     let replace = match earliest {
                         None => true,
                         Some((_, best_expires)) => grant.expires < best_expires,
@@ -358,7 +360,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use chrono::TimeDelta;
+    use oxidepm_time::SignedDuration;
     use oxidepm_adapter_proto::limits::Limits;
     use oxidepm_adapter_proto::manifest::Kind;
     use oxidepm_adapter_proto::messages::{
@@ -591,7 +593,7 @@ mod tests {
             id: Some(7),
         };
         let digest = binding_digest(&policy, "DB.Token", &target).unwrap();
-        let expires = Utc::now() + TimeDelta::minutes(5);
+        let expires = Timestamp::now() + SignedDuration::from_mins(5);
         let mut uses = Uses::default();
         uses.batches.push(Batch {
             name: "DB.Token".into(),
@@ -607,7 +609,7 @@ mod tests {
                 },
                 Grant {
                     id: "apr_fedcba9876543210fedcba9876543210".into(),
-                    expires: expires + TimeDelta::seconds(10),
+                    expires: expires + SignedDuration::from_secs(10),
                     claiming: false,
                 },
             ],
@@ -622,7 +624,7 @@ mod tests {
         let digest_clone = digest.clone();
         let state_path = dir.path().to_path_buf();
         with_mock_daemon(dir.path(), |mut frames, mut write| async move {
-            let make_approval = |id: &str, state: ApprovalState, exp: DateTime<Utc>| Approval {
+            let make_approval = |id: &str, state: ApprovalState, exp: Timestamp| Approval {
                 id: id.into(),
                 requester: "adapter:secrets".into(),
                 requester_via: "adapter".into(),
@@ -631,12 +633,12 @@ mod tests {
                 subject_sha256: Some(digest_clone.clone()),
                 purpose: "Database token".into(),
                 state,
-                created_at: Utc::now() - TimeDelta::seconds(5),
-                expires_at: exp,
+                created_at: (Timestamp::now() - SignedDuration::from_secs(5)).into(),
+                expires_at: exp.into(),
                 decider: Some("human:cli".into()),
-                decided_at: Some(Utc::now()),
+                decided_at: Some(Timestamp::now().into()),
                 decision_note: None,
-                consumed_at: (state == ApprovalState::Consumed).then(Utc::now),
+                consumed_at: (state == ApprovalState::Consumed).then(|| Timestamp::now().into()),
                 handler: None,
                 payload: None,
             };
@@ -674,7 +676,7 @@ mod tests {
                                 let exp = if aid == GRANT_ID {
                                     expires
                                 } else {
-                                    expires + TimeDelta::seconds(10)
+                                    expires + SignedDuration::from_secs(10)
                                 };
                                 json!({
                                     "type": "approval",
@@ -752,7 +754,7 @@ mod tests {
                                     let exp = if aid == GRANT_ID {
                                         expires
                                     } else {
-                                        expires + TimeDelta::seconds(10)
+                                        expires + SignedDuration::from_secs(10)
                                     };
                                     json!({
                                         "type": "approval",
@@ -765,7 +767,7 @@ mod tests {
                                     let exp = if aid == GRANT_ID {
                                         expires
                                     } else {
-                                        expires + TimeDelta::seconds(10)
+                                        expires + SignedDuration::from_secs(10)
                                     };
                                     json!({
                                         "type": "approval",
@@ -823,7 +825,7 @@ mod tests {
             id: None,
         };
         let digest = binding_digest(&policy, "DB.Token", &target).unwrap();
-        let expires = Utc::now() + TimeDelta::minutes(5);
+        let expires = Timestamp::now() + SignedDuration::from_mins(5);
         let mut uses = Uses::default();
         uses.batches.push(Batch {
             name: "DB.Token".into(),

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::scrub::clean_line;
 use oxidepm_adapter_sdk::{HostError, Output};
 use oxidepm_core::actor::is_valid_label;
@@ -228,7 +228,7 @@ impl Flow<'_> {
             Err(error) => return Err(error),
         };
         let policy_allowed = refusal.is_none();
-        let active = policy_allowed && approval.expires_at > Utc::now();
+        let active = policy_allowed && approval.expires_at > Timestamp::now().into();
         let next = match approval.state {
             ApprovalState::Pending if active => vec![
                 format!("oxidepm approvals approve {}", approval.id),
@@ -289,7 +289,7 @@ impl Flow<'_> {
         if approval.state != ApprovalState::Approved {
             return Err(Error::NotApproved(approval.state));
         }
-        if approval.expires_at <= Utc::now() {
+        if approval.expires_at <= Timestamp::now().into() {
             return Err(Error::NotApproved(ApprovalState::Expired));
         }
         let (request, digest) = AgentRequest::from_approval(&approval)?;
@@ -413,7 +413,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use chrono::TimeDelta;
+    use oxidepm_time::SignedDuration;
     use oxidepm_adapter_proto::limits::Limits;
     use oxidepm_adapter_proto::manifest::Kind;
     use oxidepm_adapter_proto::messages::{
@@ -432,7 +432,7 @@ mod tests {
     const ID: &str = "apr_0123456789abcdef0123456789abcdef";
 
     fn sample_approval(subject: &str, purpose: &str, payload: &str) -> Approval {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Approval {
             id: ID.into(),
             requester: "ai:demo".into(),
@@ -442,10 +442,10 @@ mod tests {
             subject_sha256: Some(payload_digest(payload)),
             purpose: purpose.into(),
             state: ApprovalState::Approved,
-            created_at: now,
-            expires_at: now + TimeDelta::minutes(5),
+            created_at: now.into(),
+            expires_at: (now + SignedDuration::from_mins(5)).into(),
             decider: Some("human:cli".into()),
-            decided_at: Some(now),
+            decided_at: Some(now.into()),
             decision_note: None,
             consumed_at: None,
             handler: Some(HANDLER.into()),

@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::text::is_sha256_hex;
 use oxidepm_core::approval::{valid_id, Approval};
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ pub(crate) struct Batch {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Grant {
     pub id: String,
-    pub expires: DateTime<Utc>,
+    pub expires: Timestamp,
     #[serde(default)]
     pub claiming: bool,
 }
@@ -106,7 +106,7 @@ impl Uses {
     }
 
     pub fn prune_expired(&mut self) -> bool {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut changed = false;
         for batch in &mut self.batches {
             let before = batch.grants.len();
@@ -143,7 +143,7 @@ impl Batch {
             && approval.kind == self.kind()
             && approval.subject == self.subject()
             && approval.subject_sha256.as_deref() == Some(&self.digest)
-            && approval.expires_at == grant.expires
+            && approval.expires_at == grant.expires.into()
     }
 }
 
@@ -159,12 +159,12 @@ mod tests {
         ));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn parts(time: DateTime<Utc>) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+    fn parts(time: Timestamp) -> (i64, u32) {
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     #[test]

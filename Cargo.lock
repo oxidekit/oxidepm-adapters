@@ -2358,7 +2358,6 @@ name = "oxidepm-adapter-secrets"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "chrono",
  "hmac",
  "landlock",
  "libc",
@@ -2368,6 +2367,7 @@ dependencies = [
  "oxidepm-adapter-secrets",
  "oxidepm-core",
  "oxidepm-runtime-testkit",
+ "oxidepm-time",
  "rustix",
  "seccompiler",
  "serde",
