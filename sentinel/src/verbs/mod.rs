@@ -67,6 +67,13 @@ pub struct PollStatus<'a> {
 }
 
 impl Command {
+    pub fn requires_human(&self) -> bool {
+        matches!(
+            self,
+            Self::Feedback { .. } | Self::Canary(CanaryCommand::New(_) | CanaryCommand::Remove(_))
+        )
+    }
+
     pub fn parse(args: Vec<String>) -> Result<Self, Reply> {
         match args.as_slice() {
             [op] if op == "status" => Ok(Self::Status),

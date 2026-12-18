@@ -655,11 +655,7 @@ impl Ledger {
                 self.active_start = self.records.len();
                 self.active_bytes = 0;
             }
-            let mut file = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .mode(0o600)
-                .open(path)?;
+            let mut file = open_private_append(&path)?;
             file.write_all(&line)?;
             file.sync_data()?;
             if self.active_bytes == 0 {
@@ -733,20 +729,55 @@ fn save(dir: &Path, checkpoint: &Checkpoint) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-fn open_existing(path: &Path, write: bool) -> io::Result<Option<File>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o077 == 0 => OpenOptions::new()
-            .read(true)
-            .write(write)
-            .open(path)
-            .map(Some),
-        Ok(_) => Err(invalid(format!(
+fn open_private_append(path: &Path) -> io::Result<File> {
+    let file = match rustix::fs::open(
+        path,
+        OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(invalid(format!(
+                "{} must be a private regular file",
+                path.display()
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(invalid(format!(
             "{} must be a private regular file",
             path.display()
-        ))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        )));
     }
+    Ok(file)
+}
+
+fn open_existing(path: &Path, write: bool) -> io::Result<Option<File>> {
+    let flags = if write { OFlags::RDWR } else { OFlags::RDONLY }
+        | OFlags::NOFOLLOW
+        | OFlags::NONBLOCK
+        | OFlags::CLOEXEC;
+    let file = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(invalid(format!(
+                "{} must be a private regular file",
+                path.display()
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(invalid(format!(
+            "{} must be a private regular file",
+            path.display()
+        )));
+    }
+    Ok(Some(file))
 }
 
 fn load_checkpoint(dir: &Path) -> io::Result<Checkpoint> {
@@ -758,4 +789,65 @@ fn load_checkpoint(dir: &Path) -> io::Result<Checkpoint> {
 
 fn invalid(detail: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::delta::{Key, Reading, Sample, Severity, Subject};
+
+    #[test]
+    fn ledger_flush_and_open_existing_refuse_symlinks_and_group_readable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, b"").unwrap();
+        symlink(&target, dir.path().join(ACTIVE)).unwrap();
+
+        let err = open_existing(&dir.path().join(ACTIVE), false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let mut ledger = Ledger {
+            records: Vec::new(),
+            active_start: 0,
+            active_bytes: 0,
+        };
+        let record = Record {
+            sequence: 1,
+            at: 100,
+            recipients: Vec::new(),
+            disposition: Disposition::WouldPublish,
+            alert: Alert {
+                transition: Transition::New,
+                item: Item {
+                    id: "crash_loop:1".into(),
+                    key: Key {
+                        kind: "crash_loop".into(),
+                        subject: Subject::App(1),
+                    },
+                    first_seen: 100,
+                    last_seen: 100,
+                    sample: Sample {
+                        label: "worker".into(),
+                        severity: Severity::Warning,
+                        value: Reading::Value(1),
+                        evidence_ids: vec!["event:1".into()],
+                        detail: None,
+                    },
+                },
+            },
+        };
+        assert!(ledger.flush(dir.path(), &[record.clone()]).is_err());
+        assert!(fs::read(&target).unwrap().is_empty());
+
+        fs::remove_file(dir.path().join(ACTIVE)).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o640)
+            .open(dir.path().join(ACTIVE))
+            .unwrap();
+        assert!(ledger.flush(dir.path(), &[record]).is_err());
+    }
 }

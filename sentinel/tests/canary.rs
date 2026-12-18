@@ -115,11 +115,15 @@ impl Service {
     }
 
     fn invoke(&mut self, args: &[&str], dry_run: bool) -> Reply {
+        self.invoke_as("human", args, dry_run)
+    }
+
+    fn invoke_as(&mut self, actor_class: &str, args: &[&str], dry_run: bool) -> Reply {
         self.call(
             "command.invoke",
             json!({
                 "verb": "sentinel", "argv": args, "cwd": "/", "dry_run": dry_run,
-                "actor": {"class": "human", "label": "operator"}
+                "actor": {"class": actor_class, "label": "operator"}
             }),
         )
     }
@@ -532,4 +536,37 @@ fn a_canary_in_an_app_that_did_not_opt_in_is_never_seen() {
     assert_token_shape(json_token);
     assert_eq!(json.stdout.matches(json_token).count(), 1);
     assert_absent(&state, &[human.stdout.trim(), json_token]);
+}
+
+#[test]
+fn non_human_actors_cannot_mutate_feedback_or_canaries_but_can_attach() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = Service::start(dir.path());
+    service.new_canary("ops");
+    for class in ["ai", "system", "adapter", ""] {
+        for dry_run in [false, true] {
+            for args in [
+                &["canary", "new", "other"][..],
+                &["canary", "remove", "ops"],
+                &["resolve", "crash_loop:1"],
+                &["wrong", "crash_loop:1"],
+            ] {
+                let reply = service.invoke_as(class, args, dry_run);
+                assert_eq!(reply.code, 1, "{class} {args:?} dry_run={dry_run}");
+                assert!(
+                    reply.stderr.contains("only a human actor"),
+                    "{class} {args:?}: {}",
+                    reply.stderr
+                );
+            }
+        }
+    }
+    let list = service.invoke_as("system", &["canary", "list"], false);
+    assert_eq!(list.code, 0, "{}", list.stderr);
+    let attach = service.invoke_as("system", &["attach", "missing:1", "{}"], false);
+    assert!(
+        attach.stderr.contains("No item with ID"),
+        "expected system attach to pass actor check: {}",
+        attach.stderr
+    );
 }

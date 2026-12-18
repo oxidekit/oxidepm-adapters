@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::out::{atomic_json, open_private};
+use crate::shapes::CANARY_PATTERN;
 
 const PREFIX: &str = "oxd_canary_";
 const REGISTRY: &str = "canaries.json";
@@ -21,7 +22,7 @@ const MAX_ENTRIES: usize = 32;
 const MAX_REGISTRY_BYTES: u64 = 8 * 1024;
 
 static PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"oxd_canary_[0-9a-f]{32}").expect("valid canary pattern"));
+    LazyLock::new(|| Regex::new(CANARY_PATTERN).expect("valid canary pattern"));
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

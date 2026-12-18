@@ -96,6 +96,9 @@ impl Service for Sentinel {
             Ok(command) => command,
             Err(reply) => return reply.send(out),
         };
+        if command.requires_human() && call.actor.class != "human" {
+            return Reply::error(1, "only a human actor may run this sentinel command").send(out);
+        }
         if call.dry_run {
             let preview = (|| {
                 let config = Config::load(&self.path)?;
