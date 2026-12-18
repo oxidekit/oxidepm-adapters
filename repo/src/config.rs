@@ -3,7 +3,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, FixedOffset};
+use oxidepm_time::Timestamp;
 use rustix::fs::OFlags;
 use serde::Deserialize;
 
@@ -31,8 +31,8 @@ pub(crate) struct Repo {
     pub total_max_lines: Option<u64>,
     #[serde(default)]
     pub author_allow: Vec<String>,
-    pub date_min: Option<DateTime<FixedOffset>>,
-    pub date_max: Option<DateTime<FixedOffset>>,
+    pub date_min: Option<Timestamp>,
+    pub date_max: Option<Timestamp>,
     #[serde(default = "default_bundle_size")]
     pub max_bundle_bytes: u64,
     #[serde(default)]

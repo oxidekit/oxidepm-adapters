@@ -2186,13 +2186,13 @@ name = "oxidepm-adapter-repo"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "chrono",
  "oxidepm-adapter-kit",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
  "oxidepm-core",
  "oxidepm-fetch",
  "oxidepm-runtime-testkit",
+ "oxidepm-time",
  "reqwest",
  "rustix",
  "serde",

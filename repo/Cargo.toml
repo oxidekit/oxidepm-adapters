@@ -12,11 +12,11 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
 oxidepm-adapter-kit = { path = "../kit" }
 oxidepm-adapter-proto.workspace = true
 oxidepm-adapter-sdk = { path = "../sdk" }
 oxidepm-fetch = { path = "../../oxidepm/crates/oxidepm-fetch" }
+oxidepm-time.workspace = true
 reqwest.workspace = true
 rustix = { version = "1", features = ["event", "fs", "process"] }
 serde.workspace = true

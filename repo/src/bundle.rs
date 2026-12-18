@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::DateTime;
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::scrub::clean_line;
 use oxidepm_adapter_kit::state::StateDir;
 use serde_json::{json, Value};
@@ -431,7 +431,7 @@ fn check_identities(config: &Repo, commits: &[[&str; 7]]) -> Result<(), Failure>
     }
     for &[oid, _, _, authored, _, _, committed] in commits {
         for date in [authored, committed] {
-            let date = DateTime::parse_from_rfc3339(date)
+            let date = Timestamp::parse_rfc3339(date)
                 .map_err(|_| Failure::new(BAD_DATE, format!("commit {oid} has an invalid date")))?;
             if config.date_min.is_some_and(|min| date < min)
                 || config.date_max.is_some_and(|max| date > max)
@@ -474,14 +474,14 @@ mod tests {
         ));
     }
 
-    type ConfigTime = chrono::DateTime<chrono::FixedOffset>;
+    type ConfigTime = Timestamp;
 
     fn try_at(secs: i64, nanos: u32) -> Option<ConfigTime> {
-        chrono::DateTime::from_timestamp(secs, nanos).map(|dt| dt.fixed_offset())
+        Timestamp::from_unix(secs, nanos)
     }
 
     fn parts(time: ConfigTime) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     fn base_repo(date_min: Option<ConfigTime>, date_max: Option<ConfigTime>) -> Repo {
