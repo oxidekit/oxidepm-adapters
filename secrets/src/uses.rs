@@ -146,3 +146,56 @@ impl Batch {
             && approval.expires_at == grant.expires
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn parts(time: DateTime<Utc>) -> (i64, u32) {
+        (time.timestamp(), time.timestamp_subsec_nanos())
+    }
+
+    #[test]
+    fn grant_expires_pins_auto_si_z_and_relaxed_parse() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        for ((secs, nanos), want) in [
+            ((BASE, 0), "2026-12-10T12:34:56Z"),
+            ((BASE, 120_000_000), "2026-12-10T12:34:56.120Z"),
+            ((BASE, 123_400_000), "2026-12-10T12:34:56.123400Z"),
+            ((BASE, 123_456_780), "2026-12-10T12:34:56.123456780Z"),
+            ((BASE, 123_456_789), "2026-12-10T12:34:56.123456789Z"),
+            ((0, 0), "1970-01-01T00:00:00Z"),
+        ] {
+            let grant = Grant {
+                id: "apr_0123456789abcdef0123456789abcdef".into(),
+                expires: at(secs, nanos),
+                claiming: false,
+            };
+            let val = serde_json::to_value(&grant).unwrap();
+            assert_eq!(val["expires"], want, "nanos={nanos}");
+        }
+
+        cases::check_timestamp_reader(cases::Profile::Relaxed, |text| {
+            let raw = serde_json::json!({
+                "id": "apr_0123456789abcdef0123456789abcdef",
+                "expires": text,
+                "claiming": false,
+            });
+            serde_json::from_value::<Grant>(raw)
+                .ok()
+                .map(|g| parts(g.expires))
+        });
+    }
+}

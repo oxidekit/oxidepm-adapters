@@ -498,4 +498,56 @@ mod tests {
         assert_ne!(m1, m3);
         assert_ne!(m1, m4);
     }
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn parts(time: DateTime<Utc>) -> (i64, u32) {
+        (time.timestamp(), time.timestamp_subsec_nanos())
+    }
+
+    #[test]
+    fn rotation_record_pins_auto_si_z_and_relaxed_parse() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        for ((secs, nanos), want) in [
+            ((BASE, 0), "2026-12-10T12:34:56Z"),
+            ((BASE, 120_000_000), "2026-12-10T12:34:56.120Z"),
+            ((BASE, 123_400_000), "2026-12-10T12:34:56.123400Z"),
+            ((BASE, 123_456_780), "2026-12-10T12:34:56.123456780Z"),
+            ((BASE, 123_456_789), "2026-12-10T12:34:56.123456789Z"),
+            ((0, 0), "1970-01-01T00:00:00Z"),
+        ] {
+            let record = RotationRecord {
+                generation: 1,
+                rotated_at: at(secs, nanos),
+                salt: "0".repeat(64),
+                marker: "a".repeat(16),
+                previous_marker: "b".repeat(16),
+            };
+            let val = serde_json::to_value(&record).unwrap();
+            assert_eq!(val["rotated_at"], want, "nanos={nanos}");
+        }
+
+        cases::check_timestamp_reader(cases::Profile::Relaxed, |text| {
+            let raw = serde_json::json!({
+                "generation": 1,
+                "rotated_at": text,
+                "salt": "0".repeat(64),
+                "marker": "a".repeat(16),
+                "previous_marker": "b".repeat(16),
+            });
+            serde_json::from_value::<RotationRecord>(raw)
+                .ok()
+                .map(|r| parts(r.rotated_at))
+        });
+    }
 }
