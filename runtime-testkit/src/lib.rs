@@ -298,8 +298,8 @@ impl Env {
             target: oxidepm_adapter_proto::host_target(),
             url_base: "https://adapters.example.org/bundle".to_string(),
             sequence: 1,
-            generated: chrono::Utc::now(),
-            valid_for: chrono::Duration::days(30),
+            generated: oxidepm_time::Timestamp::now(),
+            valid_for: oxidepm_time::SignedDuration::from_hours(30 * 24),
         };
         oxidepm_adapter_bundle::build(&dir, &inputs, &options).expect("make the bundle");
 

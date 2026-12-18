@@ -1908,10 +1908,10 @@ dependencies = [
 name = "oxidepm-adapter-bundle"
 version = "0.6.0"
 dependencies = [
- "chrono",
  "flate2",
  "oxidepm-adapter-proto",
  "oxidepm-fetch",
+ "oxidepm-time",
  "rustix",
  "semver",
  "serde_json",
@@ -2555,12 +2555,12 @@ dependencies = [
 name = "oxidepm-runtime-testkit"
 version = "0.6.0"
 dependencies = [
- "chrono",
  "flate2",
  "nix",
  "oxidepm-adapter-bundle",
  "oxidepm-adapter-proto",
  "oxidepm-core",
+ "oxidepm-time",
  "serde_json",
  "sha2 0.10.9",
  "tar",

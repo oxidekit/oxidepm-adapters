@@ -10,8 +10,8 @@ publish = false
 [dependencies]
 oxidepm-adapter-proto = { workspace = true, features = ["test-support"] }
 oxidepm-adapter-bundle = { path = "../bundle" }
-chrono = { workspace = true }
 oxidepm-core = { workspace = true }
+oxidepm-time = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = "3.10"

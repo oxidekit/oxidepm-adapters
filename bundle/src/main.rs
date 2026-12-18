@@ -75,8 +75,8 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         target: need(target, "--target")?,
         url_base: need(url_base, "--url-base")?,
         sequence: sequence.ok_or_else(|| format!("--sequence is required\n{USAGE}"))?,
-        generated: chrono::Utc::now(),
-        valid_for: chrono::Duration::days(days),
+        generated: oxidepm_time::Timestamp::now(),
+        valid_for: oxidepm_time::SignedDuration::from_hours(days * 24),
     };
     let built = build(&out, &inputs, &opts)?;
     println!(

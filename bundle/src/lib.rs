@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_proto::{trusted_comment_for, Index, Manifest, ValidateCtx, INDEX_MAX_BYTES};
 use oxidepm_fetch::{extract_tar_gz, ExtractLimits};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
@@ -37,8 +37,8 @@ pub struct Options {
     pub url_base: String,
     /// The sequence number of the index; it must be higher than that of the last one published.
     pub sequence: u64,
-    pub generated: DateTime<Utc>,
-    pub valid_for: Duration,
+    pub generated: Timestamp,
+    pub valid_for: SignedDuration,
 }
 
 /// What [`build`] wrote.
@@ -165,7 +165,7 @@ pub fn build(out: &Path, inputs: &[Input], opts: &Options) -> Result<Built, Stri
     }
     let expires = opts
         .generated
-        .checked_add_signed(opts.valid_for)
+        .checked_add(opts.valid_for)
         .ok_or("the index expiry is outside the supported date range")?;
     let name = out
         .file_name()
@@ -231,7 +231,7 @@ pub fn build(out: &Path, inputs: &[Input], opts: &Options) -> Result<Built, Stri
                 "description": text("description"),
                 "releases": [{
                     "version": manifest.version.to_string(),
-                    "released": opts.generated.format("%Y-%m-%d").to_string(),
+                    "released": opts.generated.date().to_string(),
                     "min_daemon": text("min_daemon"),
                     "protocol": raw["protocol"],
                     "yanked": false,
@@ -253,8 +253,8 @@ pub fn build(out: &Path, inputs: &[Input], opts: &Options) -> Result<Built, Stri
     let doc = json!({
         "schema": 1,
         "sequence": opts.sequence,
-        "generated": opts.generated.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        "expires": expires.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "generated": opts.generated.format_secs_z(),
+        "expires": expires.format_secs_z(),
         "revoked": [],
         "adapters": adapters.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
     });
@@ -316,7 +316,7 @@ mod tests {
             url_base: "https://example.org/releases".into(),
             sequence: 7,
             generated: "2026-11-01T10:00:00Z".parse().unwrap(),
-            valid_for: Duration::days(90),
+            valid_for: SignedDuration::from_hours(90 * 24),
         }
     }
 
@@ -326,7 +326,7 @@ mod tests {
         let input = adapter_dir(tmp.path(), "alpha", "0.1.0", "[]");
         let out = tmp.path().join("out");
         let mut opts = options();
-        opts.generated = DateTime::<Utc>::MAX_UTC;
+        opts.generated = Timestamp::MAX;
         let error = build(&out, &[input], &opts).unwrap_err();
         assert!(
             error.contains("expiry is outside the supported date range"),
@@ -362,7 +362,7 @@ mod tests {
             "index sequence=7 generated=2026-11-01T10:00:00Z"
         );
         assert_eq!(
-            index.expires.to_rfc3339(),
+            Timestamp::try_from(index.expires).unwrap().rfc3339_plus00(),
             "2027-01-30T10:00:00+00:00",
             "90 days after it was generated"
         );
@@ -491,7 +491,7 @@ mod tests {
         changed.push(b'!');
         std::fs::write(&input.exe, changed).unwrap();
         let mut invalid = options();
-        invalid.valid_for = Duration::zero();
+        invalid.valid_for = SignedDuration::ZERO;
         assert!(build(&out, std::slice::from_ref(&input), &invalid)
             .unwrap_err()
             .contains("index is not valid"));
@@ -540,12 +540,12 @@ mod tests {
         assert!(build(&out, &[ok], &options()).is_err());
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn valid_days(days: i64) -> Duration {
-        Duration::days(days)
+    fn valid_days(days: i64) -> SignedDuration {
+        SignedDuration::from_hours(days * 24)
     }
 
     #[test]

@@ -17,9 +17,9 @@ path = "src/main.rs"
 [dependencies]
 oxidepm-adapter-proto = { workspace = true }
 oxidepm-fetch = { path = "../../oxidepm/crates/oxidepm-fetch" }
+oxidepm-time = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-chrono = { workspace = true }
 tar = { version = "0.4", default-features = false }
 flate2 = "1.0"
 semver = "1.0"
