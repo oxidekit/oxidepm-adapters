@@ -28,6 +28,17 @@ fn the_network_grant_lists_loopback_names_and_exactly_one_remote_host() {
         permissions["env_pass"],
         json!(["OXIDEPM_EXPLAINER_API_KEY"])
     );
+    assert_eq!(
+        permissions["fs"]["read"],
+        json!([
+            "$STATE",
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/host.conf",
+            "/etc/gai.conf"
+        ])
+    );
 }
 
 #[test]

@@ -40,10 +40,10 @@ pub fn setup_with_env(config: Option<&str>, daemon_env: &[(&str, &str)]) -> Env 
     }
     let refused = env.cli_raw(&["adapter", "enable", "explainer", "--yes"]);
     assert_eq!(refused.code, 2, "{}", refused.all());
+    let refusal = refused.all();
     assert!(
-        refused.all().contains("asks for: network = outbound"),
-        "{}",
-        refused.all()
+        refusal.contains("asks for:") && refusal.contains("network = outbound"),
+        "{refusal}"
     );
     let enabled = env.cli_raw(&[
         "adapter",

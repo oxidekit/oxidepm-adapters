@@ -135,6 +135,7 @@ pub(crate) fn token_ok(text: &str, max: usize, lower: bool) -> bool {
                 || b.is_ascii_lowercase()
                 || (!lower && (b.is_ascii_uppercase() || matches!(b, b'.' | b':' | b'-')))
         })
+        && !oxidepm_adapter_sentinel::shapes::contains_secret_or_canary(text)
 }
 
 /// Sentinel ids join a rule kind and its app or host subject with a colon.
@@ -235,8 +236,14 @@ impl Bundle {
         if !self.history.iter().all(|entry| id_ok(&entry.item_id)) {
             return Err(invalid("a history id is outside the allowed character set"));
         }
-        if self.to_bytes().len() > MAX_BUNDLE_BYTES {
+        let encoded = self.to_bytes();
+        if encoded.len() > MAX_BUNDLE_BYTES {
             return Err(invalid("bundle is over the size cap"));
+        }
+        if std::str::from_utf8(&encoded)
+            .is_ok_and(oxidepm_adapter_sentinel::shapes::contains_secret_or_canary)
+        {
+            return Err(invalid("bundle contains secret-shaped or canary text"));
         }
         if self.bundle_id != self.compute_id() {
             return Err(invalid("bundle id does not match the content"));

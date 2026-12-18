@@ -3,7 +3,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::service::{config, invoke, model, refused, result, setup, write_config};
-use oxidepm_adapter_explainer::{Budget, BudgetConfig, ExplanationStore, Stats};
+use oxidepm_adapter_explainer::{Budget, BudgetConfig, BundleStore, ExplanationStore, Stats};
 use oxidepm_runtime_testkit::{wait_for, Env, Run};
 use serde_json::json;
 
@@ -64,7 +64,7 @@ fn a_fifth_background_explanation_is_refused() {
 }
 
 #[test]
-fn a_background_deadline_counts_the_failure_and_stores_no_answer() {
+fn a_background_retry_has_room_for_both_attempts_within_the_deadline() {
     let invalid = common::ok_json(&common::completion("unusable text"));
     let valid = common::ok_json(&common::completion(&json!({
         "severity": "warning", "summary": "Disk space is low.", "evidence_ids": ["disk:1"],
@@ -77,7 +77,7 @@ fn a_background_deadline_counts_the_failure_and_stores_no_answer() {
             std::thread::sleep(Duration::from_secs(7));
             invalid.clone()
         } else {
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(9));
             valid.clone()
         }
     });
@@ -86,16 +86,11 @@ fn a_background_deadline_counts_the_failure_and_stores_no_answer() {
     let state = env.adapter_state_dir("explainer");
     let queued = result(item(&env, 1, &[]));
     let id = queued["bundle_id"].as_str().unwrap();
-    assert!(wait_for(24, || {
-        let counters = serde_json::to_value(Stats::load(&state)).unwrap();
-        counters["background_errors"]["deadline"] == 1
-    }));
+    let store = ExplanationStore::open(&state).unwrap();
+    assert!(wait_for(24, || store.find(id).unwrap().is_some()));
     assert_eq!(server.connections(), 2);
-    assert!(ExplanationStore::open(&state)
-        .unwrap()
-        .find(id)
-        .unwrap()
-        .is_none());
+    let counters = serde_json::to_value(Stats::load(&state)).unwrap();
+    assert!(counters["background_errors"].as_object().unwrap().is_empty());
     let usage = Budget::open(&state, BudgetConfig::default()).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -108,9 +103,8 @@ fn queued_items_reuse_existing_spend_guards_and_dry_run_never_queues() {
     let server = model("disk:1", "Disk space is low.");
     let env = setup(Some(&config(&server, false, 1)));
     let state = env.adapter_state_dir("explainer");
-    assert_eq!(result(item(&env, 1, &[]))["queued"], true);
-    assert!(wait_for(5, || Stats::load(&state).skipped.get("disabled")
-        == Some(&1)));
+    refused(item(&env, 1, &[]), 1, "explanations are off");
+    assert!(BundleStore::open(&state).unwrap().list().unwrap().is_empty());
     assert_eq!(server.connections(), 0);
 
     write_config(&env, &config(&server, true, 1));

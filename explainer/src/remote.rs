@@ -323,7 +323,11 @@ impl AnthropicClient {
         if self.check_host && !host_allowed(&built.url) {
             return Err(ProviderError::NotAllowed);
         }
-        let body = serde_json::to_vec(&built.body).map_err(|_| ProviderError::BadBody)?;
+        let body = serde_json::to_string(&built.body).map_err(|_| ProviderError::BadBody)?;
+        if oxidepm_adapter_sentinel::shapes::contains_secret_or_canary(&body) {
+            return Err(ProviderError::NotAllowed);
+        }
+        let body = body.into_bytes();
         let mut headers = reqwest::header::HeaderMap::new();
         for (name, value) in &built.headers {
             let mut value =
@@ -754,6 +758,28 @@ mod tests {
         let result = client.complete(&request()).await;
         set_key(None);
         assert_eq!(result, Err(ProviderError::NotAllowed));
+        assert_eq!(server.connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn secret_shapes_and_canaries_in_body_are_refused_before_connecting() {
+        let _env = ENV.lock().await;
+        set_key(Some(CANARY));
+        let server = serve(ok_json(&text("hello")));
+        let client = client(&server);
+        for token in [
+            "AKIAIOSFODNN7EXAMPLE",
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+            "xoxb-1234567890-abcdef",
+            "sk-0123456789abcdefghij",
+            "oxd_canary_0123456789abcdef0123456789abcdef",
+        ] {
+            let mut req = request();
+            req.user = format!("{{\"item\":\"{token}\"}}");
+            let result = client.complete(&req).await;
+            assert_eq!(result, Err(ProviderError::NotAllowed), "{token}");
+        }
+        set_key(None);
         assert_eq!(server.connections(), 0);
     }
 }

@@ -398,3 +398,42 @@ fn the_schema_file_matches_the_code_limits() {
         .collect();
     assert_eq!(item_props, item_keys);
 }
+
+#[test]
+fn secret_shapes_and_canaries_are_hashed_on_build_and_rejected_on_validate() {
+    let sensitive = [
+        "AKIAIOSFODNN7EXAMPLE",
+        "app:AKIAIOSFODNN7EXAMPLE",
+        "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+        "xoxb-1234567890-abcdef",
+        "sk-0123456789abcdefghij",
+        "sk-ant-api03-0123456789abcdefghij",
+        "oxd_canary_0123456789abcdef0123456789abcdef",
+    ];
+    for token in sensitive {
+        let hashed = oxidepm_adapter_explainer::bundle_token(token);
+        assert!(hashed.starts_with("h-"), "{token} -> {hashed}");
+        assert_ne!(hashed, token);
+
+        let mut builder = Builder::new();
+        let mut item = raw(token, Severity::Warning, 5);
+        item.app = token.to_owned();
+        item.kind = token.to_owned();
+        item.evidence_ids = vec![token.to_owned()];
+        builder.item(item);
+        builder.verdict(token, oxidepm_adapter_sentinel::delta::Feedback::Wrong, 5);
+        let built = builder.build(10);
+        assert!(built.scrubbed >= 5, "{token}");
+        assert_clean(&built);
+        let json = String::from_utf8(built.to_bytes()).unwrap();
+        assert!(!json.contains(token), "{token} leaked into {json}");
+
+        let mut crafted = built.clone();
+        crafted.items[0].id = token.to_owned();
+        crafted.bundle_id = crafted.compute_id();
+        assert!(
+            crafted.validate().is_err(),
+            "Bundle::validate accepted {token}"
+        );
+    }
+}

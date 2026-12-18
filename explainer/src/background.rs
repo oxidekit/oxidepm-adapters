@@ -36,7 +36,7 @@ impl Background {
         let run = pending.store()?;
         let id = run.id.clone();
         let state = run.state.clone();
-        let deadline = Instant::now() + run.config.timeout() + Duration::from_secs(5);
+        let deadline = Instant::now() + background_deadline(run.config.timeout());
         tasks.spawn(async move {
             let error = match timeout_at(deadline, catch_panic(run.outcome())).await {
                 Err(_) => "deadline",
@@ -60,6 +60,10 @@ impl Background {
     }
 }
 
+fn background_deadline(timeout: Duration) -> Duration {
+    timeout.saturating_mul(2) + Duration::from_secs(5)
+}
+
 async fn catch_panic<F: Future>(future: F) -> std::thread::Result<F::Output> {
     let mut future = std::pin::pin!(future);
     poll_fn(
@@ -69,4 +73,21 @@ async fn catch_panic<F: Future>(future: F) -> std::thread::Result<F::Output> {
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_deadline_allows_two_full_attempts_plus_buffer() {
+        assert_eq!(
+            background_deadline(Duration::from_secs(10)),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            background_deadline(Duration::from_secs(120)),
+            Duration::from_secs(245)
+        );
+    }
 }

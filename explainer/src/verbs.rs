@@ -111,11 +111,18 @@ fn prepare_at(
             data: json!({"usage": HELP}),
         },
         ["status"] => status(state, &config)?,
-        ["bundle", "build", "--items", items] => bundle_build(state, items, None, dry_run)?,
+        ["bundle", "build", "--items", items] => {
+            require_human(actor_class)?;
+            bundle_build(state, items, None, dry_run)?
+        }
         ["bundle", "build", "--items", items, "--machine", machine] => {
+            require_human(actor_class)?;
             bundle_build(state, items, Some(machine), dry_run)?
         }
-        ["bundle", "add", bundle] => bundle_add(state, bundle, dry_run)?,
+        ["bundle", "add", bundle] => {
+            require_human(actor_class)?;
+            bundle_add(state, bundle, dry_run)?
+        }
         ["bundles"] => bundles(state, None)?,
         ["bundles", "--after", id] => bundles(state, Some(id))?,
         ["run", id] => {
@@ -138,6 +145,9 @@ fn prepare_at(
             if dry_run {
                 preview_bundle(state, &config, &bundle)?
             } else {
+                if !config.provider.enabled {
+                    return Err(Refusal::denied("explanations are off"));
+                }
                 let pending = PendingRun {
                     state: state.into(),
                     config,
@@ -536,6 +546,11 @@ fn sentinel_ids(items: &[SentinelItem]) -> Vec<String> {
 }
 
 fn bundle_add(state: &Path, input: &str, dry_run: bool) -> Result<Reply, Refusal> {
+    if input.len() > MAX_BUILD_ARGS {
+        return Err(Refusal::usage(
+            "bundle add accepts at most 100 KiB of JSON",
+        ));
+    }
     let bundle = parse(input, "expected evidence bundle JSON")?;
     save_bundle(state, &bundle, dry_run, Vec::new())
 }
@@ -1085,5 +1100,48 @@ mod tests {
                 matches!(result, Err(Refusal { code: 2, message }) if message.contains("200 KiB"))
             );
         }
+    }
+
+    #[test]
+    fn bundle_build_and_add_require_human_and_cap_add_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let build_args = ["bundle", "build", "--items", "[]"].map(str::to_owned);
+        let add_args = ["bundle", "add", "{}"].map(str::to_owned);
+        for class in ["ai", "system", "adapter", ""] {
+            for dry_run in [false, true] {
+                for argv in [&build_args[..], &add_args[..]] {
+                    let result = prepare(dir.path(), Config::default(), argv, class, dry_run);
+                    assert!(
+                        matches!(result, Err(Refusal { code: 1, message }) if message == "only a human actor may request an explanation"),
+                        "class={class} dry_run={dry_run} argv={argv:?}"
+                    );
+                }
+            }
+        }
+        let huge = " ".repeat(MAX_BUILD_ARGS + 1);
+        let argv = ["bundle".into(), "add".into(), huge];
+        let result = prepare(dir.path(), Config::default(), &argv, "human", false);
+        assert!(matches!(result, Err(Refusal { code: 2, message }) if message.contains("100 KiB")));
+    }
+
+    #[test]
+    fn disabled_item_refuses_without_storing_a_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let items = json!([{
+            "id": "disk:1", "kind": "disk", "subject": 1, "value": 9,
+            "first_seen": 1000, "last_seen": 2000, "label": "worker",
+            "severity": "warning", "evidence_ids": ["disk:1"]
+        }])
+        .to_string();
+        for extra in [&[][..], &["--async"][..]] {
+            let mut argv = vec!["item".into(), "disk:1".into(), "--items".into(), items.clone()];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            let result = prepare(dir.path(), Config::default(), &argv, "human", false);
+            assert!(
+                matches!(result, Err(Refusal { code: 1, message }) if message == "explanations are off"),
+                "extra={extra:?}"
+            );
+        }
+        assert!(BundleStore::open(dir.path()).unwrap().list().unwrap().is_empty());
     }
 }
