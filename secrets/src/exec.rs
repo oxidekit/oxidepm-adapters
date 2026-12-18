@@ -110,12 +110,39 @@ pub(crate) fn clear_run_dir(state: &State) {
     let dir = state.path().join(RUN_DIR);
     match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() => {
+            restore_dir_modes(&dir, state.uid());
             let _ = fs::remove_dir_all(&dir);
         }
         Ok(_) => {
             let _ = fs::remove_file(&dir);
         }
         Err(_) => {}
+    }
+}
+
+/// Restore `0o700` on owned directories under `root` without following symlinks so a
+/// confined command cannot leave an unremovable read-only directory behind.
+fn restore_dir_modes(root: &Path, uid: u32) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if meta.uid() == uid && (meta.mode() & 0o700) != 0o700 {
+            let _ = fs::set_permissions(&dir, Permissions::from_mode(0o700));
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                stack.push(path);
+            }
+        }
     }
 }
 
@@ -311,7 +338,10 @@ impl Capture {
         match reader.read(&mut chunk[..]) {
             Ok(0) => {
                 *pipe = None;
-                self.end_line(stream, show);
+                let index = stream as usize;
+                if !self.pending[index].is_empty() || self.skipping[index] {
+                    self.end_line(stream, show);
+                }
                 true
             }
             Ok(count) => {
@@ -468,5 +498,61 @@ mod tests {
                 b"one-line"
             ]
         );
+    }
+
+    #[test]
+    fn clear_run_dir_removes_readonly_nested_dirs_without_following_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, Permissions::from_mode(0o700)).unwrap();
+        let state = State::open(&state_dir).unwrap();
+
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"keep").unwrap();
+        fs::set_permissions(&outside, Permissions::from_mode(0o500)).unwrap();
+
+        let run_dir = fresh_run_dir(&state).unwrap();
+        let sub = run_dir.join("sub");
+        let nested = sub.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("leaf"), b"leaf").unwrap();
+        std::os::unix::fs::symlink(&outside, run_dir.join("escape")).unwrap();
+        fs::set_permissions(&nested, Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&sub, Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&run_dir, Permissions::from_mode(0o500)).unwrap();
+
+        clear_run_dir(&state);
+        assert!(!state.path().join(RUN_DIR).exists());
+        assert!(fresh_run_dir(&state).is_some());
+
+        let outside_mode = fs::symlink_metadata(&outside).unwrap().mode() & 0o777;
+        assert_eq!(outside_mode, 0o500);
+        // Restore so tempdir cleanup can delete `outside`.
+        fs::set_permissions(&outside, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn capture_eof_does_not_emit_spurious_blank_line() {
+        let secret = Secret::from_bytes(b"secret-marker".to_vec());
+        for (input, expected, expected_lines) in [
+            (&b""[..], "", 0),
+            (&b"hello\n"[..], "hello\n", 1),
+            (&b"no-newline"[..], "no-newline\n", 1),
+            (&b"a\n\nb\n"[..], "a\n\nb\n", 3),
+        ] {
+            let mut capture = Capture::new(&secret);
+            let mut reader = Some(std::io::Cursor::new(input));
+            let mut out = String::new();
+            let mut show = |_stream, text: String| out.push_str(&text);
+            while reader.is_some() {
+                capture.read(&mut reader, Stream::Stdout, &mut show);
+            }
+            capture.finish(&mut show);
+            assert_eq!(out, expected, "input={input:?}");
+            assert_eq!(capture.shown_lines, expected_lines, "input={input:?}");
+        }
     }
 }

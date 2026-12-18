@@ -13,6 +13,7 @@ use oxidepm_core::approval::ApprovalState;
 use oxidepm_core::validate::check_app_name;
 use oxidepm_time::Timestamp;
 
+use crate::consume::is_immediate_refusal;
 use crate::decide::{binding_digest, decide, Recipient, KIND};
 use crate::policy::valid_name;
 use crate::uses::{Batch, Uses};
@@ -204,8 +205,11 @@ impl SecretsService {
                     .await;
                 return Err(denied());
             }
-            let mut earliest: Option<(usize, Timestamp)> = None;
-            for (grant_index, grant) in batch.grants.iter().enumerate() {
+            let mut order: Vec<usize> = (0..batch.grants.len()).collect();
+            order.sort_by_key(|&index| (batch.grants[index].expires, index));
+            let mut earliest: Option<usize> = None;
+            for grant_index in order {
+                let grant = &batch.grants[grant_index];
                 let approval =
                     match tokio::time::timeout(PROVIDER_RPC_TIMEOUT, flow.show(batch, grant)).await
                     {
@@ -227,16 +231,11 @@ impl SecretsService {
                 if approval.state == ApprovalState::Approved
                     && approval.expires_at > Timestamp::now()
                 {
-                    let replace = match earliest {
-                        None => true,
-                        Some((_, best_expires)) => grant.expires < best_expires,
-                    };
-                    if replace {
-                        earliest = Some((grant_index, grant.expires));
-                    }
+                    earliest = Some(grant_index);
+                    break;
                 }
             }
-            if let Some((grant_index, _)) = earliest {
+            if let Some(grant_index) = earliest {
                 candidates.push((batch_index, grant_index));
             }
         }
@@ -325,18 +324,38 @@ impl SecretsService {
             flow.approvals.consume(&grant_id, KIND, &subject, &digest),
         )
         .await;
-        if !matches!(consumed, Ok(Ok(_))) {
-            drop(secret);
-            let _ = flow
-                .record(
-                    &mut uses,
-                    format!(
-                        "provider denied: {} for {}",
-                        params.reference, params.app_name
-                    ),
-                )
-                .await;
-            return Err(denied());
+        match consumed {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                if is_immediate_refusal(&error) {
+                    uses.batches[batch_index].grants[grant_index].claiming = false;
+                    let _ = uses.save(state);
+                }
+                drop(secret);
+                let _ = flow
+                    .record(
+                        &mut uses,
+                        format!(
+                            "provider denied: {} for {}",
+                            params.reference, params.app_name
+                        ),
+                    )
+                    .await;
+                return Err(denied());
+            }
+            Err(_) => {
+                drop(secret);
+                let _ = flow
+                    .record(
+                        &mut uses,
+                        format!(
+                            "provider denied: {} for {}",
+                            params.reference, params.app_name
+                        ),
+                    )
+                    .await;
+                return Err(denied());
+            }
         }
         if flow
             .record_claim(&mut uses, batch_index, grant_index)
@@ -888,6 +907,371 @@ mod tests {
                     other => panic!("unexpected frame: {other:?}"),
                 }
             }
+
+            send_frame(
+                &mut write,
+                &Frame::request(3, method::SHUTDOWN, &json!({})).unwrap(),
+            )
+            .await;
+            let _ = frames.read_frame().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_recovers_stuck_claiming_approved_and_orphaned_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).unwrap();
+        write_state_policy(&state, "[\"api\"]", 6);
+        state
+            .write_private("values.env", b"TOKEN=recovered-secret-val\n")
+            .unwrap();
+        let policy = Policy::load(&state).unwrap();
+        let target = Recipient::App {
+            name: "api".into(),
+            id: Some(7),
+        };
+        let digest = binding_digest(&policy, "DB.Token", &target).unwrap();
+        let expires = Timestamp::now() + SignedDuration::from_mins(5);
+        let orphan_id = "apr_11111111111111111111111111111111";
+        let mut uses = Uses::default();
+        uses.batches.push(Batch {
+            name: "DB.Token".into(),
+            target: target.clone(),
+            digest: digest.clone(),
+            total: 1,
+            used: 0,
+            grants: vec![Grant {
+                id: orphan_id.into(),
+                expires,
+                claiming: true,
+            }],
+        });
+        uses.batches.push(Batch {
+            name: "DB.Token".into(),
+            target,
+            digest: digest.clone(),
+            total: 1,
+            used: 0,
+            grants: vec![Grant {
+                id: GRANT_ID.into(),
+                expires,
+                claiming: true,
+            }],
+        });
+        uses.save(&state).unwrap();
+
+        let digest_clone = digest.clone();
+        let state_path = dir.path().to_path_buf();
+        with_mock_daemon(dir.path(), |mut frames, mut write| async move {
+            let make_approval = |id: &str, approval_state: ApprovalState| Approval {
+                id: id.into(),
+                requester: "adapter:secrets".into(),
+                requester_via: "adapter".into(),
+                kind: KIND.into(),
+                subject: "DB.Token for api".into(),
+                subject_sha256: Some(digest_clone.clone()),
+                purpose: "Database token".into(),
+                state: approval_state,
+                created_at: Timestamp::now() - SignedDuration::from_secs(5),
+                expires_at: expires,
+                decider: Some("human:cli".into()),
+                decided_at: Some(Timestamp::now()),
+                decision_note: None,
+                consumed_at: (approval_state == ApprovalState::Consumed).then(Timestamp::now),
+                handler: None,
+                payload: None,
+            };
+
+            // First call: orphan_id returns E_APPROVAL_NOT_FOUND, GRANT_ID is Approved,
+            // then consume returns an immediate daemon refusal (E_RATE_LIMITED) which must
+            // clear claiming=false on disk.
+            send_frame(
+                &mut write,
+                &Frame::request(
+                    2,
+                    method::PROVIDER_SECRET,
+                    &ProviderSecretParams {
+                        reference: "DB.Token".into(),
+                        app_id: 7,
+                        app_name: "api".into(),
+                    },
+                )
+                .unwrap(),
+            )
+            .await;
+            loop {
+                match frames.read_frame().await.unwrap() {
+                    Read::Frame(Frame::Request {
+                        id,
+                        method: m,
+                        params,
+                    }) if m == method::HOST_REQUEST => {
+                        let req = &params["request"];
+                        let reply: Value = match req["type"].as_str() {
+                            Some("show") => json!({
+                                "type": "show",
+                                "app": { "spec": { "id": 7, "name": "api", "tags": [] } }
+                            }),
+                            Some("approval.show") => match req["id"].as_str() {
+                                Some(aid) if aid == orphan_id => json!({
+                                    "type": "error",
+                                    "code": "E_APPROVAL_NOT_FOUND",
+                                }),
+                                Some(aid) if aid == GRANT_ID => json!({
+                                    "type": "approval",
+                                    "approval": make_approval(GRANT_ID, ApprovalState::Approved),
+                                }),
+                                other => panic!("unexpected approval.show id: {other:?}"),
+                            },
+                            Some("approval.consume") => json!({
+                                "type": "error",
+                                "code": "E_RATE_LIMITED",
+                            }),
+                            other => panic!("unexpected host request: {other:?}"),
+                        };
+                        send_frame(
+                            &mut write,
+                            &Frame::response(id, &json!({ "response": reply })).unwrap(),
+                        )
+                        .await;
+                    }
+                    Read::Frame(Frame::Request { id, method: m, .. })
+                        if m == method::HOST_AUDIT_NOTE =>
+                    {
+                        send_frame(&mut write, &Frame::response(id, &json!({})).unwrap()).await;
+                    }
+                    Read::Frame(Frame::Error { id: 2, error }) => {
+                        assert_eq!(error.code, codes::rpc::SECRET_DENIED);
+                        break;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+
+            // Orphan must be gone and remaining grant must have claiming == false.
+            let persisted = Uses::load(&State::open(&state_path).unwrap()).unwrap();
+            assert_eq!(persisted.batches.len(), 1);
+            assert_eq!(persisted.batches[0].grants.len(), 1);
+            assert_eq!(persisted.batches[0].grants[0].id, GRANT_ID);
+            assert!(!persisted.batches[0].grants[0].claiming);
+
+            // Second call succeeds and consumes GRANT_ID cleanly.
+            send_frame(
+                &mut write,
+                &Frame::request(
+                    3,
+                    method::PROVIDER_SECRET,
+                    &ProviderSecretParams {
+                        reference: "DB.Token".into(),
+                        app_id: 7,
+                        app_name: "api".into(),
+                    },
+                )
+                .unwrap(),
+            )
+            .await;
+            loop {
+                match frames.read_frame().await.unwrap() {
+                    Read::Frame(Frame::Request {
+                        id,
+                        method: m,
+                        params,
+                    }) if m == method::HOST_REQUEST => {
+                        let req = &params["request"];
+                        let reply: Value = match req["type"].as_str() {
+                            Some("show") => json!({
+                                "type": "show",
+                                "app": { "spec": { "id": 7, "name": "api", "tags": [] } }
+                            }),
+                            Some("approval.show") => json!({
+                                "type": "approval",
+                                "approval": make_approval(GRANT_ID, ApprovalState::Approved),
+                            }),
+                            Some("approval.consume") => json!({
+                                "type": "approval",
+                                "approval": make_approval(GRANT_ID, ApprovalState::Consumed),
+                            }),
+                            other => panic!("unexpected host request: {other:?}"),
+                        };
+                        send_frame(
+                            &mut write,
+                            &Frame::response(id, &json!({ "response": reply })).unwrap(),
+                        )
+                        .await;
+                    }
+                    Read::Frame(Frame::Request { id, method: m, .. })
+                        if m == method::HOST_AUDIT_NOTE =>
+                    {
+                        send_frame(&mut write, &Frame::response(id, &json!({})).unwrap()).await;
+                    }
+                    Read::Frame(Frame::Response { id: 3, result }) => {
+                        let parsed: ProviderSecretResult =
+                            oxidepm_adapter_proto::from_params(&result).unwrap();
+                        assert_eq!(parsed.value, "recovered-secret-val");
+                        break;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+
+            send_frame(
+                &mut write,
+                &Frame::request(4, method::SHUTDOWN, &json!({})).unwrap(),
+            )
+            .await;
+            let _ = frames.read_frame().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn provider_secret_large_batch_stops_at_first_approved_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path()).unwrap();
+        write_state_policy(&state, "[\"api\"]", 6);
+        state
+            .write_private("values.env", b"TOKEN=batch-secret-value\n")
+            .unwrap();
+        let policy = Policy::load(&state).unwrap();
+        let target = Recipient::App {
+            name: "api".into(),
+            id: Some(7),
+        };
+        let digest = binding_digest(&policy, "DB.Token", &target).unwrap();
+        let base_expires = Timestamp::now() + SignedDuration::from_mins(5);
+        // Place grants in reverse expiry order so the earliest-expiring grant is last in the Vec.
+        let count = 150usize;
+        let grants: Vec<Grant> = (0..count)
+            .rev()
+            .map(|i| Grant {
+                id: format!("apr_{i:032x}"),
+                expires: base_expires + SignedDuration::from_secs(i as i64),
+                claiming: false,
+            })
+            .collect();
+        let earliest_id = format!("apr_{:032x}", 0usize);
+        let mut uses = Uses::default();
+        uses.batches.push(Batch {
+            name: "DB.Token".into(),
+            target,
+            digest: digest.clone(),
+            total: count as u32,
+            used: 0,
+            grants,
+        });
+        uses.save(&state).unwrap();
+
+        let digest_clone = digest.clone();
+        with_mock_daemon(dir.path(), |mut frames, mut write| async move {
+            let mut show_calls = 0usize;
+            let mut consumed_id = None;
+            send_frame(
+                &mut write,
+                &Frame::request(
+                    2,
+                    method::PROVIDER_SECRET,
+                    &ProviderSecretParams {
+                        reference: "DB.Token".into(),
+                        app_id: 7,
+                        app_name: "api".into(),
+                    },
+                )
+                .unwrap(),
+            )
+            .await;
+            loop {
+                match frames.read_frame().await.unwrap() {
+                    Read::Frame(Frame::Request {
+                        id,
+                        method: m,
+                        params,
+                    }) if m == method::HOST_REQUEST => {
+                        let req = &params["request"];
+                        let reply: Value = match req["type"].as_str() {
+                            Some("show") => json!({
+                                "type": "show",
+                                "app": { "spec": { "id": 7, "name": "api", "tags": [] } }
+                            }),
+                            Some("approval.show") => {
+                                show_calls += 1;
+                                let aid = req["id"].as_str().unwrap();
+                                let idx = usize::from_str_radix(&aid[4..], 16).unwrap();
+                                let exp = base_expires + SignedDuration::from_secs(idx as i64);
+                                json!({
+                                    "type": "approval",
+                                    "approval": Approval {
+                                        id: aid.into(),
+                                        requester: "adapter:secrets".into(),
+                                        requester_via: "adapter".into(),
+                                        kind: KIND.into(),
+                                        subject: "DB.Token for api".into(),
+                                        subject_sha256: Some(digest_clone.clone()),
+                                        purpose: "Database token".into(),
+                                        state: ApprovalState::Approved,
+                                        created_at: Timestamp::now() - SignedDuration::from_secs(5),
+                                        expires_at: exp,
+                                        decider: Some("human:cli".into()),
+                                        decided_at: Some(Timestamp::now()),
+                                        decision_note: None,
+                                        consumed_at: None,
+                                        handler: None,
+                                        payload: None,
+                                    },
+                                })
+                            }
+                            Some("approval.consume") => {
+                                let aid = req["id"].as_str().unwrap();
+                                consumed_id = Some(aid.to_owned());
+                                let idx = usize::from_str_radix(&aid[4..], 16).unwrap();
+                                let exp = base_expires + SignedDuration::from_secs(idx as i64);
+                                json!({
+                                    "type": "approval",
+                                    "approval": Approval {
+                                        id: aid.into(),
+                                        requester: "adapter:secrets".into(),
+                                        requester_via: "adapter".into(),
+                                        kind: KIND.into(),
+                                        subject: "DB.Token for api".into(),
+                                        subject_sha256: Some(digest_clone.clone()),
+                                        purpose: "Database token".into(),
+                                        state: ApprovalState::Consumed,
+                                        created_at: Timestamp::now() - SignedDuration::from_secs(5),
+                                        expires_at: exp,
+                                        decider: Some("human:cli".into()),
+                                        decided_at: Some(Timestamp::now()),
+                                        decision_note: None,
+                                        consumed_at: Some(Timestamp::now()),
+                                        handler: None,
+                                        payload: None,
+                                    },
+                                })
+                            }
+                            other => panic!("unexpected host request: {other:?}"),
+                        };
+                        send_frame(
+                            &mut write,
+                            &Frame::response(id, &json!({ "response": reply })).unwrap(),
+                        )
+                        .await;
+                    }
+                    Read::Frame(Frame::Request { id, method: m, .. })
+                        if m == method::HOST_AUDIT_NOTE =>
+                    {
+                        send_frame(&mut write, &Frame::response(id, &json!({})).unwrap()).await;
+                    }
+                    Read::Frame(Frame::Response { id: 2, result }) => {
+                        let parsed: ProviderSecretResult =
+                            oxidepm_adapter_proto::from_params(&result).unwrap();
+                        assert_eq!(parsed.value, "batch-secret-value");
+                        break;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+
+            assert_eq!(show_calls, 1, "expected O(1) approval.show calls");
+            assert_eq!(consumed_id.as_deref(), Some(earliest_id.as_str()));
 
             send_frame(
                 &mut write,

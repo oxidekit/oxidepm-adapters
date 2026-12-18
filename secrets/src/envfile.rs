@@ -26,6 +26,11 @@ impl Secret {
         &self.0
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
     /// Consume the secret into a UTF-8 string for a provider reply, zeroing the backing buffer
     /// if conversion fails.
     pub(crate) fn into_utf8_string(mut self) -> Option<String> {

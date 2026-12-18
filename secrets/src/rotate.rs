@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::consume::is_immediate_refusal;
 use crate::decide::{audit_name, rotation_binding_digest, Recipient, ROTATE_KIND};
 use crate::envfile;
 use crate::policy::valid_name;
@@ -349,10 +350,17 @@ impl Flow<'_> {
         uses.batches[batch_index].grants[grant_index].claiming = true;
         uses.save(self.state)?;
         let batch = &uses.batches[batch_index];
-        self.approvals
+        if let Err(error) = self
+            .approvals
             .consume(id, ROTATE_KIND, &batch.subject(), &batch.digest)
             .await
-            .map_err(Error::from_approval)?;
+        {
+            if is_immediate_refusal(&error) {
+                uses.batches[batch_index].grants[grant_index].claiming = false;
+                let _ = uses.save(self.state);
+            }
+            return Err(Error::from_approval(error));
+        }
 
         // From here on the approval is spent, even if the rename or metadata save fails.
         if let Err(error) = staged.commit(&plan.file_name) {

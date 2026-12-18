@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use oxidepm_adapter_sdk::Output;
+use oxidepm_adapter_kit::approval::ApprovalError;
+use oxidepm_adapter_sdk::{HostError, Output};
 use oxidepm_core::approval::ApprovalState;
 use serde_json::{json, Value};
 
@@ -56,10 +57,17 @@ impl Flow<'_> {
         uses.batches[batch_index].grants[grant_index].claiming = true;
         uses.save(self.state)?;
         let batch = &uses.batches[batch_index];
-        self.approvals
+        if let Err(error) = self
+            .approvals
             .consume(id, KIND, &batch.subject(), &batch.digest)
             .await
-            .map_err(Error::from_approval)?;
+        {
+            if is_immediate_refusal(&error) {
+                uses.batches[batch_index].grants[grant_index].claiming = false;
+                let _ = uses.save(self.state);
+            }
+            return Err(Error::from_approval(error));
+        }
         let name = batch.name.clone();
         // The use is durably counted before the command starts. From here on the approval is
         // spent, even if the command cannot start or fails.
@@ -204,7 +212,15 @@ impl Flow<'_> {
         for id in claiming {
             let (batch_index, grant_index) = uses.locate(&id)?;
             let batch = &uses.batches[batch_index];
-            let approval = self.show(batch, &batch.grants[grant_index]).await?;
+            let approval = match self.show(batch, &batch.grants[grant_index]).await {
+                Ok(approval) => approval,
+                Err(Error::UnknownGrant | Error::Binding) => {
+                    uses.remove(batch_index, grant_index);
+                    uses.save(self.state)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             match approval.state {
                 ApprovalState::Consumed => {
                     if matches!(batch.target, Recipient::Rotate { .. }) {
@@ -219,7 +235,10 @@ impl Flow<'_> {
                         self.record_claim(uses, batch_index, grant_index).await?;
                     }
                 }
-                ApprovalState::Approved => {}
+                ApprovalState::Approved => {
+                    uses.batches[batch_index].grants[grant_index].claiming = false;
+                    uses.save(self.state)?;
+                }
                 _ => {
                     uses.remove(batch_index, grant_index);
                     uses.save(self.state)?;
@@ -228,6 +247,15 @@ impl Flow<'_> {
         }
         Ok(())
     }
+}
+
+pub(crate) fn is_immediate_refusal(error: &ApprovalError) -> bool {
+    matches!(
+        error,
+        ApprovalError::InvalidInput(_)
+            | ApprovalError::Daemon { .. }
+            | ApprovalError::Host(HostError::Refused(_))
+    )
 }
 
 fn ending(outcome: &Outcome) -> String {

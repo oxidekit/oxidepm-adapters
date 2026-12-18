@@ -71,7 +71,11 @@ pub(crate) fn elf_loader(program: &Path) -> io::Result<Option<PathBuf>> {
     }
     for index in 0..entries {
         let mut entry = [0u8; 56];
-        file.read_exact_at(&mut entry, table + index * entry_size)
+        let offset = index
+            .checked_mul(entry_size)
+            .and_then(|delta| table.checked_add(delta))
+            .ok_or_else(not_elf)?;
+        file.read_exact_at(&mut entry, offset)
             .map_err(|_| not_elf())?;
         // PT_INTERP
         if u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) != 3 {
@@ -251,7 +255,8 @@ fn landlock(view: &View, loader: Option<&Path>, target: ABI) -> Result<(), Strin
 }
 
 /// Calls the command may not make: sockets of any family, tracing, other processes' memory and
-/// descriptors, and `io_uring`, which could open sockets past this filter.
+/// descriptors, session creation that would leave its process group, and `io_uring`, which could
+/// open sockets past this filter.
 fn denied_calls() -> Vec<i64> {
     vec![
         libc::SYS_socket,
@@ -263,6 +268,7 @@ fn denied_calls() -> Vec<i64> {
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
+        libc::SYS_setsid,
     ]
 }
 
@@ -535,5 +541,53 @@ attempt("tcp", lambda: socket.create_connection(("127.0.0.1", int(sys.argv[2])))
             .iter()
             .any(|instruction| instruction.code == jset && instruction.k == X32_SYSCALL_BIT));
         assert!(compile(TargetArch::aarch64).is_ok());
+    }
+
+    #[test]
+    fn elf_loader_rejects_overflowing_program_header_table_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overflow-elf");
+        let mut header = [0u8; 64];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2;
+        header[5] = 1;
+        header[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        header[54..56].copy_from_slice(&56u16.to_le_bytes());
+        header[56..58].copy_from_slice(&2u16.to_le_bytes());
+        std::fs::write(&path, header).unwrap();
+        assert!(elf_loader(&path).is_err());
+    }
+
+    #[test]
+    fn confined_command_cannot_call_setsid() {
+        let Ok(python) = std::fs::canonicalize("/usr/bin/python3") else {
+            eprintln!("skipped: this system has no /usr/bin/python3");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+import os, sys
+pid = os.fork()
+if pid == 0:
+    try:
+        os.setsid()
+        print("setsid ok", flush=True)
+    except PermissionError:
+        print("setsid denied", flush=True)
+    except OSError as error:
+        print("setsid error", error.errno, flush=True)
+    os._exit(0)
+os.waitpid(pid, 0)
+"#;
+        for (name, cwd, confined) in each_confinement(&python, dir.path()) {
+            let mut command = Command::new(&python);
+            command.args(["-I", "-c", script]).current_dir(&cwd);
+            let expected = if confined.is_some() {
+                "setsid denied\n"
+            } else {
+                "setsid ok\n"
+            };
+            assert_eq!(run(confined, command), expected, "{name}");
+        }
     }
 }
