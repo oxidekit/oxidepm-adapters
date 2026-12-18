@@ -251,14 +251,55 @@ impl Env {
             "--allow-reserved-name",
         ]);
         assert_eq!(imported.code, 0, "import failed:\n{}", imported.all());
+        let status = self.rpc(json!({ "type": "daemon_status" }));
+        let unix_enforced = status["sandbox"]["landlock_unix_connect"]
+            .as_bool()
+            .unwrap_or(false);
+        if std::env::var("OXIDEPM_TEST_LANDLOCK_ABI").as_deref() == Ok("8") {
+            assert!(
+                !unix_enforced,
+                "expected ABI 8 without unix_connect: {status}"
+            );
+        }
         let enabled = self.cli(&["adapter", "enable", ADAPTER, "--accept", &self.fingerprint]);
-        assert_eq!(
-            enabled.code,
-            0,
-            "enable failed:\n{}\n{}",
-            enabled.all(),
-            self.daemon_stderr()
-        );
+        if unix_enforced {
+            assert_eq!(
+                enabled.code,
+                0,
+                "enable failed:\n{}\n{}",
+                enabled.all(),
+                self.daemon_stderr()
+            );
+        } else {
+            assert_ne!(
+                enabled.code,
+                0,
+                "expected enable to fail closed without network enforcement:\n{}",
+                enabled.all()
+            );
+            assert!(
+                enabled
+                    .all()
+                    .contains("requires the sandbox to enforce network"),
+                "unexpected enable refusal:\n{}",
+                enabled.all()
+            );
+            let retry = self.cli(&[
+                "adapter",
+                "enable",
+                ADAPTER,
+                "--accept",
+                &self.fingerprint,
+                "--allow-unenforced",
+            ]);
+            assert_eq!(
+                retry.code,
+                0,
+                "enable --allow-unenforced failed:\n{}\n{}",
+                retry.all(),
+                self.daemon_stderr()
+            );
+        }
         assert!(
             self.wait_adapter_state("stopped") || self.wait_adapter_state("ready"),
             "the adapter is not enabled: {}\n{}",
