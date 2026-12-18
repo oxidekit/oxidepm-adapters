@@ -21,7 +21,9 @@ use oxidepm_adapter_proto::messages::{
     OutputStream, PlanParams, PlanResult, PrepareParams, PrepareResult, ProviderSecretParams,
     ProviderSecretResult, MAX_END_USER_CHARS,
 };
-use oxidepm_adapter_proto::{AsyncFrameReader, ErrorObject, Frame, FrameError, Params, Read};
+use oxidepm_adapter_proto::{
+    codes, AsyncFrameReader, ErrorObject, Frame, FrameError, Params, Read,
+};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::AbortHandle;
@@ -132,13 +134,76 @@ pub async fn run_runtime<R: RuntimeProvider>(name: &str, version: &str, provider
 const OUTPUT_QUEUE: usize = 64;
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
 
+struct OutboundFrame {
+    bytes: Vec<u8>,
+    sensitive: bool,
+}
+
+impl OutboundFrame {
+    fn plain(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            sensitive: false,
+        }
+    }
+
+    fn sensitive(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            sensitive: true,
+        }
+    }
+
+    fn zeroize_if_sensitive(&mut self) {
+        if self.sensitive {
+            wipe_vec(&mut self.bytes);
+            self.sensitive = false;
+        }
+    }
+}
+
+impl Drop for OutboundFrame {
+    fn drop(&mut self) {
+        self.zeroize_if_sensitive();
+    }
+}
+
+fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, uniquely borrowed pointer to a `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+fn wipe_vec(bytes: &mut Vec<u8>) {
+    wipe_bytes(bytes.as_mut_slice());
+    bytes.clear();
+}
+
+fn wipe_string(text: &mut String) {
+    // SAFETY: writing all zero bytes produces valid UTF-8 (NUL bytes), and `clear` resets length.
+    unsafe { wipe_bytes(text.as_bytes_mut()) };
+    text.clear();
+}
+
+fn wipe_frame_strings(frame: &mut Frame) {
+    if let Frame::Response { result, .. } = frame {
+        for value in result.values_mut() {
+            if let serde_json::Value::String(text) = value {
+                wipe_string(text);
+            }
+        }
+    }
+}
+
 struct Outbox {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<OutboundFrame>,
     invalid_frame: Notify,
 }
 
 impl Outbox {
-    fn channel() -> (Arc<Self>, mpsc::Receiver<Vec<u8>>) {
+    fn channel() -> (Arc<Self>, mpsc::Receiver<OutboundFrame>) {
         let (tx, rx) = mpsc::channel(OUTPUT_QUEUE);
         (
             Arc::new(Self {
@@ -149,14 +214,57 @@ impl Outbox {
         )
     }
 
-    /// Wait for room for protocol replies and host requests. If a frame cannot be encoded,
+    /// Wait for room for protocol replies. If a reply frame cannot be encoded,
     /// end the session so a missing reply cannot look like success.
     async fn send(&self, frame: Frame) -> Result<(), HostError> {
         let Ok(bytes) = frame.encode_limited(Limits::PROTOCOL_1.max_line) else {
             self.invalid_frame.notify_one();
             return Err(HostError::Gone);
         };
-        self.tx.send(bytes).await.map_err(|_| HostError::Gone)
+        self.tx
+            .send(OutboundFrame::plain(bytes))
+            .await
+            .map_err(|_| HostError::Gone)
+    }
+
+    /// Like [`Outbox::send`], but zeroes the encoded bytes after the writer flushes them
+    /// (and zeroes string fields in the temporary frame immediately after encoding).
+    async fn send_sensitive(&self, mut frame: Frame) -> Result<(), HostError> {
+        let encoded = frame.encode_limited(Limits::PROTOCOL_1.max_line);
+        wipe_frame_strings(&mut frame);
+        let Ok(bytes) = encoded else {
+            self.invalid_frame.notify_one();
+            return Err(HostError::Gone);
+        };
+        self.tx
+            .send(OutboundFrame::sensitive(bytes))
+            .await
+            .map_err(|_| HostError::Gone)
+    }
+
+    /// Wait for room for outbound host requests. Encoding/size failures are returned to the
+    /// caller as a typed [`HostError::Refused`] error without tearing down the adapter session.
+    async fn send_host_request(&self, frame: Frame) -> Result<(), HostError> {
+        let bytes = match frame.encode_limited(Limits::PROTOCOL_1.max_line) {
+            Ok(bytes) => bytes,
+            Err(err @ FrameError::TooLarge { .. }) => {
+                return Err(HostError::Refused(ErrorObject::with_name(
+                    codes::rpc::INVALID_REQUEST,
+                    codes::E_REQUEST_TOO_LARGE,
+                    err.to_string(),
+                )));
+            }
+            Err(err) => {
+                return Err(HostError::Refused(ErrorObject::new(
+                    codes::rpc::INVALID_REQUEST,
+                    err.to_string(),
+                )));
+            }
+        };
+        self.tx
+            .send(OutboundFrame::plain(bytes))
+            .await
+            .map_err(|_| HostError::Gone)
     }
 }
 
@@ -188,7 +296,7 @@ impl Output {
             },
         )
         .and_then(|frame| frame.encode_limited(Limits::PROTOCOL_1.max_line));
-        if !bytes.is_ok_and(|bytes| self.frames.tx.try_send(bytes).is_ok()) {
+        if !bytes.is_ok_and(|bytes| self.frames.tx.try_send(OutboundFrame::plain(bytes)).is_ok()) {
             self.dropped.store(true, Ordering::Relaxed);
         }
     }
@@ -298,9 +406,22 @@ pub struct RequestOptions {
     pub end_user: Option<String>,
 }
 
+fn is_unsafe_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn clean_text(text: &str, max_chars: usize) -> String {
     text.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_unsafe_format_char(*c))
         .take(max_chars)
         .collect()
 }
@@ -367,9 +488,14 @@ impl Host {
             pending: &self.pending,
             id,
         };
-        let frame = make_frame(id).map_err(|_| HostError::Gone)?;
+        let frame = make_frame(id).map_err(|err| {
+            HostError::Refused(ErrorObject::new(
+                codes::rpc::INVALID_REQUEST,
+                err.to_string(),
+            ))
+        })?;
         let frames = self.frames.upgrade().ok_or(HostError::Gone)?;
-        frames.send(frame).await?;
+        frames.send_host_request(frame).await?;
         match answer.await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(error)) => Err(HostError::Refused(error)),
@@ -478,15 +604,17 @@ where
     let (frames, mut queue) = Outbox::channel();
     let mut writer = tokio::spawn(async move {
         let mut output = output;
-        while let Some(bytes) = queue.recv().await {
+        while let Some(mut msg) = queue.recv().await {
             let write = async {
-                output.write_all(&bytes).await?;
+                output.write_all(&msg.bytes).await?;
                 output.flush().await
             };
-            if !matches!(
+            let ok = matches!(
                 tokio::time::timeout(OUTPUT_TIMEOUT, write).await,
                 Ok(Ok(()))
-            ) {
+            );
+            msg.zeroize_if_sensitive();
+            if !ok {
                 break;
             }
         }
@@ -654,10 +782,12 @@ where
                         }
                         method::PROVIDER_SECRET => {
                             match oxidepm_adapter_proto::from_params::<ProviderSecretParams>(&params) {
-                                Ok(p) => service.provider_secret(p).await.and_then(|r| {
-                                    Frame::response(id, &r).map_err(|_| {
+                                Ok(p) => service.provider_secret(p).await.and_then(|mut r| {
+                                    let encoded = Frame::response(id, &r).map_err(|_| {
                                         ErrorObject::new(-32603, "could not encode secret reply")
-                                    })
+                                    });
+                                    wipe_string(&mut r.value);
+                                    encoded
                                 }),
                                 Err(e) => Err(ErrorObject::new(-32602, e.to_string())),
                             }
@@ -669,7 +799,12 @@ where
                             }
                         }
                     };
-                    let _ = frames.send(reply.unwrap_or_else(|error| Frame::error(id, error))).await;
+                    let frame = reply.unwrap_or_else(|error| Frame::error(id, error));
+                    let _ = if m == method::PROVIDER_SECRET {
+                        frames.send_sensitive(frame).await
+                    } else {
+                        frames.send(frame).await
+                    };
                 });
                 active.insert(id, task);
             }
@@ -726,7 +861,12 @@ mod tests {
     use serde_json::json;
     use tokio::io::AsyncBufReadExt;
 
-    fn host() -> (Host, Arc<Pending>, Arc<Outbox>, mpsc::Receiver<Vec<u8>>) {
+    fn host() -> (
+        Host,
+        Arc<Pending>,
+        Arc<Outbox>,
+        mpsc::Receiver<OutboundFrame>,
+    ) {
         let (tx, rx) = Outbox::channel();
         let pending = Arc::new(Pending::open());
         (
@@ -740,8 +880,8 @@ mod tests {
         )
     }
 
-    async fn next_frame(rx: &mut mpsc::Receiver<Vec<u8>>) -> Frame {
-        oxidepm_adapter_proto::parse_frame(&rx.recv().await.unwrap()).unwrap()
+    async fn next_frame(rx: &mut mpsc::Receiver<OutboundFrame>) -> Frame {
+        oxidepm_adapter_proto::parse_frame(&rx.recv().await.unwrap().bytes).unwrap()
     }
 
     async fn protocol_exchange<T>(exchange: impl std::future::Future<Output = T>) -> T {
@@ -757,7 +897,7 @@ mod tests {
         let expected = Frame::request(1, "host.request", &json!({"request": {"type": "status"}}))
             .unwrap()
             .encode();
-        assert_eq!(rx.recv().await.unwrap(), expected);
+        assert_eq!(rx.recv().await.unwrap().bytes, expected);
         pending.complete(
             1,
             Ok(oxidepm_adapter_proto::to_params(&json!({"response": {}})).unwrap()),
@@ -840,6 +980,99 @@ mod tests {
         assert_eq!(next_frame(&mut rx).await, expected);
         pending.complete(1, Ok(Params::new()));
         assert_eq!(call.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn clean_text_strips_bidi_overrides_and_line_separators() {
+        let (host, pending, _tx, mut rx) = host();
+        let dirty = concat!(
+            "a\u{061c}b\u{200e}c\u{200f}d",
+            "\u{202a}e\u{202b}f\u{202c}g\u{202d}h\u{202e}i",
+            "\u{2066}j\u{2067}k\u{2068}l\u{2069}m",
+            "\u{2028}n\u{2029}o"
+        );
+        let call = tokio::spawn(async move { host.audit_note(dirty).await });
+        let expected =
+            Frame::request(1, "host.audit_note", &json!({"text": "abcdefghijklmno"})).unwrap();
+        assert_eq!(next_frame(&mut rx).await, expected);
+        pending.complete(1, Ok(Params::new()));
+        assert_eq!(call.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn oversized_host_request_returns_error_without_closing_session() {
+        use oxidepm_adapter_proto::codes;
+
+        struct OversizedRequester {
+            host: Host,
+        }
+
+        #[async_trait]
+        impl Service for OversizedRequester {
+            async fn event(self: Arc<Self>, _event: EventParams) {}
+            async fn invoke(self: Arc<Self>, _call: InvokeParams, _out: Output) -> InvokeResult {
+                let huge = "x".repeat(Limits::PROTOCOL_1.max_line + 1024);
+                let err = self
+                    .host
+                    .request(json!({ "type": "status", "pad": huge }))
+                    .await
+                    .unwrap_err();
+                let code = match err {
+                    HostError::Refused(e) => e.name().unwrap_or_default().to_string(),
+                    HostError::Gone => "GONE".to_string(),
+                };
+                InvokeResult {
+                    exit_code: 0,
+                    result: Some(json!({ "error": code })),
+                }
+            }
+            async fn shutdown(self: Arc<Self>) {}
+        }
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let (theirs_read, theirs_write) = tokio::io::split(theirs);
+        let task = tokio::spawn(async move {
+            drive(
+                "rt",
+                "0.1.0",
+                move |_, host| OversizedRequester { host },
+                theirs_read,
+                theirs_write,
+            )
+            .await
+        });
+        let mut ours = tokio::io::BufReader::new(ours);
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocols": [1],
+            "host": { "name": "oxidepmd", "version": "0.1.0" },
+            "adapter": { "name": "rt", "version": "0.1.0" },
+            "kind": "tool",
+            "grant": { "level": "read", "scope": "all" },
+            "paths": { "state": "/x" },
+            "limits": { "max_line": 262144, "max_in_flight": 32, "event_queue": 1024 }
+        } });
+        ours.write_all(format!("{init}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut text = String::new();
+        ours.read_line(&mut text).await.unwrap();
+        assert!(text.contains("\"result\""), "{text}");
+
+        let answer = ask(
+            &mut ours,
+            2,
+            method::COMMAND_INVOKE,
+            json!({ "verb": "test", "cwd": "/", "actor": { "class": "human", "label": "cli" } }),
+        )
+        .await;
+        assert_eq!(
+            answer["result"]["result"]["error"],
+            codes::E_REQUEST_TOO_LARGE,
+            "{answer}"
+        );
+        assert_eq!(ask(&mut ours, 3, method::PING, json!({})).await["id"], 3);
+        let _ = ask(&mut ours, 4, method::SHUTDOWN, json!({})).await;
+        assert!(matches!(task.await.unwrap(), Exit::Clean));
     }
 
     #[tokio::test]
@@ -1469,6 +1702,34 @@ mod tests {
 
         let _ = ask(&mut ours, 6, "shutdown", json!({})).await;
         assert!(matches!(task.await.unwrap(), Exit::Clean));
+    }
+
+    #[tokio::test]
+    async fn sensitive_outbound_frame_is_zeroized_after_flush() {
+        let (tx, mut rx) = Outbox::channel();
+        let frame = Frame::response(
+            9,
+            &ProviderSecretResult {
+                value: "top-secret-token-value".into(),
+            },
+        )
+        .unwrap();
+        tx.send_sensitive(frame).await.unwrap();
+        let mut msg = rx.recv().await.unwrap();
+        assert!(msg.sensitive);
+        assert!(msg
+            .bytes
+            .windows(b"top-secret-token-value".len())
+            .any(|w| w == b"top-secret-token-value"));
+        let ptr = msg.bytes.as_ptr();
+        let len = msg.bytes.len();
+        msg.zeroize_if_sensitive();
+        assert!(!msg.sensitive);
+        assert!(msg.bytes.is_empty());
+        // SAFETY: `msg.bytes` was cleared without reallocating; the first `len` bytes of its
+        // backing allocation were just written with zeros before `clear()`.
+        let wiped = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert!(wiped.iter().all(|&b| b == 0));
     }
 
     #[tokio::test]
