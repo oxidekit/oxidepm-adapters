@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::{scrub::digest_hex, state::StateDir};
 use serde_json::{json, Value};
 
@@ -22,12 +22,12 @@ impl Generated {
     pub(crate) fn new(
         config: &Config,
         rules: &Rules,
-        now: DateTime<Utc>,
+        now: Timestamp,
         strict: bool,
     ) -> Result<Self, Fault> {
         let active: Vec<_> = rules.0.values().filter(|rule| rule.expires > now).collect();
         for rule in &active {
-            if rule.expires - now > TimeDelta::days(30) {
+            if rule.expires - now > SignedDuration::from_hours(30 * 24) {
                 return Err(STATE);
             }
             if rule.grantee != config.grantee
@@ -124,7 +124,7 @@ impl Generated {
         let digest = &self.digest;
         let expiry = self.rule_expiries.values().min().map_or_else(
             || "None (the file has no active rules).".into(),
-            DateTime::to_rfc3339,
+            |ts| ts.rfc3339_plus00(),
         );
         Ok(format!(
             "sudo visudo -cf {file} &&\n\
@@ -149,8 +149,8 @@ mod tests {
     use super::*;
     use crate::rule::{Entry, Rule};
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
     #[test]

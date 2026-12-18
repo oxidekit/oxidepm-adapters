@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::scrub::{clean_line, digest_hex};
 use oxidepm_adapter_kit::state::StateDir;
 use oxidepm_core::approval::valid_id;
@@ -157,7 +157,7 @@ pub(crate) struct Rule {
     pub command: Entry,
     pub tag: String,
     pub reason: String,
-    pub expires: DateTime<Utc>,
+    pub expires: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,7 +165,7 @@ pub(crate) struct Rule {
 }
 
 impl Rule {
-    pub(crate) fn metadata(&self, now: DateTime<Utc>) -> Value {
+    pub(crate) fn metadata(&self, now: Timestamp) -> Value {
         json!({
             "id": self.command.id,
             "tag": clean_line(&self.tag, 64),
@@ -258,7 +258,7 @@ pub(crate) fn render(rules: &[&Rule]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
+    use oxidepm_time::SignedDuration;
 
     use super::*;
 
@@ -275,7 +275,7 @@ mod tests {
             },
             tag: "ops".into(),
             reason: "Read report status".into(),
-            expires: Utc::now() + TimeDelta::hours(24),
+            expires: Timestamp::now() + SignedDuration::from_hours(24),
             proposal,
             approval_id,
         }

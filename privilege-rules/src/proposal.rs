@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::{
     scrub::{clean_line, digest_hex},
     state::StateDir,
@@ -137,7 +137,7 @@ pub(crate) fn adopt(
     rules: &mut Rules,
     name: &str,
     tag: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(Value, String), Fault> {
     let name = name.strip_suffix(".json").unwrap_or(name);
     let id = id(name).ok_or(INVALID)?;
@@ -168,7 +168,7 @@ pub(crate) fn adopt(
         command,
         tag: tag.into(),
         reason: proposal.reason,
-        expires: now + TimeDelta::hours(i64::from(proposal.ttl_hours)),
+        expires: now + SignedDuration::from_hours(i64::from(proposal.ttl_hours)),
         proposal: Some(name.into()),
         approval_id: None,
     };

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, path::Path};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::{
     scrub::{clean_line, digest_hex},
     state::StateDir,
@@ -13,7 +13,7 @@ use crate::{is_missing, shape, Fault, MAX_STATE_BYTES, STATE};
 
 const FILE: &str = "receipt.json";
 
-pub(crate) type RuleExpiries = BTreeMap<String, DateTime<Utc>>;
+pub(crate) type RuleExpiries = BTreeMap<String, Timestamp>;
 
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Receipt {
@@ -32,14 +32,14 @@ pub(crate) struct Snapshot {
 pub(crate) struct Checked {
     #[serde(flatten)]
     pub snapshot: Snapshot,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Attestation {
     pub digest: String,
     pub compared_to: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub note: String,
     pub rule_expiries: RuleExpiries,
 }
@@ -90,7 +90,7 @@ pub(crate) fn attest(
     state_path: &Path,
     digest: &str,
     note: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Value, Fault> {
     if !is_sha256_hex(digest) {
         return Err((
@@ -158,12 +158,12 @@ mod tests {
         ));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn parts(time: DateTime<Utc>) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+    fn parts(time: Timestamp) -> (i64, u32) {
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     #[test]

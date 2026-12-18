@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::{scrub::digest_hex, state::StateDir};
 use oxidepm_adapter_privilege_rules::DraftService;
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
@@ -13,7 +13,7 @@ const STORE: &str = "rules.json";
 const DRAFT: &str = "generated/50-oxidepm-operator";
 const EXPIRY: &str = "2030-01-02T00:00:00Z";
 
-fn now() -> DateTime<Utc> {
+fn now() -> Timestamp {
     "2030-01-01T00:00:00Z".parse().unwrap()
 }
 
@@ -57,14 +57,14 @@ fn call(args: &[&str], class: &str, dry_run: bool) -> InvokeParams {
     }
 }
 
-fn handle(service: &DraftService, call: &InvokeParams, time: DateTime<Utc>) -> InvokeResult {
+fn handle(service: &DraftService, call: &InvokeParams, time: Timestamp) -> InvokeResult {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
         .block_on(service.handle(call, time))
 }
 
-fn run(service: &DraftService, args: &[&str], time: DateTime<Utc>) -> InvokeResult {
+fn run(service: &DraftService, args: &[&str], time: Timestamp) -> InvokeResult {
     handle(service, &call(args, "human", false), time)
 }
 
@@ -126,7 +126,7 @@ fn exact_entries_render_a_sorted_unvalidated_golden_draft() {
     );
     assert_eq!(
         first,
-        success(run(&service, &["generate"], now() + TimeDelta::seconds(1)))
+        success(run(&service, &["generate"], now() + SignedDuration::from_secs(1)))
     );
     assert_eq!(bytes, fs::read(state.join(DRAFT)).unwrap());
 

@@ -2,7 +2,7 @@ mod support;
 
 use std::path::Path;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::state::StateDir;
 use oxidepm_adapter_privilege_rules::DraftService;
 use oxidepm_adapter_proto::{
@@ -19,7 +19,7 @@ const WARNING: &str =
 const NOT_VISIBLE: &str =
     "installed file contents are not readable by this adapter; the audit relies on your attestation";
 
-fn start() -> DateTime<Utc> {
+fn start() -> Timestamp {
     "2030-01-01T00:00:00Z".parse().unwrap()
 }
 
@@ -45,7 +45,7 @@ fn setup() -> (tempfile::TempDir, DraftService) {
 
 async fn invoke(
     service: &DraftService,
-    now: DateTime<Utc>,
+    now: Timestamp,
     argv: &[&str],
     class: &str,
     dry_run: bool,
@@ -69,13 +69,13 @@ async fn invoke(
     (result.exit_code, result.result.unwrap())
 }
 
-async fn run(service: &DraftService, now: DateTime<Utc>, argv: &[&str]) -> Value {
+async fn run(service: &DraftService, now: Timestamp, argv: &[&str]) -> Value {
     let (code, value) = invoke(service, now, argv, "human", false).await;
     assert_eq!(code, 0, "{value}");
     value
 }
 
-async fn add(service: &DraftService, now: DateTime<Utc>, id: &str, lifetime: TimeDelta) {
+async fn add(service: &DraftService, now: Timestamp, id: &str, lifetime: SignedDuration) {
     run(
         service,
         now,
@@ -87,13 +87,13 @@ async fn add(service: &DraftService, now: DateTime<Utc>, id: &str, lifetime: Tim
             "--reason",
             "Example rule",
             "--expires",
-            &(now + lifetime).to_rfc3339(),
+            &(now + lifetime).rfc3339_plus00(),
         ],
     )
     .await;
 }
 
-async fn generate(service: &DraftService, now: DateTime<Utc>) -> String {
+async fn generate(service: &DraftService, now: Timestamp) -> String {
     run(service, now, &["generate"]).await["sha256"]
         .as_str()
         .unwrap()
@@ -131,7 +131,7 @@ async fn attest_with_matching_digest_clears_drift() {
     let before = run(&service, now, &["audit", "--json"]).await;
     assert!(item(&before, "drift").is_some());
 
-    let later = now + TimeDelta::minutes(10);
+    let later = now + SignedDuration::from_mins(10);
     let note = format!("\x1b\n\u{202e}{}", "x".repeat(110));
     run(&service, later, &["attest", &digest, "--note", &note]).await;
     let after = run(&service, later, &["audit", "--json"]).await;
@@ -152,8 +152,8 @@ async fn changed_rules_after_attestation_show_drift() {
     let digest = generate(&service, now).await;
     run(&service, now, &["attest", &digest]).await;
     assert!(item(&run(&service, now, &["audit"]).await, "drift").is_none());
-    let later = now + TimeDelta::hours(1);
-    add(&service, later, "REPORT", TimeDelta::days(8)).await;
+    let later = now + SignedDuration::from_hours(1);
+    add(&service, later, "REPORT", SignedDuration::from_hours(8 * 24)).await;
     let report = run(&service, later, &["audit", "--json"]).await;
     assert_eq!(changes(&report), [("new", "drift")]);
     assert_eq!(item(&report, "drift").unwrap()["age_seconds"], 0);
@@ -165,13 +165,13 @@ async fn stale_attestation_is_flagged() {
     let now = start();
     let digest = generate(&service, now).await;
     run(&service, now, &["attest", &digest]).await;
-    let boundary = now + TimeDelta::days(14);
+    let boundary = now + SignedDuration::from_hours(14 * 24);
     assert!(item(
         &run(&service, boundary, &["audit"]).await,
         "attestation_stale"
     )
     .is_none());
-    let later = boundary + TimeDelta::minutes(10);
+    let later = boundary + SignedDuration::from_mins(10);
     assert!(item(&run(&service, later, &["audit"]).await, "attestation_stale").is_some());
 }
 
@@ -179,18 +179,18 @@ async fn stale_attestation_is_flagged() {
 async fn expired_rule_in_the_installed_copy_is_flagged() {
     let (_dir, service) = setup();
     let now = start();
-    add(&service, now, "REPORT", TimeDelta::hours(1)).await;
+    add(&service, now, "REPORT", SignedDuration::from_hours(1)).await;
     let old = generate(&service, now).await;
     run(&service, now, &["attest", &old]).await;
 
-    let later = now + TimeDelta::hours(2);
+    let later = now + SignedDuration::from_hours(2);
     let replacement = generate(&service, later).await;
     assert_ne!(old, replacement);
     let report = run(&service, later, &["audit", "--json"]).await;
     let expired = item(&report, "rule_expired_still_installed").unwrap();
     assert_eq!(expired["rules"], json!(["REPORT"]));
     run(&service, later, &["attest", &replacement]).await;
-    let report = run(&service, later + TimeDelta::minutes(10), &["audit"]).await;
+    let report = run(&service, later + SignedDuration::from_mins(10), &["audit"]).await;
     assert!(item(&report, "rule_expired_still_installed").is_none());
     assert!(changes(&report).contains(&("resolved", "rule_expired_still_installed")));
 }
@@ -199,11 +199,11 @@ async fn expired_rule_in_the_installed_copy_is_flagged() {
 async fn expiring_soon_is_flagged_once() {
     let (dir, service) = setup();
     let now = start();
-    add(&service, now, "REPORT", TimeDelta::days(3)).await;
+    add(&service, now, "REPORT", SignedDuration::from_hours(3 * 24)).await;
     let first = run(&service, now, &["audit", "--json"]).await;
     assert_eq!(changes(&first), [("new", "expiring_soon")]);
     let restarted = DraftService::new(dir.path().into());
-    let later = now + TimeDelta::minutes(10);
+    let later = now + SignedDuration::from_mins(10);
     let second = run(&restarted, later, &["audit", "--json"]).await;
     assert!(changes(&second).is_empty());
     assert_eq!(item(&second, "expiring_soon").unwrap()["age_seconds"], 600);
@@ -217,19 +217,19 @@ async fn items_do_not_repeat_and_resolve() {
     run(&service, now, &["attest", WRONG_DIGEST]).await;
     let first = run(&service, now, &["audit", "--json"]).await;
     assert_eq!(changes(&first), [("new", "drift")]);
-    let five = now + TimeDelta::minutes(5);
+    let five = now + SignedDuration::from_mins(5);
     let limited = run(&service, five, &["audit"]).await;
     assert_eq!(limited["rate_limited"], true);
     assert!(changes(&limited).is_empty());
-    let ten = now + TimeDelta::minutes(10);
+    let ten = now + SignedDuration::from_mins(10);
     assert!(changes(&run(&service, ten, &["audit"]).await).is_empty());
     run(&service, ten, &["attest", &digest]).await;
-    let twenty = now + TimeDelta::minutes(20);
+    let twenty = now + SignedDuration::from_mins(20);
     assert_eq!(
         changes(&run(&service, twenty, &["audit"]).await),
         [("resolved", "drift")]
     );
-    assert!(changes(&run(&service, twenty + TimeDelta::minutes(10), &["audit"]).await).is_empty());
+    assert!(changes(&run(&service, twenty + SignedDuration::from_mins(10), &["audit"]).await).is_empty());
 }
 
 #[tokio::test]
@@ -260,13 +260,13 @@ async fn bad_hex_is_refused() {
 async fn growing_sets_of_expiring_rules_worsen_once() {
     let (_dir, service) = setup();
     let now = start();
-    add(&service, now, "REPORT", TimeDelta::days(2)).await;
+    add(&service, now, "REPORT", SignedDuration::from_hours(2 * 24)).await;
     assert_eq!(
         changes(&run(&service, now, &["audit"]).await),
         [("new", "expiring_soon")]
     );
-    let later = now + TimeDelta::minutes(10);
-    add(&service, later, "OTHER", TimeDelta::days(2)).await;
+    let later = now + SignedDuration::from_mins(10);
+    add(&service, later, "OTHER", SignedDuration::from_hours(2 * 24)).await;
     assert_eq!(
         changes(&run(&service, later, &["audit"]).await),
         [("worsening", "expiring_soon")]
@@ -332,7 +332,7 @@ async fn scheduled_audits_record_changes_for_status() {
     assert_eq!(changes(&first), [("new", "never_attested")]);
 
     run(&service, now, &["attest", &digest]).await;
-    let later = now + TimeDelta::minutes(10);
+    let later = now + SignedDuration::from_mins(10);
     service.audit_tick(later).await;
     let second = run(&service, later, &["status"]).await;
     assert_eq!(changes(&second), [("resolved", "never_attested")]);

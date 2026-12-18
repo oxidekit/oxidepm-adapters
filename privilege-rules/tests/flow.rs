@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use chrono::{TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::{scrub::digest_hex, state::StateDir};
 use serde_json::{json, Value};
 
@@ -61,7 +61,7 @@ impl Fixture {
             }}),
         );
         assert_eq!(fixture.receive()["result"]["protocol"], 1);
-        let expires = (Utc::now() + TimeDelta::hours(1)).to_rfc3339();
+        let expires = (Timestamp::now() + SignedDuration::from_hours(1)).rfc3339_plus00();
         fixture.ok(&[
             "add",
             "REPORT",
@@ -94,12 +94,12 @@ impl Fixture {
         self.requests.push(request.clone());
         match request["type"].as_str().unwrap() {
             "approval.request" => {
-                let now = Utc::now();
+                let now = Timestamp::now();
                 self.approval = json!({
                     "id":APPROVAL_ID,"requester":"adapter:privilege-rules","requester_via":"adapter",
                     "kind":request["kind"],"subject":request["subject"],"purpose":request["purpose"],
                     "subject_sha256":request["subject_sha256"],"state":"pending",
-                    "created_at":now,"expires_at":now + TimeDelta::minutes(10)
+                    "created_at":now,"expires_at":now + SignedDuration::from_mins(10)
                 });
             }
             "approval.show" => {}
@@ -292,7 +292,7 @@ fn expired_approval_is_refused() {
     fixture.approval["state"] = json!("expired");
     fixture.refuses(&["check", APPROVAL_ID], "approval_required");
     fixture.approval["state"] = json!("approved");
-    fixture.approval["expires_at"] = json!(Utc::now() - TimeDelta::seconds(1));
+    fixture.approval["expires_at"] = json!(Timestamp::now() - SignedDuration::from_secs(1));
     fixture.refuses(&["check", APPROVAL_ID], "approval_required");
     assert_eq!(fixture.receipt(), before);
 }

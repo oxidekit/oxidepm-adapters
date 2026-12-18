@@ -2,7 +2,7 @@ mod support;
 
 use std::process::{Command, Stdio};
 
-use chrono::{TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::state::StateDir;
 use oxidepm_runtime_testkit::core_bins;
 use serde_json::json;
@@ -16,7 +16,7 @@ fn drafts_are_generated_only_by_a_consented_human_in_the_private_state_directory
     state.write_private("commands.json", br#"{
         "grantee":"operator","commands":[{"id":"SAMPLE","program":"/opt/fixture/sample","args":[],"run_as":"root"}]
     }"#).unwrap();
-    let expiry = (Utc::now() + TimeDelta::hours(2)).to_rfc3339();
+    let expiry = (Timestamp::now() + SignedDuration::from_hours(2)).rfc3339_plus00();
     let added = successful(env.cli_raw(&[
         "--json",
         NAME,

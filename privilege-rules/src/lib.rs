@@ -15,7 +15,7 @@ use std::io;
 use std::path::{self, PathBuf};
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use generated::Generated;
 use oxidepm_adapter_kit::actor::{require_human, require_live};
 use oxidepm_adapter_kit::scrub::clean_line;
@@ -194,14 +194,14 @@ impl DraftService {
         self.audit_settings.ok().map(audit::Settings::interval)
     }
 
-    pub async fn audit_tick(&self, now: DateTime<Utc>) {
+    pub async fn audit_tick(&self, now: Timestamp) {
         let _lock = self.lock.lock().await;
         if let (Ok(state), Ok(settings)) = (&self.state, self.audit_settings) {
             let _ = audit::run(state, settings, now);
         }
     }
 
-    pub async fn handle(&self, call: &InvokeParams, now: DateTime<Utc>) -> InvokeResult {
+    pub async fn handle(&self, call: &InvokeParams, now: Timestamp) -> InvokeResult {
         match self.handle_result(call, now).await {
             Ok(value) => InvokeResult {
                 exit_code: 0,
@@ -214,7 +214,7 @@ impl DraftService {
         }
     }
 
-    async fn handle_result(&self, call: &InvokeParams, now: DateTime<Utc>) -> Result<Value, Fault> {
+    async fn handle_result(&self, call: &InvokeParams, now: Timestamp) -> Result<Value, Fault> {
         require_human(&call.actor)
             .map_err(|_| ("human_required", "Only a human actor may run this command."))?;
         if call.verb != "privilege-rules" {
@@ -451,7 +451,7 @@ mod tests {
     async fn draft_service_refuses_ai_actor_for_inbox_and_accept() {
         let temp = tempfile::tempdir().unwrap();
         let service = DraftService::new(temp.path().into());
-        let now: DateTime<Utc> = "2030-01-01T00:00:00Z".parse().unwrap();
+        let now: Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
         let id = "apr_0123456789abcdef0123456789abcdef";
         for argv in [
             vec!["inbox"],
@@ -488,12 +488,12 @@ mod tests {
         ));
     }
 
-    fn try_at(secs: i64, nanos: u32) -> Option<DateTime<Utc>> {
-        DateTime::from_timestamp(secs, nanos)
+    fn try_at(secs: i64, nanos: u32) -> Option<Timestamp> {
+        Timestamp::from_unix(secs, nanos)
     }
 
-    fn parts(time: DateTime<Utc>) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+    fn parts(time: Timestamp) -> (i64, u32) {
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     #[test]
@@ -535,11 +535,9 @@ mod tests {
     }
 }
 
-fn parse_rule_expiry(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, Fault> {
-    let expires = DateTime::parse_from_rfc3339(raw)
-        .map_err(|_| EXPIRY)?
-        .with_timezone(&Utc);
-    if expires <= now || expires - now > TimeDelta::days(30) {
+fn parse_rule_expiry(raw: &str, now: Timestamp) -> Result<Timestamp, Fault> {
+    let expires = Timestamp::parse_rfc3339(raw).map_err(|_| EXPIRY)?;
+    if expires <= now || expires - now > SignedDuration::from_hours(30 * 24) {
         return Err(EXPIRY);
     }
     Ok(expires)

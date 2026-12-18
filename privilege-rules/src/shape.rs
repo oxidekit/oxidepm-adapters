@@ -22,7 +22,7 @@ pub(crate) fn render(grantee: &str, rules: &[&Rule]) -> Result<String, Fault> {
             draft,
             "# Rule {} expires {}",
             rule.command.id,
-            rule.expires.to_rfc3339()
+            rule.expires.rfc3339_plus00()
         )
         .expect("write to string");
         writeln!(

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::scrub::clean_line;
 use oxidepm_adapter_kit::state::StateDir;
 use oxidepm_adapter_sdk::Host;
@@ -136,7 +136,7 @@ pub(crate) async fn show(
     host: &Host,
     state: &StateDir,
     id: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Value, Fault> {
     if !valid_id(id) {
         return Err(INVALID_APPROVAL);
@@ -174,7 +174,7 @@ pub(crate) async fn accept(
     state: &StateDir,
     id: &str,
     tag: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Value, Fault> {
     if !valid_id(id) {
         return Err(INVALID_APPROVAL);
@@ -185,7 +185,7 @@ pub(crate) async fn accept(
     let approval = fetch_approval(host, id).await?;
     if !is_agent_proposal(&approval)
         || approval.state != ApprovalState::Approved
-        || approval.expires_at <= now
+        || approval.expires_at <= now.into()
     {
         return Err(APPROVAL_REQUIRED);
     }
@@ -224,7 +224,7 @@ fn evaluate_proposal(
     approval_id: &str,
     proposal: &AgentProposal,
     tag: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(Rules, Rule), Fault> {
     if !(1..=MAX_TTL_HOURS).contains(&proposal.ttl_hours) {
         return Err(INVALID_TTL);
@@ -247,7 +247,7 @@ fn evaluate_proposal(
         command,
         tag: tag.into(),
         reason: proposal.reason.clone(),
-        expires: now + TimeDelta::hours(i64::from(proposal.ttl_hours)),
+        expires: now + SignedDuration::from_hours(i64::from(proposal.ttl_hours)),
         proposal: None,
         approval_id: Some(approval_id.into()),
     };
@@ -328,7 +328,6 @@ fn same_binding(first: &Approval, second: &Approval) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use oxidepm_core::approval::{payload_digest, Approval, ApprovalState};
     use serde_json::json;
 
@@ -348,7 +347,7 @@ mod tests {
     }
 
     fn sample_approval(payload: Option<String>) -> Approval {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let digest = payload.as_deref().map(payload_digest);
         Approval {
             id: SAMPLE_ID.into(),
@@ -359,10 +358,10 @@ mod tests {
             subject_sha256: digest,
             purpose: "Request fixed report command".into(),
             state: ApprovalState::Approved,
-            created_at: now,
-            expires_at: now + TimeDelta::minutes(10),
+            created_at: now.into(),
+            expires_at: (now + SignedDuration::from_mins(10)).into(),
             decider: Some("human:cli".into()),
-            decided_at: Some(now),
+            decided_at: Some(now.into()),
             decision_note: None,
             consumed_at: None,
             handler: Some(HANDLER.into()),

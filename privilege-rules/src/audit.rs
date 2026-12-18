@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt::Write, time::Duration};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::state::StateDir;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -86,17 +86,17 @@ impl Kind {
 
 #[derive(Deserialize, Serialize)]
 struct Item {
-    first_seen: DateTime<Utc>,
+    first_seen: Timestamp,
     rules: Vec<String>,
 }
 
 impl Item {
-    fn details(&self, kind: Kind, now: DateTime<Utc>) -> Value {
+    fn details(&self, kind: Kind, now: Timestamp) -> Value {
         json!({
             "kind": kind,
             "message": kind.message(),
             "first_seen": self.first_seen,
-            "age_seconds": (now - self.first_seen).num_seconds().max(0),
+            "age_seconds": (now - self.first_seen).as_secs().max(0),
             "rules": self.rules,
         })
     }
@@ -104,7 +104,7 @@ impl Item {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Audit {
-    last_audit: Option<DateTime<Utc>>,
+    last_audit: Option<Timestamp>,
     items: BTreeMap<Kind, Item>,
     #[serde(default)]
     last_changes: Vec<Value>,
@@ -126,7 +126,7 @@ impl Audit {
 
     fn update(
         &mut self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         mut observations: BTreeMap<Kind, Vec<String>>,
     ) -> Vec<Value> {
         let mut changes = Vec::new();
@@ -158,7 +158,7 @@ impl Audit {
 
     fn report(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         receipt: &Receipt,
         changes: Vec<Value>,
         limited: bool,
@@ -176,14 +176,14 @@ impl Audit {
     }
 }
 
-fn change(transition: &str, kind: Kind, item: &Item, now: DateTime<Utc>) -> Value {
+fn change(transition: &str, kind: Kind, item: &Item, now: Timestamp) -> Value {
     let mut value = item.details(kind, now);
     value["transition"] = json!(transition);
     value
 }
 
 fn observe(
-    now: DateTime<Utc>,
+    now: Timestamp,
     settings: Settings,
     receipt: &Receipt,
     current: Option<&Generated>,
@@ -192,7 +192,7 @@ fn observe(
     // A configured rule can be due soon even when there has been no installation.
     let mut expiry = current.map_or_else(BTreeMap::new, |file| file.rule_expiries.clone());
     if let Some(attestation) = &receipt.attestation {
-        if now - attestation.at > TimeDelta::days(i64::from(settings.attest_max_age_days)) {
+        if now - attestation.at > SignedDuration::from_hours(i64::from(settings.attest_max_age_days) * 24) {
             items.insert(Kind::AttestationStale, Vec::new());
         }
         if receipt
@@ -219,7 +219,7 @@ fn observe(
     } else if receipt.checked.is_some() {
         items.insert(Kind::NeverAttested, Vec::new());
     }
-    let horizon = TimeDelta::days(i64::from(settings.expiring_soon_days));
+    let horizon = SignedDuration::from_hours(i64::from(settings.expiring_soon_days) * 24);
     let soon: Vec<_> = expiry
         .into_iter()
         .filter_map(|(id, at)| (at - now <= horizon).then_some(id))
@@ -233,11 +233,11 @@ fn observe(
 pub(crate) fn run(
     state: &StateDir,
     settings: Settings,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Value, Fault> {
     let mut audit = Audit::load(state)?;
     let receipt = Receipt::load(state)?;
-    let interval = TimeDelta::minutes(i64::from(MIN_INTERVAL_MINUTES));
+    let interval = SignedDuration::from_mins(i64::from(MIN_INTERVAL_MINUTES));
     if audit
         .last_audit
         .is_some_and(|last| now >= last && now - last < interval)
@@ -262,7 +262,7 @@ pub(crate) fn run(
     Ok(audit.report(now, &receipt, changes, false))
 }
 
-pub(crate) fn status(state: &StateDir, now: DateTime<Utc>) -> Result<Value, Fault> {
+pub(crate) fn status(state: &StateDir, now: Timestamp) -> Result<Value, Fault> {
     let audit = Audit::load(state)?;
     Ok(audit.report(
         now,

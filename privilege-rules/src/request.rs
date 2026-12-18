@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::{
     approval::ApprovalClient, audit::audit_note, scrub::clean_line, state::StateDir,
 };
@@ -87,7 +87,7 @@ pub(crate) async fn check(
     state: &StateDir,
     state_path: &Path,
     id: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Value, Fault> {
     let client = ApprovalClient::new(host, "privilege-rules");
     let mut count = 0;
@@ -100,7 +100,7 @@ pub(crate) async fn check(
             .ok_or(APPROVAL_UNAVAILABLE)?;
         digest = Some(approval_digest.to_owned());
         if approval.kind != KIND
-            || approval.expires_at <= now
+            || approval.expires_at <= now.into()
             || !matches!(
                 approval.state,
                 ApprovalState::Approved | ApprovalState::Pending

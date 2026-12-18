@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::state::StateDir;
 use oxidepm_adapter_privilege_rules::DraftService;
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
@@ -19,7 +19,7 @@ fn setup() -> (tempfile::TempDir, DraftService) {
 }
 
 async fn run(service: &DraftService, args: &[&str], class: &str, dry_run: bool) -> InvokeResult {
-    let now: DateTime<Utc> = "2030-01-01T00:00:00Z".parse().unwrap();
+    let now: Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
     service
         .handle(
             &InvokeParams {

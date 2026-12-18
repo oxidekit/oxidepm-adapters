@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_privilege_rules::DraftService;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{run_with_host, Exit, Output, Service};
@@ -29,7 +29,7 @@ impl Adapter {
                 ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 loop {
                     ticks.tick().await;
-                    service.audit_tick(Utc::now()).await;
+                    service.audit_tick(Timestamp::now()).await;
                 }
             })
         });
@@ -45,7 +45,7 @@ impl Service for Adapter {
     async fn event(self: Arc<Self>, _event: EventParams) {}
 
     async fn invoke(self: Arc<Self>, call: InvokeParams, out: Output) -> InvokeResult {
-        let response = self.service.handle(&call, Utc::now()).await;
+        let response = self.service.handle(&call, Timestamp::now()).await;
         if let Some(value) = &response.result {
             if response.exit_code == 0 {
                 if let Some(text) = value["instructions"]
