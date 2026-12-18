@@ -311,24 +311,36 @@ pub fn signature(secret: &str, timestamp: &str, body: &[u8]) -> String {
     format!("v1={hex}")
 }
 
-async fn send_webhook(
-    http: &reqwest::Client,
-    url: &str,
-    secret: Option<&str>,
+fn build_webhook_payload(
     alert: &Alert,
-) -> Result<(), String> {
-    let now = chrono::Utc::now();
+    secret: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(Vec<u8>, Option<(String, String)>), String> {
     let body = serde_json::to_vec(&webhook_body(
         alert,
         &now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     ))
     .map_err(|_| "the body could not be made".to_string())?;
     let unix = now.timestamp().to_string();
+    let signed = secret.map(|secret| {
+        let sig = signature(secret, &unix, &body);
+        (unix, sig)
+    });
+    Ok((body, signed))
+}
+
+async fn send_webhook(
+    http: &reqwest::Client,
+    url: &str,
+    secret: Option<&str>,
+    alert: &Alert,
+) -> Result<(), String> {
+    let (body, signed) = build_webhook_payload(alert, secret, chrono::Utc::now())?;
     let mut request = http.post(url).header("Content-Type", "application/json");
-    if let Some(secret) = secret {
+    if let Some((unix, sig)) = signed {
         request = request
             .header("X-OxidePM-Timestamp", &unix)
-            .header("X-OxidePM-Signature", signature(secret, &unix, &body));
+            .header("X-OxidePM-Signature", sig);
     }
     let response = request.body(body).send().await.map_err(describe)?;
     let status = response.status();
@@ -440,5 +452,57 @@ mod tests {
                 "version"
             ]
         );
+    }
+
+    fn at(secs: i64, nanos: u32) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    #[test]
+    fn webhook_payload_timestamp_header_and_signature_are_pinned_for_fixed_times() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        let alert = Alert::own("test", "hello");
+        let expected_body = br#"{"event":"test","id":0,"message":"hello","process":"","severity":"info","timestamp":"2026-12-10T12:34:56Z","version":1}"#;
+        let expected_sig = format!(
+            "v1={}",
+            known(
+                "s3cret",
+                &format!("1796906096.{}", std::str::from_utf8(expected_body).unwrap())
+            )
+        );
+
+        for nanos in [0, 120_000_000, 123_400_000, 123_456_780, 123_456_789] {
+            let (body, signed) = build_webhook_payload(&alert, Some("s3cret"), at(BASE, nanos)).unwrap();
+            assert_eq!(body, expected_body, "nanos={nanos}");
+            let (unix, sig) = signed.unwrap();
+            assert_eq!(unix, "1796906096", "nanos={nanos}");
+            assert_eq!(sig, expected_sig, "nanos={nanos}");
+        }
+
+        // Epoch and late-century edge instants
+        let (epoch_body, epoch_signed) =
+            build_webhook_payload(&alert, Some("s3cret"), at(0, 0)).unwrap();
+        assert_eq!(
+            epoch_body,
+            br#"{"event":"test","id":0,"message":"hello","process":"","severity":"info","timestamp":"1970-01-01T00:00:00Z","version":1}"#
+        );
+        let (epoch_unix, epoch_sig) = epoch_signed.unwrap();
+        assert_eq!(epoch_unix, "0");
+        assert_eq!(
+            epoch_sig,
+            format!(
+                "v1={}",
+                known("s3cret", &format!("0.{}", std::str::from_utf8(&epoch_body).unwrap()))
+            )
+        );
+
+        let (late_body, late_signed) =
+            build_webhook_payload(&alert, Some("s3cret"), at(4_102_444_799, 500_000_000)).unwrap();
+        assert_eq!(
+            late_body,
+            br#"{"event":"test","id":0,"message":"hello","process":"","severity":"info","timestamp":"2099-12-31T23:59:59Z","version":1}"#
+        );
+        let (late_unix, _) = late_signed.unwrap();
+        assert_eq!(late_unix, "4102444799");
     }
 }
