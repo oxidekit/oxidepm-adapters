@@ -228,7 +228,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::path(dir.path(), "history.jsonl", "history.pending", "history")
             .with_max_line_bytes(16);
-        let err = journal.stage_and_append(&vec![b'x'; 17]).unwrap_err();
+        let err = journal.stage_and_append(&[b'x'; 17]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!dir.path().join("history.jsonl").exists());
         assert!(!dir.path().join("history.pending").exists());

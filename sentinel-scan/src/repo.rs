@@ -177,20 +177,20 @@ impl<O: Opener> Scanner<O> {
         let mut changes = files.observations;
         let mut checked = BTreeSet::new();
         let mut diff_complete = BTreeSet::new();
-        for index in 0..self.roots.len() {
+        for (index, already_reopened) in reopened.into_iter().enumerate() {
             check_running(stopping)?;
-            if !reopened[index]
-                && matches!(
-                    self.metadata(&self.roots[index]),
-                    Err(ref error) if error.kind() == io::ErrorKind::NotFound
-                )
-            {
-                let path = self.roots[index].path.clone();
-                self.roots[index].opener =
-                    (self.open_repository)(&path).map_err(|error| error.kind());
-            }
+            let metadata = match self.metadata(&self.roots[index]) {
+                Ok(metadata) => Ok(metadata),
+                Err(error) if !already_reopened && error.kind() == io::ErrorKind::NotFound => {
+                    let path = self.roots[index].path.clone();
+                    self.roots[index].opener =
+                        (self.open_repository)(&path).map_err(|error| error.kind());
+                    self.metadata(&self.roots[index])
+                }
+                Err(error) => Err(error),
+            };
             let root = &self.roots[index];
-            let metadata = match self.metadata(root) {
+            let metadata = match metadata {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     report.refused.push(root.label.clone());

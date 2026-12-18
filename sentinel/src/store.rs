@@ -843,7 +843,9 @@ mod tests {
                 },
             },
         };
-        assert!(ledger.flush(dir.path(), &[record.clone()]).is_err());
+        assert!(ledger
+            .flush(dir.path(), std::slice::from_ref(&record))
+            .is_err());
         assert!(fs::read(&target).unwrap().is_empty());
 
         fs::remove_file(dir.path().join(ACTIVE)).unwrap();
