@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -96,7 +96,7 @@ pub struct Sources {
 
 pub struct SourceFile<T> {
     pub data: T,
-    pub stale_since: Option<DateTime<Utc>>,
+    pub stale_since: Option<Timestamp>,
 }
 
 /// The file could not be read or did not meet the source contract.
@@ -106,12 +106,12 @@ pub struct Unavailable;
 #[derive(Serialize)]
 pub struct SourceResponse<T> {
     status: &'static str,
-    stale_since: Option<DateTime<Utc>>,
+    stale_since: Option<Timestamp>,
     data: T,
 }
 
 impl<T> SourceResponse<T> {
-    pub fn new(available: bool, stale_since: Option<DateTime<Utc>>, data: T) -> Self {
+    pub fn new(available: bool, stale_since: Option<Timestamp>, data: T) -> Self {
         Self {
             status: if available { "ok" } else { "unavailable" },
             stale_since,
@@ -138,14 +138,14 @@ pub struct SourceReport {
 
 pub struct JsonFile {
     pub value: Value,
-    pub modified: DateTime<Utc>,
+    pub modified: Timestamp,
 }
 
 pub struct JsonLog {
     bytes: Vec<u8>,
     start: usize,
     partial_line: bool,
-    pub modified: DateTime<Utc>,
+    pub modified: Timestamp,
 }
 
 impl JsonLog {
@@ -217,17 +217,17 @@ impl Sources {
         Ok(InboxFiles { dir })
     }
 
-    pub fn stale_since(&self, source: Source, modified: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.stale_since_at(source, modified, Utc::now())
+    pub fn stale_since(&self, source: Source, modified: Timestamp) -> Option<Timestamp> {
+        self.stale_since_at(source, modified, Timestamp::now())
     }
 
     fn stale_since_at(
         &self,
         source: Source,
-        modified: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> Option<DateTime<Utc>> {
-        let stale = now - modified > TimeDelta::seconds(self.stale_after_secs(source) as i64);
+        modified: Timestamp,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let stale = now - modified > SignedDuration::from_secs(self.stale_after_secs(source) as i64);
         stale.then_some(modified)
     }
 
@@ -495,20 +495,20 @@ impl JsonFiles {
     }
 }
 
-fn valid_file(stat: &Stat, limit: u64) -> Option<DateTime<Utc>> {
+fn valid_file(stat: &Stat, limit: u64) -> Option<Timestamp> {
     if !(0..=limit as i64).contains(&stat.st_size) {
         return None;
     }
     regular_file_modified(stat)
 }
 
-fn regular_file_modified(stat: &Stat) -> Option<DateTime<Utc>> {
+fn regular_file_modified(stat: &Stat) -> Option<Timestamp> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
         || !owned_and_writable_by_owner_only(stat)
     {
         return None;
     }
-    DateTime::from_timestamp(stat.st_mtime, stat.st_mtime_nsec.try_into().ok()?)
+    Timestamp::from_unix(stat.st_mtime, stat.st_mtime_nsec.try_into().ok()?)
 }
 
 fn read_json(fd: OwnedFd, redact: bool) -> Option<(JsonFile, usize)> {
@@ -518,7 +518,7 @@ fn read_json(fd: OwnedFd, redact: bool) -> Option<(JsonFile, usize)> {
     Some((JsonFile { value, modified }, redacted))
 }
 
-fn read_json_bytes(fd: OwnedFd, limit: u64, private: bool) -> Option<(Vec<u8>, DateTime<Utc>)> {
+fn read_json_bytes(fd: OwnedFd, limit: u64, private: bool) -> Option<(Vec<u8>, Timestamp)> {
     let stat = fs::fstat(&fd).ok()?;
     let modified = valid_file(&stat, limit)?;
     if private && stat.st_mode & 0o077 != 0 {
@@ -770,8 +770,8 @@ mod tests {
         assert_eq!(value, json!({"rows": [{}, {}, {"text": "linebreak"}]}));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
     #[test]

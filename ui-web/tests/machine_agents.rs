@@ -7,7 +7,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use serde_json::{json, Value};
 use support::*;
 
@@ -111,10 +111,10 @@ fn a_stale_file_carries_stale_since() {
     let reply = get(port, MACHINE);
     assert_eq!(reply["status"], "ok");
     assert_eq!(reply["data"], status);
-    let stale_since = DateTime::parse_from_rfc3339(reply["stale_since"].as_str().unwrap()).unwrap();
+    let stale_since = Timestamp::parse_rfc3339(reply["stale_since"].as_str().unwrap()).unwrap();
     assert_eq!(
         stale_since,
-        DateTime::<Utc>::from(file.metadata().unwrap().modified().unwrap())
+        Timestamp::from_system_time(file.metadata().unwrap().modified().unwrap()).unwrap()
     );
 }
 
@@ -217,7 +217,7 @@ fn agents_merge_file_slots_with_live_holds() {
     assert_eq!(
         reply,
         json!({
-            "status": "ok", "stale_since": DateTime::<Utc>::from(modified),
+            "status": "ok", "stale_since": Timestamp::from_system_time(modified).unwrap(),
             "data": {"slots": file["slots"], "resets": file["resets"], "holds": [
                 {"app": "held-worker", "id": id, "reason": "Awaiting capacity", "until": DEADLINE, "source": "daemon"}
             ]}

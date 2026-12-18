@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_core::{AppStatus, ProcessTreeStats};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,7 +16,7 @@ const MAX_FILE_DEPENDENCIES: usize = 64;
 #[derive(Serialize)]
 pub struct Document {
     schema: u32,
-    generated_at: DateTime<Utc>,
+    generated_at: Timestamp,
     lanes: Vec<Lane>,
     edges: Vec<Edge>,
     sources: DocumentSources,
@@ -38,7 +38,7 @@ struct Lane {
     tries: u32,
     waits_on: Vec<String>,
     wait_reason: Option<String>,
-    hold_until: Option<DateTime<Utc>>,
+    hold_until: Option<Timestamp>,
     last_output_secs: Option<u64>,
     tree: Option<ProcessTreeStats>,
     stuck: bool,
@@ -46,7 +46,7 @@ struct Lane {
     brief_link: Option<String>,
     last_commit: Option<Commit>,
     verdict: Option<Verdict>,
-    stale_since: Option<DateTime<Utc>>,
+    stale_since: Option<Timestamp>,
 }
 
 #[derive(Serialize)]
@@ -134,7 +134,7 @@ impl LaneFile {
             return None;
         }
         if let Some(commit) = &file.last_commit {
-            DateTime::parse_from_rfc3339(&commit.at).ok()?;
+            Timestamp::parse_rfc3339(&commit.at).ok()?;
         }
         Some(file)
     }
@@ -175,7 +175,7 @@ struct Snapshot {
     seconds_since_output: Option<u64>,
     tree: Option<ProcessTreeStats>,
     hold_reason: Option<String>,
-    hold_until: Option<DateTime<Utc>>,
+    hold_until: Option<Timestamp>,
     wait_reason: Option<String>,
 }
 
@@ -197,7 +197,7 @@ impl Document {
         snapshots: &Value,
         sources: &Sources,
         config: LanesConfig,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> serde_json::Result<Self> {
         let apps = Vec::<App>::deserialize(apps)?;
         let mut snapshots: HashMap<_, _> = Vec::<Snapshot>::deserialize(snapshots)?
@@ -242,9 +242,9 @@ impl Document {
     }
 }
 
-fn lane_files(sources: &Sources) -> (BTreeMap<String, (LaneFile, DateTime<Utc>)>, SourceReport) {
+fn lane_files(sources: &Sources) -> (BTreeMap<String, (LaneFile, Timestamp)>, SourceReport) {
     let mut files = sources.read_dir_json("lanes");
-    let mut lanes: BTreeMap<String, (LaneFile, DateTime<Utc>)> = BTreeMap::new();
+    let mut lanes: BTreeMap<String, (LaneFile, Timestamp)> = BTreeMap::new();
     let mut invalid = 0;
     for JsonFile { value, modified } in files.by_ref() {
         if let Some(file) = LaneFile::parse(value) {
@@ -265,9 +265,9 @@ impl Lane {
     fn app(
         app: App,
         snapshot: Option<Snapshot>,
-        file: Option<(LaneFile, DateTime<Utc>)>,
+        file: Option<(LaneFile, Timestamp)>,
         config: LanesConfig,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         let state = snapshot.as_ref().map_or(app.state.status, |row| row.state);
         let mut lane = Self::new(clean_text(&app.spec.name), state.as_str());
@@ -297,9 +297,9 @@ impl Lane {
     }
 
     fn file(
-        (file, modified): (LaneFile, DateTime<Utc>),
+        (file, modified): (LaneFile, Timestamp),
         config: LanesConfig,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         let mut lane = Self::new(file.name.clone(), file.state.as_str());
         lane.add_file(file, modified, config, now);
@@ -330,9 +330,9 @@ impl Lane {
     fn add_file(
         &mut self,
         file: LaneFile,
-        modified: DateTime<Utc>,
+        modified: Timestamp,
         config: LanesConfig,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         self.project = self.project.take().or(file.project);
         self.agent = self.agent.take().or(file.agent);
@@ -345,7 +345,7 @@ impl Lane {
         self.last_commit = file.last_commit;
         self.verdict = file.verdict;
         self.stale_since = modified
-            .checked_add_signed(TimeDelta::seconds(config.stale_after_secs as i64))
+            .checked_add(SignedDuration::from_secs(config.stale_after_secs as i64))
             .filter(|at| *at < now);
     }
 
@@ -574,8 +574,8 @@ mod tests {
         ));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
     #[test]

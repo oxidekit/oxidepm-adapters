@@ -330,7 +330,7 @@ impl Shared {
         let scan = self.source_scan.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _scan = scan;
-            Document::load(&apps, &snapshots, &sources, config, chrono::Utc::now())
+            Document::load(&apps, &snapshots, &sources, config, oxidepm_time::Timestamp::now())
         })
         .await
         .map_err(|_| {
@@ -648,7 +648,7 @@ async fn roadmap(State(sh): State<Arc<Shared>>, Path(name): Path<String>) -> axu
 
 async fn presence(State(sh): State<Arc<Shared>>) -> axum::Json<Value> {
     reported_source(
-        sh.scan_source(|sources| sources.presence(chrono::Utc::now()))
+        sh.scan_source(|sources| sources.presence(oxidepm_time::Timestamp::now()))
             .await,
     )
 }
@@ -1225,7 +1225,7 @@ mod tests {
                 json!({
                     "id": "build", "text": QUESTION_TEXT, "kind": "choice",
                     "options": ["debug", "release"], "asked_by": "build runner",
-                    "asked_at": chrono::Utc::now()
+                    "asked_at": oxidepm_time::Timestamp::now()
                 })
             ),
         )

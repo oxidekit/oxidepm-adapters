@@ -8,7 +8,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use rustix::fs::{flock, FlockOperation};
 use serde_json::{json, Value};
 use support::inbox::*;
@@ -752,7 +752,7 @@ fn audit_covers_guard_and_handler_refusals_without_request_data() {
         event["at"]
             .as_str()
             .unwrap()
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .unwrap();
     }
     let file = env.state_dir().join("audit.jsonl");

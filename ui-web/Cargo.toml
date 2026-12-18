@@ -15,11 +15,11 @@ oxidepm-adapter-ledger = { path = "../ledger" }
 oxidepm-adapter-sdk = { path = "../sdk" }
 oxidepm-adapter-proto = { workspace = true }
 oxidepm-core = { workspace = true }
+oxidepm-time = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 rustix = { version = "1", features = ["fs", "process"] }
 toml = { workspace = true }
 futures = { workspace = true }

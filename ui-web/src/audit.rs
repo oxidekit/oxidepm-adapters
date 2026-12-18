@@ -6,7 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, AtFlags, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -145,7 +145,7 @@ impl Audit {
 
     fn record_event(&self, event: Event, outcome: Outcome, reason: &'static str) -> bool {
         let outcome = outcome.name();
-        let at = Utc::now();
+        let at = Timestamp::now();
         let (line, subject) = match event {
             Event::Inbox(route) => (
                 json!({"at": at, "route": route.name(), "outcome": outcome, "reason": reason}),

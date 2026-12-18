@@ -1,6 +1,6 @@
 //! Agent pool data from the source file and active holds from the daemon.
 
-use chrono::{DateTime, FixedOffset, Utc};
+use oxidepm_time::{Precision, SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -24,7 +24,75 @@ struct Slot {
 #[derive(Deserialize, Serialize)]
 struct Reset {
     agent: String,
-    resets_at: DateTime<FixedOffset>,
+    resets_at: OffsetTimestamp,
+}
+
+struct OffsetTimestamp {
+    instant: Timestamp,
+    offset_secs: i32,
+}
+
+impl Serialize for OffsetTimestamp {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if self.offset_secs == 0 {
+            return serializer.serialize_str(&self.instant.rfc3339(Precision::Auto));
+        }
+        let Some(local) = self
+            .instant
+            .checked_add(SignedDuration::from_secs(i64::from(self.offset_secs)))
+        else {
+            return serializer.serialize_str(&self.instant.rfc3339(Precision::Auto));
+        };
+        let utc = local.rfc3339(Precision::Auto);
+        let prefix = utc.strip_suffix('Z').unwrap_or(&utc);
+        let sign = if self.offset_secs >= 0 { '+' } else { '-' };
+        let abs = self.offset_secs.unsigned_abs();
+        let hours = abs / 3600;
+        let minutes = (abs % 3600) / 60;
+        serializer.serialize_str(&format!("{prefix}{sign}{hours:02}:{minutes:02}"))
+    }
+}
+
+impl<'de> Deserialize<'de> for OffsetTimestamp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let instant = Timestamp::parse_relaxed(&raw).map_err(serde::de::Error::custom)?;
+        let offset_secs = parse_offset_secs(&raw);
+        Ok(Self {
+            instant,
+            offset_secs,
+        })
+    }
+}
+
+fn parse_offset_secs(validated: &str) -> i32 {
+    let s = validated.trim_end();
+    if s.ends_with(['Z', 'z'])
+        || (s.len() >= 3 && s.as_bytes()[s.len() - 3..].eq_ignore_ascii_case(b"UTC"))
+    {
+        return 0;
+    }
+    let mut chars = s.chars().rev();
+    let m1 = chars.next().and_then(|c| c.to_digit(10)).unwrap_or(0) as i32;
+    let m0 = chars.next().and_then(|c| c.to_digit(10)).unwrap_or(0) as i32;
+    let mut next = chars.next();
+    while matches!(next, Some(c) if c == ':' || c.is_whitespace()) {
+        next = chars.next();
+    }
+    let h1 = next.and_then(|c| c.to_digit(10)).unwrap_or(0) as i32;
+    let h0 = chars.next().and_then(|c| c.to_digit(10)).unwrap_or(0) as i32;
+    let sign = match chars.next() {
+        Some('+') => 1,
+        Some('-' | '\u{2212}') => -1,
+        _ => return 0,
+    };
+    sign * ((h0 * 10 + h1) * 3600 + (m0 * 10 + m1) * 60)
 }
 
 #[derive(Deserialize)]
@@ -32,7 +100,7 @@ struct Snapshot {
     id: u32,
     name: String,
     hold_reason: Option<String>,
-    hold_until: Option<DateTime<Utc>>,
+    hold_until: Option<Timestamp>,
 }
 
 #[derive(Serialize)]
@@ -40,7 +108,7 @@ pub struct Hold {
     app: String,
     id: u32,
     reason: String,
-    until: Option<DateTime<Utc>>,
+    until: Option<Timestamp>,
     source: &'static str,
 }
 
@@ -81,12 +149,12 @@ mod tests {
         ));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn parts(time: DateTime<Utc>) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+    fn parts(time: Timestamp) -> (i64, u32) {
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     #[test]

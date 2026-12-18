@@ -8,7 +8,7 @@ use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_core::{AppSpec, Runtime};
 use serde_json::{json, Value};
 use support::*;
@@ -157,7 +157,7 @@ fn lanes_document_matches_the_schema() {
     let response_schema =
         serde_json::from_str(include_str!("../schemas/lanes-document.schema.json")).unwrap();
     schema::check(&response_schema, &doc).unwrap();
-    DateTime::parse_from_rfc3339(doc["generated_at"].as_str().unwrap()).unwrap();
+    Timestamp::parse_rfc3339(doc["generated_at"].as_str().unwrap()).unwrap();
     assert!(lane(&doc, "active")["tree"].is_object(), "{doc}");
     assert_eq!(doc["sources"]["daemon"], "ok");
 }
@@ -202,7 +202,7 @@ fn every_lane_that_is_not_running_has_a_wait_reason() {
     assert_eq!(lane(&doc, "stopped")["wait_reason"], "stopped on request");
     assert_eq!(lane(&doc, "held")["state"], "waiting");
     assert_eq!(lane(&doc, "held")["wait_reason"], "maintenance");
-    DateTime::parse_from_rfc3339(lane(&doc, "held")["hold_until"].as_str().unwrap()).unwrap();
+    Timestamp::parse_rfc3339(lane(&doc, "held")["hold_until"].as_str().unwrap()).unwrap();
     let dependent = lane(&doc, "dependent");
     assert_eq!(dependent["state"], "waiting");
     assert_eq!(dependent["wait_reason"], wait_reason);
@@ -254,12 +254,10 @@ fn a_stale_lane_file_is_marked_with_stale_since() {
     write_lane(&env, "fresh.json", &json!({"schema": 1, "name": "fresh"}));
     let doc = document(port);
     let stale_since =
-        DateTime::parse_from_rfc3339(lane(&doc, "old")["stale_since"].as_str().unwrap())
-            .unwrap()
-            .with_timezone(&Utc);
+        Timestamp::parse_rfc3339(lane(&doc, "old")["stale_since"].as_str().unwrap()).unwrap();
     assert_eq!(
         stale_since,
-        DateTime::<Utc>::from(modified + Duration::from_secs(45))
+        Timestamp::from_system_time(modified + Duration::from_secs(45)).unwrap()
     );
     assert!(lane(&doc, "fresh")["stale_since"].is_null());
 }

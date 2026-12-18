@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use serde_json::{json, Value};
 use support::inbox::{get, source_path, start_web, write_source};
 use support::{api_with, schema, KEY};
@@ -28,7 +28,8 @@ fn the_golden_export_is_available_without_private_values() {
     let file = write_source(&env, RELEASE_FILE, GOLDEN);
     file.set_modified(SystemTime::now() - Duration::from_secs(60))
         .unwrap();
-    let modified = DateTime::<Utc>::from(file.metadata().unwrap().modified().unwrap());
+    let modified =
+        Timestamp::from_system_time(file.metadata().unwrap().modified().unwrap()).unwrap();
     let export: Value = serde_json::from_str(GOLDEN).unwrap();
     let reply = get(port, RELEASE);
     assert_eq!(

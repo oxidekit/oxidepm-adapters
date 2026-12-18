@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -54,7 +54,7 @@ enum State {
 }
 
 impl Sources {
-    pub fn presence(&self, now: DateTime<Utc>) -> Result<Option<Value>, Unavailable> {
+    pub fn presence(&self, now: Timestamp) -> Result<Option<Value>, Unavailable> {
         let source = Source::Presence;
         let Some(fd) = self.open_file(source.json_filename().ok_or(Unavailable)?)? else {
             return Ok(None);
@@ -65,7 +65,7 @@ impl Sources {
             return Err(Unavailable);
         }
         data.set_ages(
-            now.timestamp_millis().max(0) as u64,
+            now.unix_millis().max(0) as u64,
             self.stale_after_secs(source),
         );
         Ok(Some(json!(SourceResponse::new(
@@ -146,7 +146,7 @@ mod tests {
         fs::write(&path, include_str!("../../tests/fixtures/presence.json")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
-        let now = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+        let now = Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
         let response = sources.presence(now).unwrap().unwrap();
         let host = &response["data"]["hosts"][0];
         assert_eq!(host["age_secs"], 700);
@@ -155,14 +155,17 @@ mod tests {
         assert_eq!(response["data"]["observed_at"], 1_700_000_000_000_u64);
         assert!(host["agents"][1]["identity_age_secs"].is_null());
 
-        let boundary = now - chrono::TimeDelta::seconds(100);
+        let boundary = now - oxidepm_time::SignedDuration::from_secs(100);
         let read = |at| sources.presence(at).unwrap().unwrap()["data"]["hosts"][0].clone();
         assert_eq!(read(boundary)["stale"], false);
         assert_eq!(
-            read(boundary + chrono::TimeDelta::milliseconds(1))["stale"],
+            read(boundary + oxidepm_time::SignedDuration::from_millis(1))["stale"],
             true
         );
-        assert_eq!(read(now - chrono::TimeDelta::seconds(701))["age_secs"], 0);
+        assert_eq!(
+            read(now - oxidepm_time::SignedDuration::from_secs(701))["age_secs"],
+            0
+        );
 
         let config = crate::config::parse("[sources.presence]\nstale_after_secs = 800").unwrap();
         let sources = Sources::new(state.path().to_owned(), config.sources);

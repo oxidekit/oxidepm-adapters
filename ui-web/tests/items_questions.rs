@@ -4,7 +4,7 @@ mod support;
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use serde_json::{json, Value};
 use support::inbox::*;
 use support::*;
@@ -265,7 +265,10 @@ fn stale_sources_keep_their_data_and_report_the_modification_time() {
     for route in [ITEMS, QUESTIONS] {
         let reply = get(port, route);
         assert_eq!(reply["status"], "ok");
-        assert_eq!(reply["stale_since"], json!(DateTime::<Utc>::from(modified)));
+        assert_eq!(
+            reply["stale_since"],
+            json!(Timestamp::from_system_time(modified).unwrap())
+        );
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,7 +37,7 @@ struct QuestionRecord {
     timeout_secs: Option<u64>,
     kind: Kind,
     asked_by: String,
-    asked_at: DateTime<Utc>,
+    asked_at: Timestamp,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -53,7 +53,7 @@ struct AnswerRecord {
     answer: String,
     kind: AnswerKind,
     actor: String,
-    at: DateTime<Utc>,
+    at: Timestamp,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -85,13 +85,13 @@ struct Question {
     kind: Kind,
     status: Status,
     asked_by: String,
-    asked_at: DateTime<Utc>,
+    asked_at: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     answer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     answered_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    answered_at: Option<DateTime<Utc>>,
+    answered_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decide_with: Option<String>,
 }
@@ -131,7 +131,7 @@ impl Inbox {
             }
         }
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut questions: Vec<_> = records
             .iter()
             .map(|row| {
@@ -171,8 +171,8 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 impl QuestionRecord {
-    fn status(&self, answered: bool, now: DateTime<Utc>) -> Status {
-        let age = (now - self.asked_at).num_seconds();
+    fn status(&self, answered: bool, now: Timestamp) -> Status {
+        let age = (now - self.asked_at).as_secs();
         let expired = self
             .timeout_secs
             .is_some_and(|timeout| now >= self.asked_at && age as u64 >= timeout);
@@ -205,7 +205,7 @@ impl QuestionRecord {
     fn select_answer(
         &self,
         input: Submission,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(String, AnswerKind), WriteError> {
         let status = self.status(false, now);
         match input {
@@ -248,7 +248,7 @@ impl Question {
         row: &QuestionRecord,
         answer: Option<&AnswerRecord>,
         ambiguous: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         let status = row.status(answer.is_some(), now);
         let selectable = matches!(row.kind, Kind::Choice) && !ambiguous && row.selectable_options();
@@ -334,7 +334,7 @@ pub struct WrittenAnswer {
     id: String,
     status: Status,
     answered_by: &'static str,
-    answered_at: DateTime<Utc>,
+    answered_at: Timestamp,
 }
 
 pub fn submit(
@@ -363,7 +363,7 @@ pub fn submit(
     } else {
         0
     };
-    let at = Utc::now();
+    let at = Timestamp::now();
     let (answer, kind) = row.select_answer(input, at)?;
     let record = AnswerRecord {
         id,
@@ -467,12 +467,12 @@ mod tests {
         ));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn parts(time: DateTime<Utc>) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+    fn parts(time: Timestamp) -> (i64, u32) {
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     #[test]
