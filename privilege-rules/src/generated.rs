@@ -141,3 +141,67 @@ impl Generated {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::rule::{Entry, Rule};
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    #[test]
+    fn instructions_and_rendered_rules_pin_plus00_format() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        let now = at(BASE - 3600, 0);
+        for (nanos, want) in [
+            (0, "2026-12-10T12:34:56+00:00"),
+            (120_000_000, "2026-12-10T12:34:56.120+00:00"),
+            (123_400_000, "2026-12-10T12:34:56.123400+00:00"),
+            (123_456_780, "2026-12-10T12:34:56.123456780+00:00"),
+            (123_456_789, "2026-12-10T12:34:56.123456789+00:00"),
+        ] {
+            let entry = Entry {
+                id: "REPORT".into(),
+                program: "/opt/fixture/report".into(),
+                args: vec!["status".into()],
+                run_as: "root".into(),
+            };
+            let config: Config = serde_json::from_value(json!({
+                "grantee": "operator",
+                "commands": [{
+                    "id": "REPORT",
+                    "program": "/opt/fixture/report",
+                    "args": ["status"],
+                    "run_as": "root"
+                }]
+            }))
+            .unwrap();
+            let rule = Rule {
+                grantee: "operator".into(),
+                command: entry,
+                tag: "ops".into(),
+                reason: "status".into(),
+                expires: at(BASE, nanos),
+                proposal: None,
+                approval_id: None,
+            };
+            let rendered = shape::render("operator", &[&rule]).unwrap();
+            assert!(
+                rendered.contains(&format!("# Rule REPORT expires {want}\n")),
+                "nanos={nanos} rendered={rendered}"
+            );
+            let mut map = BTreeMap::new();
+            map.insert("REPORT".into(), rule);
+            let gen = Generated::new(&config, &Rules(map), now, true).unwrap();
+            let instructions = gen.instructions(Path::new("/srv/checked/abc")).unwrap();
+            assert!(
+                instructions.contains(&format!("Soonest expiry: {want}\n")),
+                "nanos={nanos} instructions={instructions}"
+            );
+        }
+    }
+}

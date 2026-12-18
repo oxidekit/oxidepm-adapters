@@ -275,12 +275,7 @@ impl DraftService {
                 reason,
                 expires,
             } => {
-                let expires = DateTime::parse_from_rfc3339(expires)
-                    .map_err(|_| EXPIRY)?
-                    .with_timezone(&Utc);
-                if expires <= now || expires - now > TimeDelta::days(30) {
-                    return Err(EXPIRY);
-                }
+                let expires = parse_rule_expiry(expires, now)?;
                 if !rule::valid_note(tag, 64) || !rule::valid_note(reason, 200) {
                     return Err(INVALID_NOTE);
                 }
@@ -484,4 +479,68 @@ mod tests {
             assert_eq!(reply.result.unwrap()["code"], "human_required");
         }
     }
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn try_at(secs: i64, nanos: u32) -> Option<DateTime<Utc>> {
+        DateTime::from_timestamp(secs, nanos)
+    }
+
+    fn parts(time: DateTime<Utc>) -> (i64, u32) {
+        (time.timestamp(), time.timestamp_subsec_nanos())
+    }
+
+    #[test]
+    fn rule_expiry_reads_with_the_strict_rfc3339_profile_and_30_day_bound() {
+        let fixed_now = try_at(1_796_906_000, 0).unwrap();
+        for &(text, strict, _) in cases::TIMESTAMP_CASES {
+            let now = strict
+                .and_then(|(s, _)| try_at(s - 60, 0))
+                .unwrap_or(fixed_now);
+            let got = parse_rule_expiry(text, now).ok().map(parts);
+            assert_eq!(got, strict, "case {text:?}");
+        }
+        for &(text, strict, _) in cases::LEAP_SECOND_CASES {
+            let Some((want_s, _)) = strict else {
+                assert!(parse_rule_expiry(text, fixed_now).is_err(), "leap {text:?}");
+                continue;
+            };
+            let now = try_at(want_s - 60, 0).unwrap();
+            let (s, n) = parts(parse_rule_expiry(text, now).unwrap());
+            assert_eq!(s, want_s, "leap {text:?}");
+            assert!(n >= 999_999_999, "leap {text:?} nanos={n}");
+        }
+        for &(text, strict, _) in cases::FAR_CASES {
+            let now = strict
+                .and_then(|(s, _)| try_at(s - 60, 0))
+                .unwrap_or(fixed_now);
+            let got = parse_rule_expiry(text, now).ok().map(parts);
+            if got.is_some() {
+                assert_eq!(got, strict, "far {text:?}");
+            }
+        }
+
+        // Exact 30-day window bounds (2026-12-10T12:34:56Z -> 2027-01-09T12:34:56Z)
+        let base = try_at(1_796_906_096, 0).unwrap();
+        assert!(parse_rule_expiry("2026-12-10T12:34:56Z", base).is_err());
+        assert!(parse_rule_expiry("2026-12-10T12:34:56.000000001Z", base).is_ok());
+        assert!(parse_rule_expiry("2027-01-09T12:34:56Z", base).is_ok());
+        assert!(parse_rule_expiry("2027-01-09T12:34:56.000000001Z", base).is_err());
+    }
+}
+
+fn parse_rule_expiry(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, Fault> {
+    let expires = DateTime::parse_from_rfc3339(raw)
+        .map_err(|_| EXPIRY)?
+        .with_timezone(&Utc);
+    if expires <= now || expires - now > TimeDelta::days(30) {
+        return Err(EXPIRY);
+    }
+    Ok(expires)
 }

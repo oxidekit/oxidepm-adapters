@@ -144,3 +144,93 @@ fn checked_expiries(state_path: &Path, digest: &str) -> Option<RuleExpiries> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rule::{Entry, Rule};
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn parts(time: DateTime<Utc>) -> (i64, u32) {
+        (time.timestamp(), time.timestamp_subsec_nanos())
+    }
+
+    #[test]
+    fn receipt_and_rule_serde_pin_auto_si_z_and_relaxed_parse() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        for (nanos, want) in [
+            (0, "2026-12-10T12:34:56Z"),
+            (120_000_000, "2026-12-10T12:34:56.120Z"),
+            (123_400_000, "2026-12-10T12:34:56.123400Z"),
+            (123_456_780, "2026-12-10T12:34:56.123456780Z"),
+            (123_456_789, "2026-12-10T12:34:56.123456789Z"),
+        ] {
+            let ts = at(BASE, nanos);
+            let mut expiries = BTreeMap::new();
+            expiries.insert("REPORT".into(), ts);
+            let receipt = Receipt {
+                generated: Some(Snapshot {
+                    digest: "a".repeat(64),
+                    rule_expiries: expiries.clone(),
+                }),
+                checked: Some(Checked {
+                    snapshot: Snapshot {
+                        digest: "a".repeat(64),
+                        rule_expiries: expiries.clone(),
+                    },
+                    at: ts,
+                }),
+                attestation: Some(Attestation {
+                    digest: "a".repeat(64),
+                    compared_to: "a".repeat(64),
+                    at: ts,
+                    note: "ok".into(),
+                    rule_expiries: expiries,
+                }),
+            };
+            let val = serde_json::to_value(&receipt).unwrap();
+            assert_eq!(val["generated"]["rule_expiries"]["REPORT"], want);
+            assert_eq!(val["checked"]["at"], want);
+            assert_eq!(val["attestation"]["at"], want);
+
+            let rule = Rule {
+                grantee: "operator".into(),
+                command: Entry {
+                    id: "REPORT".into(),
+                    program: "/opt/fixture/report".into(),
+                    args: vec!["status".into()],
+                    run_as: "root".into(),
+                },
+                tag: "ops".into(),
+                reason: "status".into(),
+                expires: ts,
+                proposal: None,
+                approval_id: None,
+            };
+            assert_eq!(serde_json::to_value(&rule).unwrap()["expires"], want);
+            assert_eq!(rule.metadata(ts)["expires"], want);
+        }
+
+        cases::check_timestamp_reader(cases::Profile::Relaxed, |text| {
+            let rec: Checked = serde_json::from_value(json!({
+                "digest": "a".repeat(64),
+                "rule_expiries": { "REPORT": text },
+                "at": text,
+            }))
+            .ok()?;
+            assert_eq!(parts(rec.at), parts(rec.snapshot.rule_expiries["REPORT"]));
+            Some(parts(rec.at))
+        });
+    }
+}
