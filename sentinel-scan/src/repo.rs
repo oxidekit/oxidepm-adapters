@@ -24,6 +24,7 @@ const ADDED: &str = "repo_remote_added";
 const CHANGED: &str = "repo_remote_changed";
 const REMOVED: &str = "repo_remote_removed";
 const PUSH: &str = "repo_push";
+const REFLOG_GAP_KIND: &str = "repo_reflog_gap";
 const REFLOG_GAP: &str = "saved reflog position unavailable";
 
 #[derive(Debug, Default, Serialize)]
@@ -148,10 +149,22 @@ impl<O: Opener> Scanner<O> {
     /// Stop at a scan boundary before publishing a new checkpoint.
     pub fn scan_until(&mut self, now: u64, stopping: &AtomicBool) -> io::Result<ScanReport> {
         check_running(stopping)?;
-        for root in &mut self.roots {
+        let mut reopened = vec![false; self.roots.len()];
+        for (index, root) in self.roots.iter_mut().enumerate() {
             check_running(stopping)?;
-            if matches!(root.opener, Err(io::ErrorKind::NotFound)) {
+            let needs_reopen = match &root.opener {
+                Err(io::ErrorKind::NotFound) => true,
+                Ok(opener) => opener.dir_identity().is_some_and(|held| {
+                    use std::os::unix::fs::MetadataExt;
+                    std::fs::metadata(&root.path)
+                        .map(|meta| (meta.dev(), meta.ino()) != held)
+                        .unwrap_or(true)
+                }),
+                Err(_) => false,
+            };
+            if needs_reopen {
                 root.opener = (self.open_repository)(&root.path).map_err(|error| error.kind());
+                reopened[index] = true;
             }
         }
         let mut report = ScanReport::default();
@@ -164,8 +177,19 @@ impl<O: Opener> Scanner<O> {
         let mut changes = files.observations;
         let mut checked = BTreeSet::new();
         let mut diff_complete = BTreeSet::new();
-        for root in &self.roots {
+        for index in 0..self.roots.len() {
             check_running(stopping)?;
+            if !reopened[index]
+                && matches!(
+                    self.metadata(&self.roots[index]),
+                    Err(ref error) if error.kind() == io::ErrorKind::NotFound
+                )
+            {
+                let path = self.roots[index].path.clone();
+                self.roots[index].opener =
+                    (self.open_repository)(&path).map_err(|error| error.kind());
+            }
+            let root = &self.roots[index];
             let metadata = match self.metadata(root) {
                 Ok(metadata) => metadata,
                 Err(error) => {
@@ -207,6 +231,19 @@ impl<O: Opener> Scanner<O> {
             report.scanned += 1;
             if reflog_gap {
                 report.reflog_gaps.insert(root.label.clone(), REFLOG_GAP);
+                changes.insert(
+                    Key {
+                        kind: REFLOG_GAP_KIND.into(),
+                        subject: Subject::Host(root.label.clone()),
+                    },
+                    Sample {
+                        label: root.label.clone(),
+                        severity: Severity::Warning,
+                        value: Reading::Value(1),
+                        evidence_ids: vec![format!("scan:{}:reflog_gap", root.label)],
+                        detail: Some(REFLOG_GAP.into()),
+                    },
+                );
             }
             checked.insert(root.label.clone());
             baselines.insert(root.label.clone(), baseline);

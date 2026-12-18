@@ -431,12 +431,18 @@ fn remote_section(section: &str) -> io::Result<Option<String>> {
     else {
         return Err(invalid("invalid Git configuration section"));
     };
-    let Some((kind, value)) = body.trim().split_once(char::is_whitespace) else {
+    let trimmed = body.trim();
+    if let Some((kind, value)) = trimmed.split_once(char::is_whitespace) {
+        let value = value.trim();
+        if kind.eq_ignore_ascii_case("remote") && value.starts_with('"') && value.ends_with('"') {
+            return git_value(value).map(Some);
+        }
         return Ok(None);
-    };
-    let value = value.trim();
-    if kind.eq_ignore_ascii_case("remote") && value.starts_with('"') && value.ends_with('"') {
-        return git_value(value).map(Some);
+    }
+    if let Some((kind, subsection)) = trimmed.split_once('.') {
+        if kind.eq_ignore_ascii_case("remote") && !subsection.is_empty() {
+            return Ok(Some(subsection.to_ascii_lowercase()));
+        }
     }
     Ok(None)
 }
@@ -486,6 +492,7 @@ fn read_log(mut file: File, prior: Option<&Cursor>, first_scan: bool) -> io::Res
     let mut offset = start;
     let mut line = 0u64;
     let mut pushes = Vec::new();
+    let mut tail_pushes = Vec::new();
     let mut cursor = Cursor::default();
     let mut continuing = prior.is_none_or(|old| old.offset == 0);
     for bytes in tail.split_inclusive(|&ch| ch == b'\n') {
@@ -503,10 +510,14 @@ fn read_log(mut file: File, prior: Option<&Cursor>, first_scan: bool) -> io::Res
         if previous {
             line = prior.expect("matching cursor").line;
         }
-        if continuing && !first_scan {
+        if !first_scan {
             if let Some(index) = bytes.iter().position(|&ch| ch == b'\t') {
                 if bytes[index + 1..].starts_with(b"update by push") {
-                    pushes.push(line);
+                    if continuing {
+                        pushes.push(line);
+                    } else {
+                        tail_pushes.push(line);
+                    }
                 }
             }
         }
@@ -518,6 +529,9 @@ fn read_log(mut file: File, prior: Option<&Cursor>, first_scan: bool) -> io::Res
         };
     }
     let gap = !continuing;
+    if gap {
+        pushes = tail_pushes;
+    }
     if gap && cursor.offset == 0 {
         // Retain the old position until a complete record is available.
         cursor = prior.cloned().unwrap_or_default();

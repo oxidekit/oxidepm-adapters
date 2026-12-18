@@ -16,6 +16,9 @@ pub trait Opener {
     fn root(&self) -> &Path;
     fn open_file(&self, relative: &Path) -> io::Result<File>;
     fn open_dir(&self, relative: &Path) -> io::Result<File>;
+    fn dir_identity(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 pub struct Confined {
@@ -80,5 +83,11 @@ impl Opener for Confined {
 
     fn open_dir(&self, relative: &Path) -> io::Result<File> {
         self.open_relative(relative, DIRECTORY)
+    }
+
+    fn dir_identity(&self) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = self.fd.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
     }
 }

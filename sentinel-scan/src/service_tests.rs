@@ -367,7 +367,10 @@ async fn a_rotated_reflog_reports_a_gap_until_coverage_resumes() {
     assert_eq!(status["result"]["result"]["reflog_gaps"], gap);
     assert_eq!(first["result"]["result"]["reflog_gaps"], json!({}));
     let items = request(&mut peer, 7, "command.invoke", command("items", false)).await;
-    assert!(items["result"]["result"].as_array().unwrap().is_empty());
+    let items = items["result"]["result"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["kind"], "repo_reflog_gap");
+    assert_eq!(items[0]["subject"], "fixture");
 
     let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
     writeln!(log, "{}", record("update by push")).unwrap();
@@ -375,9 +378,13 @@ async fn a_rotated_reflog_reports_a_gap_until_coverage_resumes() {
     assert_eq!(resumed["result"]["result"]["reflog_gaps"], json!({}));
     let items = request(&mut peer, 9, "command.invoke", command("items", false)).await;
     let items = items["result"]["result"].as_array().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["kind"], "repo_push");
-    assert_eq!(items[0]["subject"], "fixture/origin");
+    assert_eq!(items.len(), 2);
+    assert!(items
+        .iter()
+        .any(|item| item["kind"] == "repo_push" && item["subject"] == "fixture/origin"));
+    assert!(items
+        .iter()
+        .any(|item| item["kind"] == "repo_reflog_gap" && item["subject"] == "fixture"));
 
     assert_eq!(
         request(&mut peer, 10, "shutdown", json!({})).await["id"],
@@ -391,12 +398,29 @@ async fn a_rotated_reflog_reports_a_gap_until_coverage_resumes() {
     ))
     .unwrap();
     let mut scanner = Scanner::open(&state_path(dir.path()), &config, now_ms()).unwrap();
-    let (prior, _) = scanner.store().engine().items().next().unwrap();
+    let prior = scanner
+        .store()
+        .engine()
+        .items()
+        .map(|(item, _)| item)
+        .find(|item| item.key.kind == "repo_push")
+        .unwrap();
     let time = prior.last_seen;
+    let records_before = scanner.store().records().len();
     scanner.scan(now_ms() + 1000).unwrap();
-    assert_eq!(scanner.store().records().len(), 1);
-    let (item, _) = scanner.store().engine().items().next().unwrap();
-    assert_eq!(item.key.kind, "repo_push");
+    assert_eq!(scanner.store().records().len(), records_before);
+    let item = scanner
+        .store()
+        .engine()
+        .items()
+        .map(|(item, _)| item)
+        .find(|item| item.key.kind == "repo_push")
+        .unwrap();
     assert_eq!(item.sample.value.numeric(), Some(1));
     assert_eq!(item.last_seen, time);
+    assert!(scanner
+        .store()
+        .engine()
+        .items()
+        .any(|(item, _)| item.key.kind == "repo_reflog_gap"));
 }

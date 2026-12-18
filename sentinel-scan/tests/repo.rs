@@ -328,9 +328,20 @@ fn a_busy_reflog_reports_its_gap_while_another_repository_reports_pushes() {
         serde_json::json!({"busy": "saved reflog position unavailable"})
     );
     assert_eq!(baseline["reflog_gaps"], serde_json::json!({}));
-    let item = only_item(&scanner, "repo_push");
-    assert_eq!(item.key.subject, Subject::Host("healthy/origin".into()));
-    assert_eq!(item.sample.value.numeric(), Some(1));
+    let found = items(&scanner);
+    let healthy_push = found
+        .iter()
+        .find(|item| {
+            item.key.kind == "repo_push" && item.key.subject == Subject::Host("healthy/origin".into())
+        })
+        .expect("healthy push item");
+    assert_eq!(healthy_push.sample.value.numeric(), Some(1));
+    assert!(found.iter().any(|item| {
+        item.key.kind == "repo_push" && item.key.subject == Subject::Host("busy/origin".into())
+    }));
+    assert!(found.iter().any(|item| {
+        item.key.kind == "repo_reflog_gap" && item.key.subject == Subject::Host("busy".into())
+    }));
 }
 
 #[test]
@@ -447,7 +458,8 @@ fn a_failed_scan_commit_keeps_the_saved_reflog_position() {
         recovered["reflog_gaps"],
         serde_json::json!({"project": "saved reflog position unavailable"})
     );
-    assert!(items(&scanner).is_empty());
+    let gap = only_item(&scanner, "repo_reflog_gap");
+    assert_eq!(gap.key.subject, Subject::Host("project".into()));
 }
 
 #[test]
@@ -529,4 +541,132 @@ fn an_initial_permission_denial_stays_explicit() {
         assert_eq!(report.diff["denied"].not_checked, Some("permission denied"));
     }
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn legacy_dot_syntax_remote_sections_are_detected() {
+    let f = Fixture::new();
+    let mut scanner = f.scanner();
+    scanner.scan(1000).unwrap();
+    let config_path = f.working.path().join(".git/config");
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(&config_path)
+        .unwrap();
+    writeln!(config, "[remote.Evil]\n\turl = https://example.invalid/evil").unwrap();
+    drop(config);
+
+    scanner.scan(2000).unwrap();
+    let item = only_item(&scanner, "repo_remote_added");
+    assert_eq!(item.key.subject, Subject::Host("project/evil".into()));
+
+    let base = Fixture::new();
+    let mut base_config = fs::OpenOptions::new()
+        .append(true)
+        .open(base.working.path().join(".git/config"))
+        .unwrap();
+    writeln!(
+        base_config,
+        "[remote.origin]\n\turl = https://example.invalid/original"
+    )
+    .unwrap();
+    drop(base_config);
+    let mut scanner = base.scanner();
+    scanner.scan(1000).unwrap();
+    assert!(items(&scanner).is_empty());
+
+    let text = fs::read_to_string(base.working.path().join(".git/config")).unwrap();
+    fs::write(
+        base.working.path().join(".git/config"),
+        text.replace("/original", "/changed"),
+    )
+    .unwrap();
+    scanner.scan(2000).unwrap();
+    let changed = only_item(&scanner, "repo_remote_changed");
+    assert_eq!(changed.key.subject, Subject::Host("project/origin".into()));
+}
+
+#[test]
+fn reflog_gap_scans_visible_tail_for_pushes_and_keeps_durable_gap_item() {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "https://example.invalid/project"]);
+    f.reflog("origin/main", "fetch");
+    let mut scanner = f.scanner();
+    scanner.scan(1000).unwrap();
+    assert!(items(&scanner).is_empty());
+
+    let filler = format!("fetch: {}", "x".repeat(1024));
+    for _ in 0..260 {
+        f.reflog("origin/main", &filler);
+    }
+    f.reflog("origin/main", "update by push: after gap");
+    let report = serde_json::to_value(scanner.scan(2000).unwrap()).unwrap();
+    assert_eq!(
+        report["reflog_gaps"],
+        serde_json::json!({"project": "saved reflog position unavailable"})
+    );
+    let current = items(&scanner);
+    assert!(
+        current.iter().any(|item| item.key.kind == "repo_push"),
+        "expected visible tail push to be reported: {current:?}"
+    );
+    assert!(
+        current.iter().any(|item| {
+            item.key.kind == "repo_reflog_gap"
+                && item.key.subject == Subject::Host("project".into())
+                && item.sample.severity == oxidepm_adapter_sentinel::delta::Severity::Warning
+        }),
+        "expected durable repo_reflog_gap warning item: {current:?}"
+    );
+
+    // Next clean scan must NOT erase the durable gap item.
+    let next = serde_json::to_value(scanner.scan(3000).unwrap()).unwrap();
+    assert_eq!(next["reflog_gaps"], serde_json::json!({}));
+    assert!(
+        items(&scanner)
+            .iter()
+            .any(|item| item.key.kind == "repo_reflog_gap"),
+        "gap item was erased on the next scan"
+    );
+}
+
+#[test]
+fn replaced_repository_directory_recovers_on_next_scan() {
+    let parent = tempfile::tempdir().unwrap();
+    let repo_dir = parent.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    let init = |dir: &Path| {
+        let status = Command::new("git")
+            .current_dir(dir)
+            .env("HOME", dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    init(&repo_dir);
+
+    let state = tempfile::tempdir().unwrap();
+    let config = Config::parse(&format!(
+        "[[repos]]\nlabel = 'project'\npath = {:?}\n",
+        repo_dir.to_str().unwrap()
+    ))
+    .unwrap();
+    let mut scanner = Scanner::open(state.path(), &config, 1000).unwrap();
+    let first = scanner.scan(1000).unwrap();
+    assert_eq!(first.scanned, 1);
+    assert!(first.refused.is_empty());
+
+    // Replace the repository directory with a new inode at the same path.
+    let moved = parent.path().join("old-repo");
+    fs::rename(&repo_dir, &moved).unwrap();
+    fs::remove_dir_all(&moved).unwrap();
+    fs::create_dir(&repo_dir).unwrap();
+    init(&repo_dir);
+
+    let second = scanner.scan(2000).unwrap();
+    assert_eq!(second.scanned, 1, "refused={:?}", second.refused);
+    assert!(second.refused.is_empty());
 }
