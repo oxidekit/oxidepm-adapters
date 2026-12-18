@@ -361,10 +361,7 @@ fn compile_known_red(entries: Vec<RawKnownRed>) -> io::Result<BTreeMap<CheckId, 
         };
         let invalid_date = || usage("known-red expiry must be a calendar date in YYYY-MM-DD form");
         let expires = Date::parse_ymd_pattern(&text).map_err(|_| invalid_date())?;
-        if text.len() != 10
-            || expires.to_string() != text
-            || !printable(&entry.reason, 160)
-        {
+        if text.len() != 10 || expires.to_string() != text || !printable(&entry.reason, 160) {
             return Err(usage(
                 "known-red entries require a bounded reason and a valid YYYY-MM-DD expiry",
             ));

@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_core::{AppStatus, ProcessTreeStats};
+use oxidepm_time::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -296,11 +296,7 @@ impl Lane {
         lane.finish()
     }
 
-    fn file(
-        (file, modified): (LaneFile, Timestamp),
-        config: LanesConfig,
-        now: Timestamp,
-    ) -> Self {
+    fn file((file, modified): (LaneFile, Timestamp), config: LanesConfig, now: Timestamp) -> Self {
         let mut lane = Self::new(file.name.clone(), file.state.as_str());
         lane.add_file(file, modified, config, now);
         lane.finish()

@@ -3,11 +3,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::gate::{
     Change, Env, Gate, JobLog, Outcome, ProjectCaps, Request, Ticket,
 };
+use oxidepm_time::Timestamp;
 use serde_json::{json, Value};
 
 fn now(seconds: i64) -> Timestamp {

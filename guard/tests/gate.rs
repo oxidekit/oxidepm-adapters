@@ -4,8 +4,8 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env, Run};
+use oxidepm_time::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 
 const ONE_POOL: &str = "[slot_rules.build]\nmin_slots = 1\nmax_slots = 1\n";

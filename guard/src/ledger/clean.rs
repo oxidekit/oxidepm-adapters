@@ -449,7 +449,9 @@ impl Rules {
         }
         if self.min_days > 0 {
             let modified = Timestamp::from_unix(stat.st_mtime, stat.st_mtime_nsec as u32);
-            if modified.is_none_or(|time| (self.now - time).as_secs() / 86_400 < i64::from(self.min_days)) {
+            if modified
+                .is_none_or(|time| (self.now - time).as_secs() / 86_400 < i64::from(self.min_days))
+            {
                 return Err(Problem::Recent(path.to_owned()));
             }
         }

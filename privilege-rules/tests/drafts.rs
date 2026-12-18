@@ -2,10 +2,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::{scrub::digest_hex, state::StateDir};
 use oxidepm_adapter_privilege_rules::DraftService;
 use oxidepm_adapter_proto::messages::{ActorView, InvokeParams, InvokeResult};
+use oxidepm_time::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 
 const CONFIG: &str = "commands.json";
@@ -126,7 +126,11 @@ fn exact_entries_render_a_sorted_unvalidated_golden_draft() {
     );
     assert_eq!(
         first,
-        success(run(&service, &["generate"], now() + SignedDuration::from_secs(1)))
+        success(run(
+            &service,
+            &["generate"],
+            now() + SignedDuration::from_secs(1)
+        ))
     );
     assert_eq!(bytes, fs::read(state.join(DRAFT)).unwrap());
 

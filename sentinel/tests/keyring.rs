@@ -2,7 +2,6 @@ use std::future::pending;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::EventParams;
 use oxidepm_adapter_sentinel::config::Config;
 use oxidepm_adapter_sentinel::dbus;
@@ -11,6 +10,7 @@ use oxidepm_adapter_sentinel::rules::keyring::{self, History, State, Unknown};
 use oxidepm_adapter_sentinel::rules::logpat::LogRules;
 use oxidepm_adapter_sentinel::store::Store;
 use oxidepm_runtime_testkit::{wait_for, Env};
+use oxidepm_time::Timestamp;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixSocket, UnixStream};

@@ -3,12 +3,12 @@ use std::io;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use oxidepm_time::{Date, SignedDuration, Timestamp};
 use oxidepm_adapter_guard::{floors::Snapshot, holds::HoldRule, state::State};
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_core::fsutil::write_atomic;
 use oxidepm_core::{AppSpec, Runtime};
 use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env};
+use oxidepm_time::{Date, SignedDuration, Timestamp};
 use serde_json::{json, Value};
 
 fn hold() -> HoldRule {
@@ -34,7 +34,10 @@ fn refuses_expiry_at_or_before_creation() {
     let before = fs::read(&file).unwrap();
     let hold = hold();
 
-    for now in [hold.expires_at, hold.expires_at + SignedDuration::from_secs(1)] {
+    for now in [
+        hold.expires_at,
+        hold.expires_at + SignedDuration::from_secs(1),
+    ] {
         let error = state.add_hold(dir.path(), hold.clone(), now).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("expiry must be in the future"));

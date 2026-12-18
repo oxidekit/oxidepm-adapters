@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_sentinel::config::Config;
 use oxidepm_adapter_sentinel::rules::keyring;
 use oxidepm_runtime_testkit::{core_bins, wait_for, Env};
+use oxidepm_time::Timestamp;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;

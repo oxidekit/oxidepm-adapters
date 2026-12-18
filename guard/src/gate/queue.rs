@@ -4,10 +4,10 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::text::has_control;
 use oxidepm_core::fsutil::write_atomic;
 use oxidepm_core::validate::check_tag;
+use oxidepm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{valid_tag, Config, GateConfig, RetryConfig, MAX_GATE_LEASE_SECONDS};
@@ -396,10 +396,7 @@ impl Gate {
             next.log_path = Some(next_log);
         }
         next.created_at = now;
-        next.not_before = Some(
-            now.checked_add(delay)
-                .unwrap_or(Timestamp::MAX),
-        );
+        next.not_before = Some(now.checked_add(delay).unwrap_or(Timestamp::MAX));
         next.state = TicketState::Queued;
         next.granted_at = None;
         next.lease_expires_at = None;

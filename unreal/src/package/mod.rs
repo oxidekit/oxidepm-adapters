@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::Output;
+use oxidepm_time::Timestamp;
 use serde_json::{json, Value};
 
 use crate::flags::{self, Kind};

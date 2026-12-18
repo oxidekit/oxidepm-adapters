@@ -227,7 +227,8 @@ impl Sources {
         modified: Timestamp,
         now: Timestamp,
     ) -> Option<Timestamp> {
-        let stale = now - modified > SignedDuration::from_secs(self.stale_after_secs(source) as i64);
+        let stale =
+            now - modified > SignedDuration::from_secs(self.stale_after_secs(source) as i64);
         stale.then_some(modified)
     }
 

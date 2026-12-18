@@ -3,9 +3,9 @@
 use std::io;
 use std::path::Path;
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_core::approval::{sanitize_text, valid_id, Approval, ApprovalState};
+use oxidepm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 

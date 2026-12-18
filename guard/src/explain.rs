@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use oxidepm_time::{Precision, Timestamp};
 use oxidepm_adapter_guard::gate::{Snapshot, Ticket};
 use oxidepm_adapter_guard::holds::HoldRule;
+use oxidepm_time::{Precision, Timestamp};
 
 use crate::gate_service::ticket_hold;
 

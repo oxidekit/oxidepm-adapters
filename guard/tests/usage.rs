@@ -1,10 +1,10 @@
 use std::fs;
 use std::process::Command;
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_core::{AppSpec, Runtime};
 use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env};
+use oxidepm_time::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 
 #[test]
@@ -261,7 +261,8 @@ fn restart_keeps_crossings_and_clears_a_meter_that_went_stale_offline() {
     disable();
     let path = env.adapter_state_dir("guard").join("usage.json");
     let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    saved["meters"]["writers"]["received_at"] = json!(Timestamp::now() - SignedDuration::from_mins(31));
+    saved["meters"]["writers"]["received_at"] =
+        json!(Timestamp::now() - SignedDuration::from_mins(31));
     fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
     assert_eq!(app_status(&env, id)["hold_reason"], reason);
     enable();

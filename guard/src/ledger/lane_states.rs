@@ -4,9 +4,9 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use oxidepm_time::Timestamp;
 use oxidepm_core::fsutil::write_atomic;
 use oxidepm_core::validate::check_tag;
+use oxidepm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "lane-states.json";

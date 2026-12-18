@@ -330,7 +330,13 @@ impl Shared {
         let scan = self.source_scan.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _scan = scan;
-            Document::load(&apps, &snapshots, &sources, config, oxidepm_time::Timestamp::now())
+            Document::load(
+                &apps,
+                &snapshots,
+                &sources,
+                config,
+                oxidepm_time::Timestamp::now(),
+            )
         })
         .await
         .map_err(|_| {

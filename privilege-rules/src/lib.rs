@@ -15,7 +15,6 @@ use std::io;
 use std::path::{self, PathBuf};
 use std::time::Duration;
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use generated::Generated;
 use oxidepm_adapter_kit::actor::{require_human, require_live};
 use oxidepm_adapter_kit::scrub::clean_line;
@@ -23,6 +22,7 @@ use oxidepm_adapter_kit::state::StateDir;
 use oxidepm_adapter_proto::manifest::VerbTier;
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::Host;
+use oxidepm_time::{SignedDuration, Timestamp};
 use rule::{Config, Rule, Rules};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;

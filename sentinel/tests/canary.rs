@@ -7,9 +7,9 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use oxidepm_time::Timestamp;
 use oxidepm_core::{AppSpec, Runtime};
 use oxidepm_runtime_testkit::{hex, wait_for, Env};
+use oxidepm_time::Timestamp;
 use serde_json::{json, Value};
 
 mod support;

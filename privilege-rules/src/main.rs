@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_privilege_rules::DraftService;
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{run_with_host, Exit, Output, Service};
+use oxidepm_time::Timestamp;
 
 use tokio::{
     sync::Mutex,

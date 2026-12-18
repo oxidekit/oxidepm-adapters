@@ -4,8 +4,8 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_core::fsutil::write_atomic;
+use oxidepm_time::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::floors::Snapshot;
@@ -152,12 +152,7 @@ impl State {
         Ok(())
     }
 
-    pub fn lift_holds(
-        &mut self,
-        state_dir: &Path,
-        tag: &str,
-        now: Timestamp,
-    ) -> io::Result<usize> {
+    pub fn lift_holds(&mut self, state_dir: &Path, tag: &str, now: Timestamp) -> io::Result<usize> {
         let mut next = self.clone();
         next.holds.expire(now);
         let before = next.holds.active.len();

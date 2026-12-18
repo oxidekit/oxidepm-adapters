@@ -8,8 +8,8 @@ use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
-use oxidepm_time::Timestamp;
 use oxidepm_core::{AppSpec, Runtime};
+use oxidepm_time::Timestamp;
 use serde_json::{json, Value};
 use support::*;
 

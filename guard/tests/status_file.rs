@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::{Evaluator, Snapshot};
 use oxidepm_adapter_guard::publish::{
@@ -15,6 +14,7 @@ use oxidepm_adapter_guard::sample::{MetricValue, Reading as Value_, SWAP_METRIC}
 use oxidepm_adapter_guard::{Clock, Sample, Sampler};
 use oxidepm_core::{AppSpec, Runtime};
 use oxidepm_runtime_testkit::{wait_for, Adapter, Env};
+use oxidepm_time::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 
 const POOLS: &str = r#"

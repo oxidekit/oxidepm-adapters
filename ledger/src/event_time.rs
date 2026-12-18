@@ -106,22 +106,10 @@ mod tests {
         const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
 
         assert_eq!(display_time(0), "1970-01-01T00:00:00Z");
-        assert_eq!(
-            display_time(1_796_906_096_000),
-            "2026-12-10T12:34:56Z"
-        );
-        assert_eq!(
-            display_time(1_796_906_096_120),
-            "2026-12-10T12:34:56.120Z"
-        );
-        assert_eq!(
-            display_time(1_796_906_096_123),
-            "2026-12-10T12:34:56.123Z"
-        );
-        assert_eq!(
-            display_time(1_796_906_096_001),
-            "2026-12-10T12:34:56.001Z"
-        );
+        assert_eq!(display_time(1_796_906_096_000), "2026-12-10T12:34:56Z");
+        assert_eq!(display_time(1_796_906_096_120), "2026-12-10T12:34:56.120Z");
+        assert_eq!(display_time(1_796_906_096_123), "2026-12-10T12:34:56.123Z");
+        assert_eq!(display_time(1_796_906_096_001), "2026-12-10T12:34:56.001Z");
         assert_eq!(
             display_time(u64::MAX),
             format!("{} ms since the Unix epoch", u64::MAX)

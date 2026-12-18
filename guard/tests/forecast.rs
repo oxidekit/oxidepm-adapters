@@ -261,10 +261,10 @@ const LANE_FLOOR: &str = "
 fn a_ticket_waits_for_the_mount_to_exit_hysteresis() {
     use std::time::{Duration, Instant};
 
-    use oxidepm_time::Timestamp;
     use oxidepm_adapter_guard::config::Config;
     use oxidepm_adapter_guard::floors::{Evaluator, GuardLevel, Snapshot};
     use oxidepm_adapter_guard::gate::{Env, Gate, ProjectCaps, Request};
+    use oxidepm_time::Timestamp;
 
     let config = Config::parse(LANE_FLOOR).unwrap();
     let start = Instant::now();
@@ -444,10 +444,10 @@ fn hard_floor_is_published_and_audited_and_the_series_flushes() {
 fn hard_floor_notes_are_spaced_per_mount_across_restart() {
     use std::time::{Duration, Instant};
 
-    use oxidepm_time::{SignedDuration, Timestamp};
     use oxidepm_adapter_guard::config::Config;
     use oxidepm_adapter_guard::floors::Evaluator;
     use oxidepm_adapter_guard::state::State;
+    use oxidepm_time::{SignedDuration, Timestamp};
 
     let config = Config::parse(LANE_FLOOR).unwrap();
     let dir = tempfile::tempdir().unwrap();

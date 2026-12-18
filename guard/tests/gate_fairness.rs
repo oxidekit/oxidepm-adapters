@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::slice::from_ref;
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::gate::{Change, Env, Gate, Outcome, ProjectCaps, Request, TicketState};
+use oxidepm_time::Timestamp;
 
 fn now(seconds: i64) -> Timestamp {
     Timestamp::from_unix(1_900_000_000 + seconds, 0).unwrap()

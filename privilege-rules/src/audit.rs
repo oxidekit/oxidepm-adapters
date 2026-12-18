@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fmt::Write, time::Duration};
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::state::StateDir;
+use oxidepm_time::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -192,7 +192,9 @@ fn observe(
     // A configured rule can be due soon even when there has been no installation.
     let mut expiry = current.map_or_else(BTreeMap::new, |file| file.rule_expiries.clone());
     if let Some(attestation) = &receipt.attestation {
-        if now - attestation.at > SignedDuration::from_hours(i64::from(settings.attest_max_age_days) * 24) {
+        if now - attestation.at
+            > SignedDuration::from_hours(i64::from(settings.attest_max_age_days) * 24)
+        {
             items.insert(Kind::AttestationStale, Vec::new());
         }
         if receipt
@@ -230,11 +232,7 @@ fn observe(
     items
 }
 
-pub(crate) fn run(
-    state: &StateDir,
-    settings: Settings,
-    now: Timestamp,
-) -> Result<Value, Fault> {
+pub(crate) fn run(state: &StateDir, settings: Settings, now: Timestamp) -> Result<Value, Fault> {
     let mut audit = Audit::load(state)?;
     let receipt = Receipt::load(state)?;
     let interval = SignedDuration::from_mins(i64::from(MIN_INTERVAL_MINUTES));

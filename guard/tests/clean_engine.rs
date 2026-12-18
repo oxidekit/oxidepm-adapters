@@ -3,7 +3,6 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_guard::config::{Config, LedgerConfig};
 use oxidepm_adapter_guard::ledger::clean::{CleanReport, Cleaner, Hooks, Outcome};
 use oxidepm_adapter_guard::ledger::lane_states::{LaneRecord, LaneState, LaneStates};
@@ -11,6 +10,7 @@ use oxidepm_adapter_guard::ledger::plan::{CleanConfig, Plan};
 use oxidepm_adapter_guard::ledger::protect::Protection;
 use oxidepm_adapter_guard::ledger::scan::{Budget, LaneScan, Step};
 use oxidepm_adapter_guard::ledger::{LaneReport, Report};
+use oxidepm_time::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 

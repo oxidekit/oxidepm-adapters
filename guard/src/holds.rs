@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::{messages::ActorView, text::has_control};
+use oxidepm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::config::valid_tag;

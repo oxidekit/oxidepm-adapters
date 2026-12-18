@@ -158,12 +158,7 @@ pub(super) struct Known {
 }
 
 impl Known {
-    pub(super) fn new(
-        test: String,
-        reason: &str,
-        expires: &str,
-        today: Date,
-    ) -> io::Result<Self> {
+    pub(super) fn new(test: String, reason: &str, expires: &str, today: Date) -> io::Result<Self> {
         if reason.trim().is_empty() || reason.chars().count() > 200 {
             return Err(usage("--reason must have 1 to 200 characters"));
         }

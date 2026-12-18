@@ -554,9 +554,15 @@ mod tests {
             (123_456_789, 1_796_906_096_123),
         ] {
             let instant = at(BASE, nanos);
-            let path =
-                choose_archive(root.path(), root.path(), instant, "0123456789", "-low", true)
-                    .unwrap();
+            let path = choose_archive(
+                root.path(),
+                root.path(),
+                instant,
+                "0123456789",
+                "-low",
+                true,
+            )
+            .unwrap();
             assert_eq!(
                 path,
                 root.path().join("20261210-123456-01234567-low"),

@@ -10,8 +10,8 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use oxidepm_time::{Precision, SignedDuration, Timestamp};
 use oxidepm_core::fsutil::write_atomic;
+use oxidepm_time::{Precision, SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::floors::{GuardLevel, Level, Status};
@@ -248,9 +248,7 @@ impl PublicGate {
                 "ticket={} state=running position=0 pool={} reason=- lease_expires={}",
                 entry.ticket,
                 entry.class,
-                entry
-                    .lease_expires
-                    .rfc3339(Precision::Auto)
+                entry.lease_expires.rfc3339(Precision::Auto)
             );
         }
         text
@@ -262,12 +260,7 @@ pub fn reason_token(reason: &str) -> String {
 }
 
 impl PublicStatus {
-    pub fn new(
-        status: &Status,
-        holds: &[HoldRule],
-        interval_seconds: u32,
-        now: Timestamp,
-    ) -> Self {
+    pub fn new(status: &Status, holds: &[HoldRule], interval_seconds: u32, now: Timestamp) -> Self {
         let mut holds: Vec<_> = holds
             .iter()
             .map(|rule| PublicHold {

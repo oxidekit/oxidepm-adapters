@@ -749,11 +749,7 @@ fn audit_covers_guard_and_handler_refusals_without_request_data() {
     }
     for event in &events {
         assert_eq!(event.as_object().unwrap().len(), 4);
-        event["at"]
-            .as_str()
-            .unwrap()
-            .parse::<Timestamp>()
-            .unwrap();
+        event["at"].as_str().unwrap().parse::<Timestamp>().unwrap();
     }
     let file = env.state_dir().join("audit.jsonl");
     assert_eq!(

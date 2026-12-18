@@ -4,9 +4,9 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::state::StateDir;
 use oxidepm_core::approval::valid_id;
+use oxidepm_time::Timestamp;
 use rustix::fs::{open, openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 

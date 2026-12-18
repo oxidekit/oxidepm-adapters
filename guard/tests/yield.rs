@@ -3,8 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env, Run};
+use oxidepm_time::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 
 fn guard_env() -> Env {

@@ -39,7 +39,10 @@ mod tests {
             ..RetryConfig::default()
         };
         for (attempt, seconds) in (1..).zip([30, 60, 120, 240, 300, 300]) {
-            assert_eq!(delay(config, attempt, 0), SignedDuration::from_secs(seconds));
+            assert_eq!(
+                delay(config, attempt, 0),
+                SignedDuration::from_secs(seconds)
+            );
         }
     }
 
@@ -51,6 +54,9 @@ mod tests {
         assert_eq!(delay(config, 5, 0), SignedDuration::from_secs(240));
         assert_eq!(delay(config, 5, u32::MAX), SignedDuration::from_secs(360));
         let middle = delay(config, 5, u32::MAX / 2);
-        assert!((SignedDuration::from_millis(299_999)..=SignedDuration::from_secs(300)).contains(&middle));
+        assert!(
+            (SignedDuration::from_millis(299_999)..=SignedDuration::from_secs(300))
+                .contains(&middle)
+        );
     }
 }

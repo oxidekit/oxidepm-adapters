@@ -116,9 +116,7 @@ mod tests {
         };
 
         for &(text, strict, _) in cases::TIMESTAMP_CASES {
-            let now = strict
-                .and_then(|(s, n)| try_at(s, n))
-                .unwrap_or(fixed_now);
+            let now = strict.and_then(|(s, n)| try_at(s, n)).unwrap_or(fixed_now);
             assert_eq!(accepts_at(text, now), strict.is_some(), "case {text:?}");
         }
         for &(text, strict, _) in cases::LEAP_SECOND_CASES {
@@ -128,9 +126,7 @@ mod tests {
             assert_eq!(accepts_at(text, now), strict.is_some(), "leap {text:?}");
         }
         for &(text, strict, _) in cases::FAR_CASES {
-            let now = strict
-                .and_then(|(s, n)| try_at(s, n))
-                .unwrap_or(fixed_now);
+            let now = strict.and_then(|(s, n)| try_at(s, n)).unwrap_or(fixed_now);
             if accepts_at(text, now) {
                 assert!(strict.is_some(), "far {text:?}");
             }

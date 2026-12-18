@@ -1,8 +1,8 @@
 use std::time::Duration;
 
-use oxidepm_time::{Precision, SignedDuration, Timestamp};
 use oxidepm_adapter_sdk::Host;
 use oxidepm_adapter_sentinel::rules::logpat::{Action, LogMatch};
+use oxidepm_time::{Precision, SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::{json, Value};
 

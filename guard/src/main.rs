@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use admission::{Admission, HoldStatus, Store};
 use async_trait::async_trait;
-use oxidepm_time::Timestamp;
 use cleanup::Cleanup;
 use gate_service::{GateService, Machine};
 use oxidepm_adapter_guard::approvals::ApprovalLink;
@@ -30,6 +29,7 @@ use oxidepm_adapter_guard::state::State;
 use oxidepm_adapter_guard::{Clock, Sampler};
 use oxidepm_adapter_proto::messages::{EventParams, InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::{run_with_host, Exit, Host, Output, Service};
+use oxidepm_time::Timestamp;
 use tokio::sync::{mpsc as async_mpsc, watch, Mutex as AsyncMutex, Notify};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, MissedTickBehavior};
@@ -80,8 +80,10 @@ impl Monitor {
         };
         let dir = self.store.dir.clone();
         let config = self.forecast;
-        let Ok(mut series) =
-            task::spawn_blocking(move || Series::load(&dir, config, Timestamp::now().unix_seconds())).await
+        let Ok(mut series) = task::spawn_blocking(move || {
+            Series::load(&dir, config, Timestamp::now().unix_seconds())
+        })
+        .await
         else {
             return;
         };
@@ -112,7 +114,9 @@ impl Monitor {
                         Vec::new()
                     }
                 };
-                if let Err(error) = series.save_if_due(&self.store.dir, Timestamp::now().unix_seconds()) {
+                if let Err(error) =
+                    series.save_if_due(&self.store.dir, Timestamp::now().unix_seconds())
+                {
                     eprintln!("guard: could not save series.json: {error}");
                 }
                 (self, series, notes)

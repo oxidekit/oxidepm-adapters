@@ -4,9 +4,9 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_core::{fsutil::write_atomic, validate::check_tag};
+use oxidepm_time::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use super::Gate;

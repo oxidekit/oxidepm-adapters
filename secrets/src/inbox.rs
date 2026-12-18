@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::scrub::clean_line;
 use oxidepm_adapter_sdk::{HostError, Output};
 use oxidepm_core::actor::is_valid_label;
 use oxidepm_core::approval::{payload_digest, valid_id, Approval, ApprovalState};
+use oxidepm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -413,7 +413,6 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use oxidepm_time::SignedDuration;
     use oxidepm_adapter_proto::limits::Limits;
     use oxidepm_adapter_proto::manifest::Kind;
     use oxidepm_adapter_proto::messages::{
@@ -423,6 +422,7 @@ mod tests {
     use oxidepm_adapter_proto::permissions::{HostLevel, HostScope};
     use oxidepm_adapter_proto::{AsyncFrameReader, Frame, Read};
     use oxidepm_adapter_sdk::{run_session_on, Host, Output, Service};
+    use oxidepm_time::SignedDuration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 

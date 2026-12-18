@@ -4,9 +4,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::scrub::clean_line;
 use oxidepm_adapter_kit::state::StateDir;
+use oxidepm_time::Timestamp;
 use serde_json::{json, Value};
 
 use crate::advertisement::{monitored, valid_ref};

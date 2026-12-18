@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::{GuardLevel, Status};
 use oxidepm_adapter_guard::gate::override_mode::{OverrideTime, Overrides};
@@ -16,6 +15,7 @@ use oxidepm_adapter_guard::ledger::Report as LedgerReport;
 use oxidepm_adapter_guard::publish::{
     sample_max_age_seconds, PublicGate, PublicOverride, PublicStatus, Publisher,
 };
+use oxidepm_time::Timestamp;
 use tokio::sync::{watch, Notify};
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};

@@ -2,7 +2,6 @@ mod support;
 
 use std::path::Path;
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_kit::state::StateDir;
 use oxidepm_adapter_privilege_rules::DraftService;
 use oxidepm_adapter_proto::{
@@ -10,6 +9,7 @@ use oxidepm_adapter_proto::{
     messages::{ActorView, InvokeParams},
 };
 use oxidepm_runtime_testkit::wait_for;
+use oxidepm_time::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 use support::{approve, enabled, successful, NAME};
 
@@ -153,7 +153,13 @@ async fn changed_rules_after_attestation_show_drift() {
     run(&service, now, &["attest", &digest]).await;
     assert!(item(&run(&service, now, &["audit"]).await, "drift").is_none());
     let later = now + SignedDuration::from_hours(1);
-    add(&service, later, "REPORT", SignedDuration::from_hours(8 * 24)).await;
+    add(
+        &service,
+        later,
+        "REPORT",
+        SignedDuration::from_hours(8 * 24),
+    )
+    .await;
     let report = run(&service, later, &["audit", "--json"]).await;
     assert_eq!(changes(&report), [("new", "drift")]);
     assert_eq!(item(&report, "drift").unwrap()["age_seconds"], 0);
@@ -229,7 +235,10 @@ async fn items_do_not_repeat_and_resolve() {
         changes(&run(&service, twenty, &["audit"]).await),
         [("resolved", "drift")]
     );
-    assert!(changes(&run(&service, twenty + SignedDuration::from_mins(10), &["audit"]).await).is_empty());
+    assert!(
+        changes(&run(&service, twenty + SignedDuration::from_mins(10), &["audit"]).await)
+            .is_empty()
+    );
 }
 
 #[tokio::test]

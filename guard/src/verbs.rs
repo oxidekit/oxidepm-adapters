@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxidepm_time::{Precision, Timestamp};
 use oxidepm_adapter_guard::approvals::ApprovalError;
 use oxidepm_adapter_guard::config::{valid_path, Config};
 use oxidepm_adapter_guard::gate::override_mode::{
@@ -27,6 +26,7 @@ use oxidepm_adapter_proto::Limits;
 use oxidepm_adapter_sdk::Output;
 use oxidepm_core::approval::{sanitize_text, valid_id};
 use oxidepm_core::validate::{check_app_name, check_tag};
+use oxidepm_time::{Precision, Timestamp};
 use serde_json::{json, Value};
 use tokio::{task, time};
 
@@ -636,7 +636,12 @@ impl Guard {
             ["--leftovers"] | ["--leftovers", "--json"] | ["--json", "--leftovers"] => {
                 let states = LaneStates::load(&self.store.dir).map_err(lane_state_error)?;
                 let report = self.ledger.borrow();
-                let rows = leftovers::rows(&report, &states, self.reclaim_min_age_days, Timestamp::now());
+                let rows = leftovers::rows(
+                    &report,
+                    &states,
+                    self.reclaim_min_age_days,
+                    Timestamp::now(),
+                );
                 let result = json!({"rows": rows});
                 let text = if args.contains(&"--json") {
                     format!("{result}\n")
@@ -1531,7 +1536,12 @@ mod tests {
         });
 
         cases::check_timestamp_reader(cases::Profile::Strict, |text| {
-            match YieldCommand::parse(&["start", "proj", "--slots", "1", "--until", text], actor.clone()).ok()? {
+            match YieldCommand::parse(
+                &["start", "proj", "--slots", "1", "--until", text],
+                actor.clone(),
+            )
+            .ok()?
+            {
                 YieldCommand::Start {
                     until: Some(Until::At(at)),
                     ..

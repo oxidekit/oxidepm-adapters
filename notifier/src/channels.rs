@@ -472,7 +472,8 @@ mod tests {
         );
 
         for nanos in [0, 120_000_000, 123_400_000, 123_456_780, 123_456_789] {
-            let (body, signed) = build_webhook_payload(&alert, Some("s3cret"), at(BASE, nanos)).unwrap();
+            let (body, signed) =
+                build_webhook_payload(&alert, Some("s3cret"), at(BASE, nanos)).unwrap();
             assert_eq!(body, expected_body, "nanos={nanos}");
             let (unix, sig) = signed.unwrap();
             assert_eq!(unix, "1796906096", "nanos={nanos}");
@@ -492,7 +493,10 @@ mod tests {
             epoch_sig,
             format!(
                 "v1={}",
-                known("s3cret", &format!("0.{}", std::str::from_utf8(&epoch_body).unwrap()))
+                known(
+                    "s3cret",
+                    &format!("0.{}", std::str::from_utf8(&epoch_body).unwrap())
+                )
             )
         );
 

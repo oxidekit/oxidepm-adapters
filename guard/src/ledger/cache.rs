@@ -5,8 +5,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use oxidepm_time::Timestamp;
 use oxidepm_core::fsutil::write_atomic;
+use oxidepm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::protect::Protection;

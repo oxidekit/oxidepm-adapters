@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::approval::ApprovalClient;
 use oxidepm_adapter_proto::codes;
 use oxidepm_adapter_proto::messages::{
@@ -12,6 +11,7 @@ use oxidepm_adapter_proto::ErrorObject;
 use oxidepm_adapter_sdk::Host;
 use oxidepm_core::approval::ApprovalState;
 use oxidepm_core::validate::check_app_name;
+use oxidepm_time::Timestamp;
 
 use crate::decide::{binding_digest, decide, Recipient, KIND};
 use crate::policy::valid_name;
@@ -360,7 +360,6 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use oxidepm_time::SignedDuration;
     use oxidepm_adapter_proto::limits::Limits;
     use oxidepm_adapter_proto::manifest::Kind;
     use oxidepm_adapter_proto::messages::{
@@ -371,6 +370,7 @@ mod tests {
     use oxidepm_adapter_proto::{AsyncFrameReader, Frame, Read};
     use oxidepm_adapter_sdk::{run_session_on, Host, Output, Service};
     use oxidepm_core::approval::Approval;
+    use oxidepm_time::SignedDuration;
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;

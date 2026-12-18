@@ -5,9 +5,9 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_core::fsutil::write_atomic;
+use oxidepm_time::Timestamp;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::UsageConfig;
@@ -240,11 +240,7 @@ impl UsageTracker {
         Ok(events)
     }
 
-    pub fn status(
-        &self,
-        settings: &BTreeMap<String, UsageConfig>,
-        now: Timestamp,
-    ) -> UsageStatus {
+    pub fn status(&self, settings: &BTreeMap<String, UsageConfig>, now: Timestamp) -> UsageStatus {
         UsageStatus {
             meters: settings
                 .iter()
@@ -379,13 +375,13 @@ impl Meter {
         }
         if let Some((threshold, tag)) = config.stop_writers() {
             if percent >= threshold {
-                self.writers = now
-                    .checked_add(config.stale_after() * 2)
-                    .map(|expires_at| WriterLease {
-                        tag: tag.into(),
-                        threshold,
-                        expires_at,
-                    });
+                self.writers =
+                    now.checked_add(config.stale_after() * 2)
+                        .map(|expires_at| WriterLease {
+                            tag: tag.into(),
+                            threshold,
+                            expires_at,
+                        });
             } else if percent.below(threshold, config.margin_points) {
                 self.writers = None;
             }

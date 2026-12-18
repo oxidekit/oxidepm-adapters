@@ -10,9 +10,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_proto::{trusted_comment_for, Index, Manifest, ValidateCtx, INDEX_MAX_BYTES};
 use oxidepm_fetch::{extract_tar_gz, ExtractLimits};
+use oxidepm_time::{SignedDuration, Timestamp};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -602,8 +602,7 @@ mod tests {
             let got_doc = std::fs::read_to_string(&built.index_path).unwrap();
             assert_eq!(got_doc, expected_doc, "nanos={nanos}");
             assert_eq!(
-                built.trusted_comment,
-                "index sequence=7 generated=2026-12-10T12:34:56Z",
+                built.trusted_comment, "index sequence=7 generated=2026-12-10T12:34:56Z",
                 "nanos={nanos}"
             );
         }

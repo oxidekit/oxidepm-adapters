@@ -1,12 +1,12 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::EventParams;
 use oxidepm_adapter_sentinel::config::Config;
 use oxidepm_adapter_sentinel::delta::Engine;
 use oxidepm_adapter_sentinel::rules::logpat::{Action, LogRules};
 use oxidepm_adapter_sentinel::store::Store;
+use oxidepm_time::Timestamp;
 use serde_json::{json, Value};
 
 const NOW: u64 = 1_800_000_000_000;

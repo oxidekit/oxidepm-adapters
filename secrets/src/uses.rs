@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
 
-use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::text::is_sha256_hex;
 use oxidepm_core::approval::{valid_id, Approval};
+use oxidepm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::decide::Recipient;
