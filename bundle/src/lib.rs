@@ -539,4 +539,73 @@ mod tests {
         std::fs::write(ok.manifest_dir.join("manifest.json"), "{}").unwrap();
         assert!(build(&out, &[ok], &options()).is_err());
     }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn valid_days(days: i64) -> Duration {
+        Duration::days(days)
+    }
+
+    #[test]
+    fn index_json_document_and_trusted_comment_are_pinned_for_fixed_options() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        let tmp = tempfile::tempdir().unwrap();
+        let input = adapter_dir(tmp.path(), "alpha", "0.1.0", r#"["ui"]"#);
+
+        let manifest_bytes = std::fs::read(input.manifest_dir.join("manifest.json")).unwrap();
+        let exe_bytes = std::fs::read(&input.exe).unwrap();
+        let expected_archive = archive(&manifest_bytes, "oxidepm-alpha", &exe_bytes).unwrap();
+        let expected_doc = serde_json::to_string_pretty(&json!({
+            "schema": 1,
+            "sequence": 7,
+            "generated": "2026-12-10T12:34:56Z",
+            "expires": "2027-03-10T12:34:56Z",
+            "revoked": [],
+            "adapters": [{
+                "name": "alpha",
+                "kind": "tool",
+                "tags": ["ui"],
+                "summary": "The alpha adapter.",
+                "description": "Made for the bundle tests.",
+                "releases": [{
+                    "version": "0.1.0",
+                    "released": "2026-12-10",
+                    "min_daemon": "0.1.0",
+                    "protocol": [1],
+                    "yanked": false,
+                    "artifacts": {
+                        "x86_64-unknown-linux-gnu": {
+                            "url": "https://example.org/releases/alpha-0.1.0.tar.gz",
+                            "size": expected_archive.len(),
+                            "sha256": hex(&expected_archive),
+                            "exe_sha256": hex(&exe_bytes),
+                            "manifest_sha256": hex(&manifest_bytes),
+                        }
+                    }
+                }]
+            }]
+        }))
+        .unwrap();
+
+        for nanos in [0, 120_000_000, 123_400_000, 123_456_780, 123_456_789] {
+            let out = tmp.path().join(format!("out-{nanos}"));
+            let opts = Options {
+                target: "x86_64-unknown-linux-gnu".into(),
+                url_base: "https://example.org/releases".into(),
+                sequence: 7,
+                generated: at(BASE, nanos),
+                valid_for: valid_days(90),
+            };
+            let built = build(&out, std::slice::from_ref(&input), &opts).unwrap();
+            let got_doc = std::fs::read_to_string(&built.index_path).unwrap();
+            assert_eq!(got_doc, expected_doc, "nanos={nanos}");
+            assert_eq!(
+                built.trusted_comment,
+                "index sequence=7 generated=2026-12-10T12:34:56Z",
+                "nanos={nanos}"
+            );
+        }
+    }
 }
