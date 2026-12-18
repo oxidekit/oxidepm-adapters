@@ -123,9 +123,8 @@ fn labels_consistent_failures_and_regressions_between_scans() {
 #[test]
 fn a_known_failure_stops_being_excused_after_expiry() {
     let project = Project::new();
-    let tomorrow = chrono::Utc::now()
-        .date_naive()
-        .succ_opt()
+    let tomorrow = oxidepm_time::Date::today_utc()
+        .checked_add_days(1)
         .unwrap()
         .to_string();
     let entry = |expires| {

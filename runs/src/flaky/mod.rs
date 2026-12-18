@@ -134,7 +134,7 @@ fn run_scan(state: &Path, cwd: &Path, name: &str, request: &ScanRequest) -> io::
     if let Some(mut history) = store.history()? {
         config.previously_passing = history.previous_passes()?;
     }
-    let today = chrono::Utc::now().date_naive();
+    let today = oxidepm_time::Date::today_utc();
     config.known = store
         .known()?
         .into_iter()
@@ -211,7 +211,7 @@ fn known(state: &Path, sub: &str, args: &[String], dry_run: bool) -> io::Result<
     match (sub, rest) {
         ("list", []) => {
             let list = store.known()?;
-            let today = chrono::Utc::now().date_naive();
+            let today = oxidepm_time::Date::today_utc();
             let known: Vec<_> = list
                 .values()
                 .take(30)
@@ -264,7 +264,7 @@ fn known(state: &Path, sub: &str, args: &[String], dry_run: bool) -> io::Result<
                 return Err(usage(USAGE));
             }
             let entry =
-                storage::Known::new(test, &reason, &expires, chrono::Utc::now().date_naive())?;
+                storage::Known::new(test, &reason, &expires, oxidepm_time::Date::today_utc())?;
             if dry_run {
                 return Ok(Reply {
                     text: "dry run: would save the known test\n".into(),

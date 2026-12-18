@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use chrono::NaiveDate;
+use oxidepm_time::Date;
 use regex::{Regex, RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -70,7 +70,7 @@ pub(super) struct Artifacts {
 #[derive(Clone, Serialize)]
 pub(super) struct KnownRed {
     pub reason: String,
-    pub expires: NaiveDate,
+    pub expires: Date,
 }
 
 #[derive(Deserialize)]
@@ -360,9 +360,9 @@ fn compile_known_red(entries: Vec<RawKnownRed>) -> io::Result<BTreeMap<CheckId, 
             Expiry::Toml(date) => date.to_string(),
         };
         let invalid_date = || usage("known-red expiry must be a calendar date in YYYY-MM-DD form");
-        let expires = NaiveDate::parse_from_str(&text, "%Y-%m-%d").map_err(|_| invalid_date())?;
+        let expires = Date::parse_ymd_pattern(&text).map_err(|_| invalid_date())?;
         if text.len() != 10
-            || expires.format("%Y-%m-%d").to_string() != text
+            || expires.to_string() != text
             || !printable(&entry.reason, 160)
         {
             return Err(usage(
@@ -398,12 +398,11 @@ mod tests {
         ));
     }
 
-    fn day(year: i32, month: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    fn day(year: i32, month: u32, day: u32) -> Date {
+        Date::from_ymd(year, month, day).unwrap()
     }
 
-    fn ymd(date: NaiveDate) -> (i32, u32, u32) {
-        use chrono::Datelike;
+    fn ymd(date: Date) -> (i32, u32, u32) {
         (date.year(), date.month(), date.day())
     }
 

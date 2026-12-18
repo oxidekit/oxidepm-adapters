@@ -8,11 +8,11 @@ description = "OxidePM adapter: run work under caps and keep an append-only run 
 
 [dependencies]
 async-trait = { workspace = true }
-chrono = { workspace = true }
 libc = "0.2"
 oxidepm-adapter-proto = { workspace = true }
 oxidepm-adapter-runs-kit = { path = "../runs-kit" }
 oxidepm-adapter-sdk = { path = "../sdk" }
+oxidepm-time = { workspace = true }
 regex = "1"
 rustix = { version = "1.1.6", features = ["fs"] }
 serde = { workspace = true }

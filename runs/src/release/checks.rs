@@ -1,7 +1,7 @@
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 
-use chrono::NaiveDate;
+use oxidepm_time::Date;
 use serde::Serialize;
 
 use super::evidence::{self, Problem};
@@ -83,7 +83,7 @@ impl Check {
             reason,
         }
     }
-    pub fn annotate(&mut self, known: &KnownRed, today: NaiveDate) {
+    pub fn annotate(&mut self, known: &KnownRed, today: Date) {
         if self.status != Status::Fail {
             return;
         }

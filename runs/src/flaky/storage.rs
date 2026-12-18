@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use chrono::{Days, NaiveDate};
+use oxidepm_time::Date;
 use serde::{Deserialize, Serialize};
 
 use super::ScanResult;
@@ -153,7 +153,7 @@ impl Drop for Store {
 pub(super) struct Known {
     pub(super) test: String,
     pub(super) reason: String,
-    pub(super) expires: NaiveDate,
+    pub(super) expires: Date,
     pub(super) added_ms: u64,
 }
 
@@ -162,7 +162,7 @@ impl Known {
         test: String,
         reason: &str,
         expires: &str,
-        today: NaiveDate,
+        today: Date,
     ) -> io::Result<Self> {
         if reason.trim().is_empty() || reason.chars().count() > 200 {
             return Err(usage("--reason must have 1 to 200 characters"));
@@ -171,12 +171,12 @@ impl Known {
         if reason.trim().is_empty() {
             return Err(usage("--reason must have 1 to 200 characters"));
         }
-        let expiry = NaiveDate::parse_from_str(expires, "%Y-%m-%d")
+        let expiry = Date::parse_ymd_pattern(expires)
             .ok()
-            .filter(|date| expires.len() == 10 && date.format("%Y-%m-%d").to_string() == expires)
+            .filter(|date| expires.len() == 10 && date.to_string() == expires)
             .ok_or_else(|| usage("--expires must be a date in YYYY-MM-DD format"))?;
         let last = today
-            .checked_add_days(Days::new(90))
+            .checked_add_days(90)
             .ok_or_else(|| invalid("invalid current date"))?;
         if expiry > last {
             return Err(usage("--expires may be at most 90 days ahead"));
@@ -373,7 +373,7 @@ mod tests {
 
     #[test]
     fn dates_allow_ninety_days_and_require_the_documented_format() {
-        let now = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let now = Date::from_ymd(2026, 12, 3).unwrap();
         assert!(Known::new("name".into(), "reason", "2027-03-03", now).is_ok());
         assert!(Known::new("name".into(), "reason", "2027-03-04", now).is_err());
         assert!(Known::new("name".into(), "reason", "2027-3-03", now).is_err());
@@ -388,12 +388,11 @@ mod tests {
         ));
     }
 
-    fn day(year: i32, month: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    fn day(year: i32, month: u32, day: u32) -> Date {
+        Date::from_ymd(year, month, day).unwrap()
     }
 
-    fn ymd(date: NaiveDate) -> (i32, u32, u32) {
-        use chrono::Datelike;
+    fn ymd(date: Date) -> (i32, u32, u32) {
         (date.year(), date.month(), date.day())
     }
 

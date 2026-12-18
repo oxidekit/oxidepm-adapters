@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use chrono::Utc;
+use oxidepm_time::Date;
 use oxidepm_adapter_proto::messages::InvokeParams;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -155,7 +155,7 @@ fn check_local(state: &Path, cwd: &Path, spec: &Spec) -> io::Result<Reply> {
     let (artifact_check, artifacts) = artifacts::check(spec.artifacts.as_ref(), started);
     let mut checks = checks::repository(spec, &git, snapshot.as_ref(), tree.as_ref());
     checks.extend([scan_check, artifact_check]);
-    let today = Utc::now().date_naive();
+    let today = Date::today_utc();
     for check in &mut checks {
         if let Some(known) = spec.known_red.get(&check.id) {
             check.annotate(known, today);
