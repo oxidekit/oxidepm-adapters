@@ -460,3 +460,108 @@ fn gate(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    type ConfigTime = chrono::DateTime<chrono::FixedOffset>;
+
+    fn try_at(secs: i64, nanos: u32) -> Option<ConfigTime> {
+        chrono::DateTime::from_timestamp(secs, nanos).map(|dt| dt.fixed_offset())
+    }
+
+    fn parts(time: ConfigTime) -> (i64, u32) {
+        (time.timestamp(), time.timestamp_subsec_nanos())
+    }
+
+    fn base_repo(date_min: Option<ConfigTime>, date_max: Option<ConfigTime>) -> Repo {
+        Repo {
+            name: "r".into(),
+            path: "/srv/r".into(),
+            base: "origin/main".into(),
+            frozen: Vec::new(),
+            ceilings: Vec::new(),
+            total_max_lines: None,
+            author_allow: vec!["Alice".into()],
+            date_min,
+            date_max,
+            max_bundle_bytes: 1024,
+            bundle_gates: BundleGates::Fail,
+            ci: None,
+        }
+    }
+
+    #[test]
+    fn config_date_window_reads_with_the_relaxed_rfc3339_profile() {
+        cases::check_timestamp_reader(cases::Profile::Relaxed, |text| {
+            let quoted = toml::Value::String(text.to_string()).to_string();
+            let raw = format!(
+                "[[repo]]\nname = \"r\"\npath = \"/srv/r\"\ndate_min = {quoted}\ndate_max = {quoted}\n"
+            );
+            let cfg: Config = toml::from_str(&raw).ok()?;
+            let repo = cfg.repo("r").ok()?;
+            let min = repo.date_min?;
+            let max = repo.date_max?;
+            assert_eq!(parts(min), parts(max));
+            Some(parts(min))
+        });
+    }
+
+    #[test]
+    fn commit_dates_read_with_the_strict_rfc3339_profile() {
+        cases::check_timestamp_filter(cases::Profile::Strict, |text, (secs, nanos)| {
+            let Some(min) = try_at(secs, nanos) else {
+                return false;
+            };
+            let repo = base_repo(Some(min), None);
+            check_identities(
+                &repo,
+                &[[
+                    "0123456789abcdef",
+                    "Alice",
+                    "alice@example.invalid",
+                    text,
+                    "Alice",
+                    "alice@example.invalid",
+                    text,
+                ]],
+            )
+            .is_ok()
+        });
+    }
+
+    #[test]
+    fn commit_dates_respect_window_bounds_across_offsets() {
+        let min = try_at(1_796_906_096, 123_400_000).unwrap();
+        let max = try_at(1_796_906_096, 123_456_789).unwrap();
+        let repo = base_repo(Some(min), Some(max));
+        let commit = |date: &str| {
+            check_identities(
+                &repo,
+                &[[
+                    "0123456789abcdef",
+                    "Alice",
+                    "alice@example.invalid",
+                    date,
+                    "Alice",
+                    "alice@example.invalid",
+                    date,
+                ]],
+            )
+        };
+        assert!(commit("2026-12-10T12:34:56.123400Z").is_ok());
+        assert!(commit("2026-12-10T14:34:56.123456789+02:00").is_ok());
+        assert!(commit("2026-12-10T12:34:56.123399999Z").is_err());
+        assert!(commit("2026-12-10T12:34:56.123456790Z").is_err());
+    }
+}
