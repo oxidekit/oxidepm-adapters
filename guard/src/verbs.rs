@@ -848,9 +848,7 @@ impl Guard {
         match args {
             ["add", tag, "--reason", reason, "--until", expires]
             | ["add", tag, "--until", expires, "--reason", reason] => {
-                let expires_at = DateTime::parse_from_rfc3339(expires)
-                    .map_err(|_| "hold expiry must be an RFC 3339 timestamp".to_string())?
-                    .to_utc();
+                let expires_at = parse_hold_expiry(expires)?;
                 let rule = HoldRule {
                     tag: (*tag).into(),
                     reason: (*reason).into(),
@@ -1406,4 +1404,141 @@ fn rule_line(rule: &HoldRule) -> String {
         rule.owner.label,
         rule.reason
     )
+}
+
+fn parse_hold_expiry(expires: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(expires)
+        .map_err(|_| "hold expiry must be an RFC 3339 timestamp".to_string())
+        .map(|time| time.to_utc())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidepm_adapter_guard::ledger::cache::{Accuracy, Figure, Reach};
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn parts(time: DateTime<Utc>) -> (i64, u32) {
+        (time.timestamp(), time.timestamp_subsec_nanos())
+    }
+
+    #[test]
+    fn verbs_timestamp_formats_and_parsers_are_pinned() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        let actor = ActorView {
+            class: "human".into(),
+            label: "ops".into(),
+        };
+
+        for (nanos, want_z, want_plus00) in [
+            (0, "2026-12-10T12:34:56Z", "2026-12-10T12:34:56+00:00"),
+            (
+                120_000_000,
+                "2026-12-10T12:34:56.120Z",
+                "2026-12-10T12:34:56.120+00:00",
+            ),
+            (
+                123_400_000,
+                "2026-12-10T12:34:56.123400Z",
+                "2026-12-10T12:34:56.123400+00:00",
+            ),
+            (
+                123_456_780,
+                "2026-12-10T12:34:56.123456780Z",
+                "2026-12-10T12:34:56.123456780+00:00",
+            ),
+            (
+                123_456_789,
+                "2026-12-10T12:34:56.123456789Z",
+                "2026-12-10T12:34:56.123456789+00:00",
+            ),
+        ] {
+            let ts = at(BASE, nanos);
+            let hold = HoldRule {
+                tag: "build".into(),
+                reason: "maint".into(),
+                owner: actor.clone(),
+                expires_at: ts,
+            };
+            assert_eq!(
+                rule_line(&hold),
+                format!("hold for tag build until {want_plus00} by human:ops: maint\n"),
+                "nanos={nanos}"
+            );
+
+            let yield_rule = Yield {
+                project: "proj".into(),
+                slots: 2,
+                until: Until::At(ts),
+                started_at: ts,
+                owner: actor.clone(),
+            };
+            assert_eq!(
+                yield_line(&yield_rule),
+                format!("yield for proj with 2 slot(s) per other project until {want_z}\n"),
+                "nanos={nanos}"
+            );
+
+            let report = LedgerReport {
+                lanes: std::collections::BTreeMap::from([(
+                    "lane-a".into(),
+                    ledger::LaneReport {
+                        roots: Vec::new(),
+                        figure: Some(Figure {
+                            scanned_at: ts,
+                            reach: Reach::Ok,
+                            accuracy: Accuracy::Exact,
+                            apparent_bytes: 1024,
+                            allocated_bytes: 1024,
+                            own_bytes: None,
+                            shared_bytes: None,
+                            files: 1,
+                            directories: 1,
+                            symlinks: 0,
+                            skipped_mounts: 0,
+                            unreadable_entries: 0,
+                            filesystem: "ext4".into(),
+                            notes: Vec::new(),
+                            protected_hits: Vec::new(),
+                            newest_modified: None,
+                        }),
+                        scanning: false,
+                        orphan: false,
+                        contains_lane: false,
+                    },
+                )]),
+                priority_lowered: false,
+            };
+            let text = ledger_text(&report);
+            assert!(
+                text.contains(&format!("scanned {want_plus00}\n")),
+                "nanos={nanos} text={text}"
+            );
+        }
+
+        cases::check_timestamp_reader(cases::Profile::Strict, |text| {
+            parse_hold_expiry(text).ok().map(parts)
+        });
+
+        cases::check_timestamp_reader(cases::Profile::Strict, |text| {
+            match YieldCommand::parse(&["start", "proj", "--slots", "1", "--until", text], actor.clone()).ok()? {
+                YieldCommand::Start {
+                    until: Some(Until::At(at)),
+                    ..
+                } => Some(parts(at)),
+                _ => None,
+            }
+        });
+    }
 }

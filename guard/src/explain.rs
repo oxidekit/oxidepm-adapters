@@ -132,3 +132,41 @@ fn wait_end(ticket: &Ticket, reason: &str, running: &[Ticket]) -> String {
         _ => "Guard rechecks when admission conditions change.".into(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidepm_adapter_proto::messages::ActorView;
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    #[test]
+    fn explain_timestamp_pins_auto_si_z() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        for (nanos, want) in [
+            (0, "2026-12-10T12:34:56Z"),
+            (120_000_000, "2026-12-10T12:34:56.120Z"),
+            (123_400_000, "2026-12-10T12:34:56.123400Z"),
+            (123_456_780, "2026-12-10T12:34:56.123456780Z"),
+            (123_456_789, "2026-12-10T12:34:56.123456789Z"),
+        ] {
+            let ts = at(BASE, nanos);
+            assert_eq!(timestamp(ts), want, "nanos={nanos}");
+            let hold = HoldRule {
+                tag: "build".into(),
+                reason: "maint".into(),
+                owner: ActorView {
+                    class: "human".into(),
+                    label: "ops".into(),
+                },
+                expires_at: ts,
+            };
+            assert!(
+                rule(&hold).contains(&format!("expires {want}.\n")),
+                "nanos={nanos}"
+            );
+        }
+    }
+}

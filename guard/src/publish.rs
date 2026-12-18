@@ -648,4 +648,78 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(read(&path, status(4).written_at), Reading::Fresh(status(4)));
     }
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn parts(time: DateTime<Utc>) -> (i64, u32) {
+        (time.timestamp(), time.timestamp_subsec_nanos())
+    }
+
+    #[test]
+    fn public_status_rfc3339_pins_auto_si_z_and_strict_parse() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        for (nanos, want) in [
+            (0, "2026-12-10T12:34:56Z"),
+            (120_000_000, "2026-12-10T12:34:56.120Z"),
+            (123_400_000, "2026-12-10T12:34:56.123400Z"),
+            (123_456_780, "2026-12-10T12:34:56.123456780Z"),
+            (123_456_789, "2026-12-10T12:34:56.123456789Z"),
+        ] {
+            let ts = at(BASE, nanos);
+            let mut s = status(4);
+            s.written_at = ts;
+            s.overrides = Some(PublicOverride { expires_at: ts });
+            s.holds.push(PublicHold {
+                tag: "build".into(),
+                expires: ts,
+            });
+            s.yields.push(PublicYield {
+                project: "proj".into(),
+                slots: 2,
+                until: Until::At(ts),
+                started_at: ts,
+            });
+            s.gate.running.push(PublicLease {
+                ticket: "t1".into(),
+                project: "proj".into(),
+                class: "build".into(),
+                weight: 1,
+                lease_expires: ts,
+            });
+            let val = serde_json::to_value(&s).unwrap();
+            assert_eq!(val["written_at"], want, "nanos={nanos}");
+            assert_eq!(val["overrides"]["expires_at"], want, "nanos={nanos}");
+            assert_eq!(val["holds"][0]["expires"], want, "nanos={nanos}");
+            assert_eq!(val["yields"][0]["started_at"], want, "nanos={nanos}");
+            assert_eq!(val["yields"][0]["until"]["at"], want, "nanos={nanos}");
+            assert_eq!(
+                val["gate"]["running"][0]["lease_expires"], want,
+                "nanos={nanos}"
+            );
+            assert!(
+                s.gate
+                    .ticket_lines()
+                    .contains(&format!("lease_expires={want}\n")),
+                "nanos={nanos} lines={}",
+                s.gate.ticket_lines()
+            );
+        }
+
+        // The publish `rfc3339` serde module must stay strict, not relaxed.
+        cases::check_timestamp_reader(cases::Profile::Strict, |text| {
+            let parsed: PublicOverride =
+                serde_json::from_value(serde_json::json!({ "expires_at": text })).ok()?;
+            Some(parts(parsed.expires_at))
+        });
+    }
 }
