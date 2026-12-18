@@ -691,7 +691,11 @@ fn the_webhook_is_signed_and_every_message_has_the_same_schema() {
             expected_signature("s3cret-value", timestamp, &req.body),
             "{req:?}"
         );
-        assert!((chrono::Utc::now().timestamp() - timestamp.parse::<i64>().unwrap()).abs() < 60);
+        assert!(
+            (oxidepm_time::Timestamp::now().unix_seconds() - timestamp.parse::<i64>().unwrap())
+                .abs()
+                < 60
+        );
         assert!(
             req.header("x-webhook-secret").is_none(),
             "the secret itself is not sent"

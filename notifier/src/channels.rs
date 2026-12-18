@@ -314,14 +314,14 @@ pub fn signature(secret: &str, timestamp: &str, body: &[u8]) -> String {
 fn build_webhook_payload(
     alert: &Alert,
     secret: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: oxidepm_time::Timestamp,
 ) -> Result<(Vec<u8>, Option<(String, String)>), String> {
     let body = serde_json::to_vec(&webhook_body(
         alert,
-        &now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        &now.rfc3339(oxidepm_time::Precision::Secs),
     ))
     .map_err(|_| "the body could not be made".to_string())?;
-    let unix = now.timestamp().to_string();
+    let unix = now.unix_seconds().to_string();
     let signed = secret.map(|secret| {
         let sig = signature(secret, &unix, &body);
         (unix, sig)
@@ -335,7 +335,7 @@ async fn send_webhook(
     secret: Option<&str>,
     alert: &Alert,
 ) -> Result<(), String> {
-    let (body, signed) = build_webhook_payload(alert, secret, chrono::Utc::now())?;
+    let (body, signed) = build_webhook_payload(alert, secret, oxidepm_time::Timestamp::now())?;
     let mut request = http.post(url).header("Content-Type", "application/json");
     if let Some((unix, sig)) = signed {
         request = request
@@ -454,8 +454,8 @@ mod tests {
         );
     }
 
-    fn at(secs: i64, nanos: u32) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> oxidepm_time::Timestamp {
+        oxidepm_time::Timestamp::from_unix(secs, nanos).unwrap()
     }
 
     #[test]

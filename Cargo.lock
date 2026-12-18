@@ -2103,7 +2103,6 @@ name = "oxidepm-adapter-notifier"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "chrono",
  "flate2",
  "futures",
  "hmac",
@@ -2114,6 +2113,7 @@ dependencies = [
  "oxidepm-fetch",
  "oxidepm-runtime-testkit",
  "oxidepm-sandbox",
+ "oxidepm-time",
  "reqwest",
  "rustix",
  "serde",
