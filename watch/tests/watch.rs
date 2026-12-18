@@ -303,13 +303,77 @@ fn enabling_the_service_discovers_apps_that_are_already_running() {
         let result = env.cli(&["adapter", "enable", "watch", "--accept", &fingerprint]);
         assert_eq!(result.code, 0, "{}", result.all());
     };
-    let first = start_watching(&env, &dir, 100);
+    let first = start(&env, app_spec(APP, &dir, Some(json!({}))));
+    wait_watching(&env, &dir);
     assert_eq!(env.cli(&["adapter", "disable", "watch"]).code, 0);
     assert!(wait_for(12, || !is_watched(&env, &dir)));
     enable(&env);
     wait_watching(&env, &dir);
     write(&dir, "source.txt", "changed");
     wait_restarted(&env, first);
+}
+
+#[test]
+fn discovery_skips_redacted_custom_options_until_app_restarts() {
+    let adapter = adapter();
+    let env = Env::new(&adapter);
+    let dir = env.project();
+    let src = dir.join("src");
+    let ignored = src.join("ignored");
+    let other = dir.join("other");
+    fs::create_dir_all(&ignored).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let spec = app_spec(
+        APP,
+        &dir,
+        Some(json!({
+            "paths": ["src"],
+            "ignore": ["ignored"],
+            "debounce_ms": 100
+        })),
+    );
+    let _first = start(&env, spec);
+    wait_watching(&env, &src);
+    assert!(!is_watched(&env, &dir));
+    assert!(!is_watched(&env, &ignored));
+
+    assert_eq!(env.cli(&["adapter", "disable", "watch"]).code, 0);
+    assert!(wait_for(12, || !is_watched(&env, &src)));
+
+    let fingerprint = adapter.package().fingerprint;
+    let enabled = env.cli(&["adapter", "enable", "watch", "--accept", &fingerprint]);
+    assert_eq!(enabled.code, 0, "{}", enabled.all());
+
+    assert!(
+        wait_for(8, || {
+            env.adapter_info()["stderr_tail"]
+                .as_array()
+                .is_some_and(|lines| {
+                    lines.iter().any(|line| {
+                        line.as_str()
+                            .is_some_and(|line| line.contains("redacted in status"))
+                    })
+                })
+        }),
+        "discovery did not note redacted custom options: {}",
+        env.adapter_info()
+    );
+    assert!(!is_watched(&env, &dir));
+    assert!(!is_watched(&env, &other));
+    assert!(!is_watched(&env, &src));
+
+    let restarted = env.rpc(json!({
+        "type": "restart",
+        "selector": { "by": "name", "value": APP }
+    }));
+    assert_eq!(restarted["type"], "restarted", "{restarted}");
+    let after_restart = env.wait_running(APP);
+    wait_watching(&env, &src);
+    assert!(!is_watched(&env, &dir));
+    assert!(!is_watched(&env, &other));
+    assert!(!is_watched(&env, &ignored));
+    write(&src, "app.txt", "changed");
+    wait_restarted(&env, after_restart);
 }
 
 #[test]

@@ -16,9 +16,10 @@ use crate::watcher;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(10);
+const LIFECYCLE_EVENT_CAPACITY: usize = 256;
 
 pub struct Watch {
-    events: mpsc::UnboundedSender<EventParams>,
+    events: mpsc::Sender<EventParams>,
     worker: Mutex<Option<Worker>>,
 }
 
@@ -29,7 +30,7 @@ struct Worker {
 
 impl Watch {
     pub fn new(host: Host) -> Self {
-        let (events, receive) = mpsc::unbounded_channel();
+        let (events, receive) = mpsc::channel(LIFECYCLE_EVENT_CAPACITY);
         let (stop, shutdown) = oneshot::channel();
         let task = tokio::spawn(track(host, receive, shutdown));
         Self {
@@ -43,7 +44,7 @@ impl Watch {
 impl Service for Watch {
     async fn event(self: Arc<Self>, event: EventParams) {
         if event.family == "lifecycle" {
-            let _ = self.events.send(event);
+            let _ = self.events.send(event).await;
         }
     }
 
@@ -65,7 +66,7 @@ impl Service for Watch {
 
 async fn track(
     host: Host,
-    mut events: mpsc::UnboundedReceiver<EventParams>,
+    mut events: mpsc::Receiver<EventParams>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let mut jobs = JoinSet::new();
@@ -128,7 +129,13 @@ async fn track(
                             }
                             if let Some(cwd) = opted_in_cwd(app) {
                                 let options = match WatchOptions::from_redacted(&app["spec"]["adapters"]["watch"]) {
-                                    Ok(options) => options,
+                                    Ok(Some(options)) => options,
+                                    Ok(None) => {
+                                        eprintln!(
+                                            "watch: skipping startup discovery for '{name}': custom watch options are redacted in status; restart the app to apply them"
+                                        );
+                                        continue;
+                                    }
                                     Err(err) => {
                                         eprintln!("watch: invalid options for '{name}': {err}");
                                         continue;

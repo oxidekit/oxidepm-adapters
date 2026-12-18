@@ -1,15 +1,20 @@
 use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::config::WatchOptions;
 use crate::debounce::Debounce;
 use crate::ignore::Ignore;
+
+const MAX_WATCHED_DIRS: usize = 4096;
+const WATCH_EVENT_CAPACITY: usize = 256;
 
 fn qualifies(kind: EventKind) -> bool {
     match kind {
@@ -24,7 +29,9 @@ struct DirectoryWatches {
     roots: Vec<PathBuf>,
     ignore: Ignore,
     dirs: HashSet<PathBuf>,
-    events: mpsc::WeakUnboundedSender<Event>,
+    max_dirs: usize,
+    cap_warned: bool,
+    events: mpsc::WeakSender<Event>,
 }
 
 // A directory symlink should never cause a new watch outside the tree or a walk in circles.
@@ -32,19 +39,50 @@ fn is_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|entry| entry.is_dir())
 }
 
+fn is_confined_relative(path: &Path) -> bool {
+    !path.is_absolute()
+        && !path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+}
+
 impl DirectoryWatches {
     fn new(
         cwd: &Path,
         options: WatchOptions,
-        send: mpsc::UnboundedSender<Event>,
+        send: mpsc::Sender<Event>,
+        overflow: Arc<AtomicBool>,
+        overflow_wake: Arc<Notify>,
     ) -> Result<Self, String> {
+        Self::new_with_limit(cwd, options, send, overflow, overflow_wake, MAX_WATCHED_DIRS)
+    }
+
+    fn new_with_limit(
+        cwd: &Path,
+        options: WatchOptions,
+        send: mpsc::Sender<Event>,
+        overflow: Arc<AtomicBool>,
+        overflow_wake: Arc<Notify>,
+        max_dirs: usize,
+    ) -> Result<Self, String> {
+        let canonical_cwd = cwd
+            .canonicalize()
+            .map_err(|err| format!("cannot resolve {}: {err}", cwd.display()))?;
         let ignore = Ignore::new(&options.ignore).map_err(|e| e.to_string())?;
         let events = send.downgrade();
         let watcher =
             notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-                Ok(event) if qualifies(event.kind) => {
-                    let _ = send.send(event);
-                }
+                Ok(event) if qualifies(event.kind) => match send.try_send(event) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        overflow.store(true, Ordering::Release);
+                        overflow_wake.notify_one();
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                },
                 Ok(_) => {}
                 Err(err) => eprintln!("watch: file notification failed: {err}"),
             })
@@ -54,15 +92,30 @@ impl DirectoryWatches {
             roots: Vec::new(),
             ignore,
             dirs: HashSet::new(),
+            max_dirs,
+            cap_warned: false,
             events,
         };
-        for path in options.paths {
-            let path = cwd.join(path);
+        for rel in options.paths {
+            if !is_confined_relative(&rel) {
+                eprintln!(
+                    "watch: refusing path outside project directory: {}",
+                    rel.display()
+                );
+                continue;
+            }
+            let path = canonical_cwd.join(&rel);
             if !is_dir(&path) {
                 eprintln!("watch: {} is not a directory", path.display());
                 continue;
             }
             match path.canonicalize() {
+                Ok(root) if !root.starts_with(&canonical_cwd) => {
+                    eprintln!(
+                        "watch: refusing path outside project directory: {}",
+                        rel.display()
+                    );
+                }
                 Ok(root) if !watches.roots.contains(&root) => {
                     watches.roots.push(root);
                 }
@@ -87,6 +140,16 @@ impl DirectoryWatches {
                 continue;
             }
             if !self.dirs.contains(&dir) {
+                if self.dirs.len() >= self.max_dirs {
+                    if !self.cap_warned {
+                        self.cap_warned = true;
+                        eprintln!(
+                            "watch: directory watch limit ({}) reached; some subdirectories will not be watched",
+                            self.max_dirs
+                        );
+                    }
+                    return;
+                }
                 if let Err(err) = self.watcher.watch(&dir, RecursiveMode::NonRecursive) {
                     eprintln!("watch: cannot watch {}: {err}", dir.display());
                     continue;
@@ -134,6 +197,9 @@ impl DirectoryWatches {
                         true
                     }
                 });
+                if self.dirs.len() < self.max_dirs {
+                    self.cap_warned = false;
+                }
             }
         }
     }
@@ -145,11 +211,16 @@ pub async fn run<F: Future<Output = ()>>(
     mut restart: impl FnMut() -> F,
 ) -> Result<(), String> {
     let mut debounce = Debounce::new(options.debounce());
-    let (send, mut events) = mpsc::unbounded_channel();
-    let mut watches =
-        tokio::task::spawn_blocking(move || DirectoryWatches::new(&cwd, options, send))
-            .await
-            .map_err(|e| e.to_string())??;
+    let (send, mut events) = mpsc::channel(WATCH_EVENT_CAPACITY);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let overflow_wake = Arc::new(Notify::new());
+    let overflow_bg = Arc::clone(&overflow);
+    let overflow_wake_bg = Arc::clone(&overflow_wake);
+    let mut watches = tokio::task::spawn_blocking(move || {
+        DirectoryWatches::new(&cwd, options, send, overflow_bg, overflow_wake_bg)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if watches.dirs.is_empty() {
         return Ok(());
     }
@@ -158,15 +229,21 @@ pub async fn run<F: Future<Output = ()>>(
             event = events.recv() => {
                 let Some(event) = event else { return Ok(()) };
                 let paths = watches.paths_to_watch(event.paths);
-                if !paths.is_empty() && matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))) {
-                    let (updated, paths) = tokio::task::spawn_blocking(move || {
-                        watches.update_dirs(&paths);
-                        (watches, paths)
-                    }).await.map_err(|e| e.to_string())?;
-                    watches = updated;
-                    debounce.record(paths);
-                } else {
-                    debounce.record(paths);
+                if !paths.is_empty() {
+                    if matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))) {
+                        watches = tokio::task::spawn_blocking(move || {
+                            watches.update_dirs(&paths);
+                            watches
+                        }).await.map_err(|e| e.to_string())?;
+                    }
+                    debounce.record();
+                } else if overflow.swap(false, Ordering::AcqRel) {
+                    debounce.record();
+                }
+            }
+            _ = overflow_wake.notified() => {
+                if overflow.swap(false, Ordering::AcqRel) {
+                    debounce.record();
                 }
             }
             _ = debounce.ready() => restart().await,
@@ -179,6 +256,24 @@ mod tests {
     use super::*;
     use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, RemoveKind};
 
+    fn test_watches(
+        cwd: &Path,
+        options: WatchOptions,
+        max_dirs: usize,
+    ) -> (DirectoryWatches, mpsc::Receiver<Event>) {
+        let (send, events) = mpsc::channel(WATCH_EVENT_CAPACITY);
+        let watches = DirectoryWatches::new_with_limit(
+            cwd,
+            options,
+            send,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            max_dirs,
+        )
+        .unwrap();
+        (watches, events)
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn non_recursive_walk_skips_ignored_trees() {
@@ -190,8 +285,7 @@ mod tests {
         fs::create_dir_all(dir.join("src/sub")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&dir, dir.join("src/cycle")).unwrap();
-        let (send, _events) = mpsc::unbounded_channel();
-        let watches = DirectoryWatches::new(&dir, WatchOptions::default(), send).unwrap();
+        let (watches, _events) = test_watches(&dir, WatchOptions::default(), MAX_WATCHED_DIRS);
         assert_eq!(
             watches.dirs,
             [dir.clone(), dir.join("src"), dir.join("src/sub")]
@@ -222,8 +316,7 @@ mod tests {
             let mut options = WatchOptions::default();
             options.paths = paths.map(PathBuf::from).into();
             options.ignore = vec!["src/generated".into()];
-            let (send, _events) = mpsc::unbounded_channel();
-            let mut watches = DirectoryWatches::new(&dir, options, send).unwrap();
+            let (mut watches, _events) = test_watches(&dir, options, MAX_WATCHED_DIRS);
             let ignored_file = ignored.join("nested/file.rs");
             assert_eq!(
                 watches.paths_to_watch(vec![ignored_file, source.clone()]),
@@ -253,5 +346,44 @@ mod tests {
             DataChange::Content
         ))));
         assert!(qualifies(EventKind::Remove(RemoveKind::File)));
+    }
+
+    #[test]
+    fn paths_outside_cwd_via_absolute_parent_or_symlink_are_rejected() {
+        let base = tempfile::tempdir().unwrap();
+        let base_dir = base.path().canonicalize().unwrap();
+        let project = base_dir.join("project");
+        let outside = base_dir.join("outside");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, project.join("escape")).unwrap();
+            std::os::unix::fs::symlink(&outside, project.join("src/deep_escape")).unwrap();
+        }
+        let mut options = WatchOptions::default();
+        options.paths = vec![
+            outside.clone(),
+            PathBuf::from("../outside"),
+            PathBuf::from("escape"),
+            PathBuf::from("escape/sub"),
+            PathBuf::from("src/deep_escape/sub"),
+            PathBuf::from("src"),
+        ];
+        let (watches, _events) = test_watches(&project, options, MAX_WATCHED_DIRS);
+        assert_eq!(watches.roots, vec![project.join("src")]);
+        assert_eq!(watches.dirs, [project.join("src")].into_iter().collect());
+    }
+
+    #[test]
+    fn directory_watch_limit_caps_watched_dirs_per_app() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().canonicalize().unwrap();
+        for name in ["a", "b", "c", "d", "e"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let (watches, _events) = test_watches(&dir, WatchOptions::default(), 3);
+        assert_eq!(watches.dirs.len(), 3);
+        assert!(watches.cap_warned);
     }
 }

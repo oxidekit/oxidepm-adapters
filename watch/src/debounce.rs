@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::time::{sleep_until, Instant};
@@ -7,7 +5,7 @@ use tokio::time::{sleep_until, Instant};
 pub struct Debounce {
     delay: Duration,
     deadline: Option<Instant>,
-    paths: HashSet<PathBuf>,
+    dirty: bool,
 }
 
 impl Debounce {
@@ -15,24 +13,22 @@ impl Debounce {
         Self {
             delay,
             deadline: None,
-            paths: HashSet::new(),
+            dirty: false,
         }
     }
 
-    pub fn record(&mut self, paths: Vec<PathBuf>) {
-        if !paths.is_empty() {
-            self.paths.extend(paths);
-            self.deadline = Some(Instant::now() + self.delay);
-        }
+    pub fn record(&mut self) {
+        self.dirty = true;
+        self.deadline = Some(Instant::now() + self.delay);
     }
 
-    pub async fn ready(&mut self) -> HashSet<PathBuf> {
-        let Some(deadline) = self.deadline else {
+    pub async fn ready(&mut self) {
+        let (true, Some(deadline)) = (self.dirty, self.deadline) else {
             return std::future::pending().await;
         };
         sleep_until(deadline).await;
         self.deadline = None;
-        std::mem::take(&mut self.paths)
+        self.dirty = false;
     }
 }
 
@@ -45,18 +41,13 @@ mod tests {
     async fn trailing_edge_debounce_emits_once_after_burst() {
         let delay = Duration::from_millis(100);
         let mut debounce = Debounce::new(delay);
-        for path in ["first", "second", "third"] {
-            debounce.record(vec![path.into()]);
+        for _ in 0..3 {
+            debounce.record();
             advance(delay / 2).await;
         }
         assert!(timeout(delay / 4, debounce.ready()).await.is_err());
-        assert_eq!(
-            timeout(delay / 2, debounce.ready()).await.unwrap(),
-            ["first", "second", "third"]
-                .into_iter()
-                .map(PathBuf::from)
-                .collect()
-        );
+        timeout(delay / 2, debounce.ready()).await.unwrap();
+        assert!(!debounce.dirty);
         assert!(timeout(delay, debounce.ready()).await.is_err());
     }
 }
