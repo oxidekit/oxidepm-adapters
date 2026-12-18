@@ -372,6 +372,14 @@ fn is_missing(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
 }
 
+fn parse_rule_expiry(raw: &str, now: Timestamp) -> Result<Timestamp, Fault> {
+    let expires = Timestamp::parse_rfc3339(raw).map_err(|_| EXPIRY)?;
+    if expires <= now || expires - now > SignedDuration::from_hours(30 * 24) {
+        return Err(EXPIRY);
+    }
+    Ok(expires)
+}
+
 #[cfg(test)]
 mod tests {
     use oxidepm_adapter_kit::manifest_check::{assert_guarded_manifest, Allowances};
@@ -533,12 +541,4 @@ mod tests {
         assert!(parse_rule_expiry("2027-01-09T12:34:56Z", base).is_ok());
         assert!(parse_rule_expiry("2027-01-09T12:34:56.000000001Z", base).is_err());
     }
-}
-
-fn parse_rule_expiry(raw: &str, now: Timestamp) -> Result<Timestamp, Fault> {
-    let expires = Timestamp::parse_rfc3339(raw).map_err(|_| EXPIRY)?;
-    if expires <= now || expires - now > SignedDuration::from_hours(30 * 24) {
-        return Err(EXPIRY);
-    }
-    Ok(expires)
 }
