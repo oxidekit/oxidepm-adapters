@@ -548,3 +548,33 @@ fn refuses_to_store_campaign_state_under_a_protected_path() {
     );
     assert!(!project.state.join("runs").exists());
 }
+
+#[test]
+fn unreadable_protected_directory_fails_the_row() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new();
+    let evidence = project.cwd.join("evidence");
+    fs::create_dir(&evidence).unwrap();
+    fs::write(evidence.join("saved"), "original").unwrap();
+    spec(
+        &project.cwd,
+        "hidden",
+        "protect = ['evidence']\n",
+        &[row("one", "chmod 000 evidence; echo OK", 10, "")],
+    );
+    let result = project.run(&["start", "hidden.toml"]);
+    // Restore permissions before assertions so tempdir cleanup always succeeds.
+    fs::set_permissions(&evidence, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result.data["status"], "failed", "{}", result.text);
+    assert_eq!(
+        result.data["rows"][0]["summary"]["code"],
+        "protected_path_changed",
+        "{}",
+        result.text
+    );
+    assert!(result.data["rows"][0]["summary"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("evidence/saved"));
+}

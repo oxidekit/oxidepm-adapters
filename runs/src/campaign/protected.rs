@@ -77,12 +77,7 @@ impl Snapshot {
     pub(super) fn changed(&self, after: &Self) -> Vec<String> {
         self.files
             .iter()
-            .filter(|(path, stamp)| match after.files.get(*path) {
-                Some(actual) => actual != *stamp,
-                None => !path
-                    .ancestors()
-                    .any(|prefix| after.unreadable.contains(prefix)),
-            })
+            .filter(|(path, stamp)| after.files.get(*path) != Some(*stamp))
             .take(MAX_REPORTED)
             .map(|(path, _)| display(path))
             .collect()

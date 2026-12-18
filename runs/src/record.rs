@@ -172,27 +172,46 @@ impl Store {
     }
 
     /// The complete lines of the file. A last line without its newline is a write that a crash
-    /// cut short; it is left out here and closed off by the next append.
+    /// cut short; it is left out here and truncated away by the next append.
     fn read_file_lines(path: &Path) -> io::Result<Vec<String>> {
         let mut opts = OpenOptions::new();
         opts.read(true);
-        let mut text = String::new();
-        open_private(path, &mut opts)?.read_to_string(&mut text)?;
-        let complete = match text.rfind('\n') {
-            Some(at) => &text[..=at],
-            None => "",
+        let mut bytes = Vec::new();
+        open_private(path, &mut opts)?.read_to_end(&mut bytes)?;
+        let complete = match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(at) => &bytes[..=at],
+            None => &[],
         };
-        Ok(complete.lines().map(str::to_owned).collect())
+        let text = std::str::from_utf8(complete)
+            .map_err(|e| invalid(format!("records file is not valid UTF-8: {e}")))?;
+        Ok(text.lines().map(str::to_owned).collect())
     }
 
     /// Append one record. Returns it as written.
     pub fn append(&self, run: &Identity, state: State, detail: Value) -> io::Result<Record> {
         let mut tail = self.tail.lock().unwrap();
         let mut opts = OpenOptions::new();
-        opts.read(true).append(true);
+        opts.read(true).write(true);
         let mut file = open_private(&self.file(), &mut opts)?;
         file.lock()?;
-        let len = file.seek(SeekFrom::End(0))?;
+        let mut len = file.seek(SeekFrom::End(0))?;
+        if len > 0 {
+            file.seek(SeekFrom::Start(len - 1))?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                file.seek(SeekFrom::Start(0))?;
+                let mut content = Vec::with_capacity(len as usize);
+                file.read_to_end(&mut content)?;
+                let clean = content
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |at| at + 1) as u64;
+                file.set_len(clean)?;
+                file.sync_all()?;
+                len = clean;
+            }
+        }
         // A different invocation can append while this run is supervising its program.
         if len != tail.len {
             *tail = Self::read_tail(&self.file(), len)?;
@@ -209,17 +228,10 @@ impl Store {
         if line.len() > MAX_LINE {
             return Err(invalid("a record is longer than 16 KiB"));
         }
-        let mut bytes = Vec::with_capacity(line.len() + 2);
-        if len > 0 {
-            file.seek(SeekFrom::Start(len - 1))?;
-            let mut last = [0u8; 1];
-            file.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                bytes.push(b'\n');
-            }
-        }
+        let mut bytes = Vec::with_capacity(line.len() + 1);
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
+        file.seek(SeekFrom::Start(len))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         tail.len = len + bytes.len() as u64;
