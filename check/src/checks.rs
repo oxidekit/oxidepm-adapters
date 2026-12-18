@@ -1,10 +1,38 @@
 use std::collections::HashMap;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NOFOLLOW: i32 = 0x8000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0x20000;
+
+static NEXT_ENV_TMP: AtomicU64 = AtomicU64::new(0);
 
 use crate::{args::Args, port};
 use port::PortStatus;
@@ -256,36 +284,155 @@ fn check_cargo_project(dir: &Path, results: &mut Vec<CheckResult>) {
     results.push(build);
 }
 
+fn reject_symlink_or_nonregular(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(io::Error::other("symbolic links are not allowed"))
+        }
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::other("not a regular file")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
+    if !reject_symlink_or_nonregular(path)? {
+        return Err(io::Error::new(ErrorKind::NotFound, "file not found"));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn create_env_from_template(template: &Path, dest: &Path) -> io::Result<()> {
+    let bytes = read_regular_nofollow(template)?;
+    if reject_symlink_or_nonregular(dest)? {
+        return Err(io::Error::new(ErrorKind::AlreadyExists, ".env already exists"));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(O_NOFOLLOW)
+        .mode(0o600)
+        .open(dest)?;
+    if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn write_env_atomic(dir: &Path, env_file: &Path, bytes: &[u8]) -> io::Result<()> {
+    reject_symlink_or_nonregular(env_file)?;
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for _ in 0..64 {
+        let seq = NEXT_ENV_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".env.oxidepm.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(O_NOFOLLOW)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (Some(tmp_path), Some(mut tmp_file)) = (tmp_path, tmp_file) else {
+        return Err(io::Error::other("could not create temporary .env file"));
+    };
+    let result = tmp_file
+        .write_all(bytes)
+        .and_then(|()| tmp_file.sync_all())
+        .and_then(|()| {
+            drop(tmp_file);
+            reject_symlink_or_nonregular(env_file)?;
+            fs::rename(&tmp_path, env_file)
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return result;
+    }
+    if let Ok(parent) = File::open(dir) {
+        let _ = parent.sync_all();
+    }
+    Ok(())
+}
+
 fn check_env_files(dir: &Path, fix: bool, results: &mut Vec<CheckResult>) {
     let env_file = dir.join(".env");
-    if env_file.exists() {
-        results.push(CheckResult::new(CheckStatus::Ok, ".env found"));
-    } else if let Some(template) = [".env.example", ".env.template"]
-        .into_iter()
-        .find(|name| dir.join(name).exists())
-    {
-        if fix {
-            match fs::copy(dir.join(template), &env_file) {
-                Ok(_) => results.push(CheckResult::new(
-                    Fixed,
-                    format!(".env created from {template}"),
-                )),
-                Err(e) => results.push(
-                    CheckResult::new(Error, format!("Failed to create .env: {e}"))
-                        .hint(format!("Manually copy {template} to .env")),
-                ),
-            }
-        } else {
-            results.push(
-                CheckResult::new(Warn, format!(".env missing (template found: {template})"))
-                    .hint("Use --fix to create .env from template"),
-            );
+    match reject_symlink_or_nonregular(&env_file) {
+        Ok(true) => {
+            results.push(CheckResult::new(CheckStatus::Ok, ".env found"));
         }
-    } else {
-        results.push(CheckResult::new(
-            Info,
-            ".env not found (no template available)",
-        ));
+        Err(e) => {
+            results.push(CheckResult::new(
+                Error,
+                format!("Refusing to use .env: {e}"),
+            ));
+        }
+        Ok(false) => {
+            let mut found = None;
+            let mut bad_template = None;
+            for name in [".env.example", ".env.template"] {
+                match reject_symlink_or_nonregular(&dir.join(name)) {
+                    Ok(true) => {
+                        found = Some(name);
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        bad_template = Some((name, e));
+                        break;
+                    }
+                }
+            }
+            if let Some((name, e)) = bad_template {
+                results.push(CheckResult::new(
+                    Error,
+                    format!("Refusing to use {name}: {e}"),
+                ));
+            } else if let Some(template) = found {
+                if fix {
+                    match create_env_from_template(&dir.join(template), &env_file) {
+                        Ok(()) => results.push(CheckResult::new(
+                            Fixed,
+                            format!(".env created from {template}"),
+                        )),
+                        Err(e) => results.push(
+                            CheckResult::new(Error, format!("Failed to create .env: {e}"))
+                                .hint(format!("Manually copy {template} to .env")),
+                        ),
+                    }
+                } else {
+                    results.push(
+                        CheckResult::new(Warn, format!(".env missing (template found: {template})"))
+                            .hint("Use --fix to create .env from template"),
+                    );
+                }
+            } else {
+                results.push(CheckResult::new(
+                    Info,
+                    ".env not found (no template available)",
+                ));
+            }
+        }
     }
     if dir.join(".env.local").exists() {
         results.push(CheckResult::new(Info, ".env.local found"));
@@ -316,8 +463,14 @@ fn check_config_files(dir: &Path, results: &mut Vec<CheckResult>) {
 
 fn handle_set_env(dir: &Path, envs: &[(&str, &str)], results: &mut Vec<CheckResult>) {
     let env_file = dir.join(".env");
-    let existing = match fs::read_to_string(&env_file) {
-        Ok(content) => content,
+    let existing = match read_regular_nofollow(&env_file) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(content) => content,
+            Err(e) => {
+                results.push(CheckResult::new(Error, format!("Failed to read .env: {e}")));
+                return;
+            }
+        },
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
         Err(e) => {
             results.push(CheckResult::new(Error, format!("Failed to read .env: {e}")));
@@ -351,7 +504,8 @@ fn handle_set_env(dir: &Path, envs: &[(&str, &str)], results: &mut Vec<CheckResu
         }
     }
 
-    if let Err(e) = fs::write(&env_file, format!("{}\n", lines.join("\n"))) {
+    let payload = format!("{}\n", lines.join("\n"));
+    if let Err(e) = write_env_atomic(dir, &env_file, payload.as_bytes()) {
         results.push(CheckResult::new(
             Error,
             format!("Failed to write .env: {e}"),
@@ -521,5 +675,134 @@ mod tests {
         assert!(CheckStatus::Error.prefix().contains("ERROR"));
         assert!(CheckStatus::Info.prefix().contains("INFO"));
         assert!(CheckStatus::Fixed.prefix().contains("FIX"));
+    }
+
+    #[test]
+    fn check_fix_refuses_existing_and_dangling_env_symlinks_and_template_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let outside = TempDir::new().unwrap();
+        let outside_existing = outside.path().join("existing");
+        fs::write(&outside_existing, "ORIGINAL=1\n").unwrap();
+        let outside_missing = outside.path().join("dangling-target");
+
+        // 1. Existing .env symlink must be refused.
+        let dir = TempDir::new().unwrap();
+        symlink(&outside_existing, dir.path().join(".env")).unwrap();
+        let mut results = Vec::new();
+        check_env_files(dir.path(), true, &mut results);
+        assert!(
+            results.iter().any(|r| r.status == CheckStatus::Error),
+            "{results:?}"
+        );
+        assert_eq!(fs::read_to_string(&outside_existing).unwrap(), "ORIGINAL=1\n");
+
+        // 2. Dangling .env symlink must be refused on --fix and not create outside target.
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(".env.example"), "SECRET=1\n").unwrap();
+        symlink(&outside_missing, dir.path().join(".env")).unwrap();
+        let mut results = Vec::new();
+        check_env_files(dir.path(), true, &mut results);
+        assert!(
+            results.iter().any(|r| r.status == CheckStatus::Error),
+            "{results:?}"
+        );
+        assert!(!outside_missing.exists(), "dangling symlink target was created");
+
+        // 3. Symlinked .env.example and .env.template must be refused.
+        for template in [".env.example", ".env.template"] {
+            let dir = TempDir::new().unwrap();
+            symlink(&outside_existing, dir.path().join(template)).unwrap();
+            let mut results = Vec::new();
+            check_env_files(dir.path(), true, &mut results);
+            assert!(
+                results.iter().any(|r| r.status == CheckStatus::Error),
+                "{template}: {results:?}"
+            );
+            assert!(!dir.path().join(".env").exists(), "{template} created .env");
+        }
+
+        // 4. Normal template creates .env with mode 0600.
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(".env.example"), "KEY=val\n").unwrap();
+        let mut results = Vec::new();
+        check_env_files(dir.path(), true, &mut results);
+        assert!(
+            results.iter().any(|r| r.status == CheckStatus::Fixed),
+            "{results:?}"
+        );
+        let mode = fs::symlink_metadata(dir.path().join(".env"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600, got {mode:o}");
+    }
+
+    #[test]
+    fn set_env_refuses_existing_and_dangling_symlinks_and_sets_private_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let outside = TempDir::new().unwrap();
+        let outside_existing = outside.path().join("existing");
+        fs::write(&outside_existing, "ORIGINAL=1\n").unwrap();
+        let outside_missing = outside.path().join("dangling-target");
+
+        // Existing symlink
+        let dir = TempDir::new().unwrap();
+        symlink(&outside_existing, dir.path().join(".env")).unwrap();
+        let mut results = Vec::new();
+        handle_set_env(dir.path(), &[("FOO", "bar")], &mut results);
+        assert!(
+            results.iter().any(|r| r.status == CheckStatus::Error),
+            "{results:?}"
+        );
+        assert_eq!(fs::read_to_string(&outside_existing).unwrap(), "ORIGINAL=1\n");
+
+        // Dangling symlink
+        let dir = TempDir::new().unwrap();
+        symlink(&outside_missing, dir.path().join(".env")).unwrap();
+        let mut results = Vec::new();
+        handle_set_env(dir.path(), &[("FOO", "bar")], &mut results);
+        assert!(
+            results.iter().any(|r| r.status == CheckStatus::Error),
+            "{results:?}"
+        );
+        assert!(!outside_missing.exists(), "dangling symlink target was created");
+
+        // Normal file written atomically with mode 0600
+        let dir = TempDir::new().unwrap();
+        let mut results = Vec::new();
+        handle_set_env(dir.path(), &[("FOO", "bar")], &mut results);
+        assert!(
+            results.iter().any(|r| r.status == CheckStatus::Fixed),
+            "{results:?}"
+        );
+        let mode = fs::symlink_metadata(dir.path().join(".env"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600, got {mode:o}");
+    }
+
+    #[test]
+    fn manifest_omits_state_write_and_requires_fs_write() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../manifest.json")).expect("valid manifest JSON");
+        let write: Vec<&str> = manifest["permissions"]["fs"]["write"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(write, ["$CWD"]);
+        let required: Vec<&str> = manifest["permissions"]["requires_enforcement"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(required.contains(&"fs_write"), "{required:?}");
     }
 }
