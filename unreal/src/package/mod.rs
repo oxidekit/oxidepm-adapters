@@ -183,7 +183,7 @@ impl Build {
             // Dry-run sandbox profiles do not allow subprocesses.
             ("COMMIT8".to_owned(), false)
         } else {
-            revision::read(&project)?
+            revision::read(&project, state_dir)?
         };
         let time = Timestamp::now();
         let created_ms = time.unix_millis();
@@ -967,7 +967,13 @@ fn dispatch(
     let cwd = Path::new(&call.cwd)
         .canonicalize()
         .map_err(io_error("working directory"))?;
-    // Comparing games does not use the package build state or configuration swap.
+    let make_runner = |budget| Runner {
+        state_dir,
+        out,
+        stop,
+        deadline: start + Duration::from_secs(budget),
+    };
+    // Read-only commands and invalid usage must never run swap recovery or mutate disk.
     match call.argv.as_slice() {
         [verb, path] if verb == "compare" => {
             let deadline = start + Duration::from_secs(BUDGET_LIMIT_SECS);
@@ -976,36 +982,27 @@ fn dispatch(
         [verb, ..] if verb == "compare" => {
             return Err(Refused("usage: unreal-package compare SPEC".into()));
         }
-        _ => {}
-    }
-    let recovery =
-        swap::recover(state_dir, &cwd, call.dry_run).map_err(io_error("scan swap journals"))?;
-    for entry in &recovery {
-        out.stderr(format!("unreal-package: {}\n", entry.message));
-    }
-    let make_runner = |budget| Runner {
-        state_dir,
-        out,
-        stop,
-        deadline: start + Duration::from_secs(budget),
-    };
-    match call.argv.as_slice() {
         [flag] if flag == "--help" || flag == "-h" => {
             out.stdout(USAGE);
-            Ok(InvokeResult {
+            return Ok(InvokeResult {
                 exit_code: 0,
                 result: Some(json!({ "usage": USAGE })),
-            })
+            });
         }
         [verb, archive, args @ ..] if matches!(verb.as_str(), "validate" | "verify") => {
             let limit = validate::Limit {
                 stop,
                 deadline: start + Duration::from_secs(BUDGET_LIMIT_SECS),
             };
-            validate::invoke(&cwd, verb, archive, args, call.dry_run, limit, out)
+            return validate::invoke(&cwd, verb, archive, args, call.dry_run, limit, out);
         }
-        [verb, id] if verb == "status" => make_runner(0).status(id),
+        [verb, id] if verb == "status" => return make_runner(0).status(id),
         [verb] if verb == "recover" => {
+            let recovery = swap::recover(state_dir, &cwd, call.dry_run)
+                .map_err(io_error("scan swap journals"))?;
+            for entry in &recovery {
+                out.stderr(format!("unreal-package: {}\n", entry.message));
+            }
             let ok = call.dry_run || !recovery.iter().any(swap::Recovery::blocked);
             Ok(InvokeResult {
                 exit_code: i32::from(!ok),
@@ -1013,6 +1010,11 @@ fn dispatch(
             })
         }
         [verb, args @ ..] if verb == "build" => {
+            let recovery = swap::recover(state_dir, &cwd, call.dry_run)
+                .map_err(io_error("scan swap journals"))?;
+            for entry in &recovery {
+                out.stderr(format!("unreal-package: {}\n", entry.message));
+            }
             let build = Build::parse(args)?;
             make_runner(build.budget.unwrap_or(BUDGET_LIMIT_SECS)).build(build, &cwd, call.dry_run)
         }

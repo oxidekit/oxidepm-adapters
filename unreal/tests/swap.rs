@@ -670,3 +670,41 @@ fn a_world_writable_target_is_refused_before_the_swap() {
     assert!(!fixture.env.project().join(".oxidepm").exists());
     fixture.restored();
 }
+
+#[test]
+fn readonly_subcommands_do_not_run_swap_recovery() {
+    let fixture = Fixture::new("");
+    let project = fixture.env.project();
+    let (journal, _backup) = fixture.seed_journal(&project, "swap-1700000000000-abcdef", false);
+    assert_eq!(fs::read(fixture.target()).unwrap(), LOW);
+
+    // --help and -h must not run swap::recover or touch disk.
+    for flag in ["--help", "-h"] {
+        let run = fixture.env.cli(&["--json", "unreal-package", flag]);
+        assert_eq!(run.code, 0, "{flag}: {}", run.all());
+        assert!(journal.exists(), "{flag} must not recover or delete journal");
+        assert_eq!(
+            fs::read(fixture.target()).unwrap(),
+            LOW,
+            "{flag} must not mutate target file"
+        );
+    }
+
+    // status must not run swap::recover either.
+    let status = fixture.env.cli(&["--json", "unreal-package", "status", "pkg-1-000001"]);
+    assert_eq!(status.code, 2, "{}", status.all());
+    assert!(journal.exists(), "status must not recover or delete journal");
+    assert_eq!(fs::read(fixture.target()).unwrap(), LOW);
+
+    // validate and verify on a missing/minimal dir must not run swap::recover either.
+    for verb in ["validate", "verify"] {
+        let _ = fixture.env.cli(&["--json", "unreal-package", verb, "missing-archive"]);
+        assert!(journal.exists(), "{verb} must not recover or delete journal");
+        assert_eq!(fs::read(fixture.target()).unwrap(), LOW);
+    }
+
+    // Even if the swaps directory has a malformed/broken journal, --help must still succeed.
+    fs::write(fixture.journals().join("broken.json"), b"{not valid json").unwrap();
+    let help = fixture.env.cli(&["--json", "unreal-package", "--help"]);
+    assert_eq!(help.code, 0, "{}", help.all());
+}

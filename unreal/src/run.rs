@@ -24,6 +24,8 @@ use crate::result::{RunResult, Scan};
 
 /// The most of a log that is kept on disk. The program is still read to its end.
 const LOG_CAP_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum bytes buffered per line for scanning and log parsing.
+const LINE_CAP_BYTES: usize = 64 * 1024;
 static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
 
 /// What to run.
@@ -178,13 +180,6 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
         .canonicalize()
         .map_err(|e| Refused(format!("project directory: {e}")))?;
     let strict = req.project_run.is_some();
-    let confined = |path: &Path, what: &str| {
-        if strict {
-            canonical_inside(&cwd, path, what)
-        } else {
-            inside(&cwd, path, what)
-        }
-    };
     let dir = if let Some(project_run) = &req.project_run {
         let path = canonical_inside(&cwd, &project_run.dir, "run directory")?;
         if !path.is_dir() {
@@ -196,6 +191,8 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
     };
     let work = inside(&cwd, &req.work, "work directory")?;
     let logs = work.join("logs");
+    let home = work.join("home");
+    let tmp = work.join("tmp");
     // A symbolic link on the way could lead outside the project: look before creating anything.
     let existing = work
         .ancestors()
@@ -204,22 +201,23 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
     if !existing.is_some_and(|a| a.starts_with(&cwd)) {
         return refuse("the work directory leads outside the project directory");
     }
+    for path in [&logs, &home, &tmp] {
+        if path.symlink_metadata().is_ok() {
+            canonical_inside(&cwd, path, "work directory")?;
+        }
+    }
     if !req.dry_run {
         fs::create_dir_all(&logs).map_err(|e| Refused(format!("work directory: {e}")))?;
-        fs::create_dir_all(work.join("home"))
-            .map_err(|e| Refused(format!("work directory: {e}")))?;
-        fs::create_dir_all(work.join("tmp"))
-            .map_err(|e| Refused(format!("work directory: {e}")))?;
+        fs::create_dir_all(&home).map_err(|e| Refused(format!("work directory: {e}")))?;
+        fs::create_dir_all(&tmp).map_err(|e| Refused(format!("work directory: {e}")))?;
         let real = work
             .canonicalize()
             .map_err(|e| Refused(format!("work directory: {e}")))?;
         if !real.starts_with(&cwd) {
             return refuse("the work directory leads outside the project directory");
         }
-        if strict {
-            for path in [&logs, &work.join("home"), &work.join("tmp")] {
-                canonical_inside(&cwd, path, "work directory")?;
-            }
+        for path in [&logs, &home, &tmp] {
+            canonical_inside(&cwd, path, "work directory")?;
         }
     }
     let log = logs.join(format!("{}-{stamp}.log", req.kind.name()));
@@ -230,7 +228,7 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
             let Some(exe) = &req.exe else {
                 return refuse("game needs --exe, the packaged game's executable");
             };
-            let exe = confined(exe, "executable")?;
+            let exe = canonical_inside(&cwd, exe, "the packaged game")?;
             check_executable(&exe, "the packaged game")?;
             (exe, req.engine_version.clone())
         }
@@ -265,7 +263,7 @@ fn prepare(req: &Request, stamp: &str) -> Result<Prepared, Refused> {
 
     let project = match (&req.project, req.kind) {
         (Some(p), _) => {
-            let p = confined(p, "project")?;
+            let p = canonical_inside(&cwd, p, "project")?;
             if p.extension().and_then(|e| e.to_str()) != Some("uproject") {
                 return refuse(format!("{} is not a .uproject file", p.display()));
             }
@@ -416,57 +414,9 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
     })?;
     let project_run = req.project_run.is_some();
     let reader_thread = std::thread::spawn(move || {
-        let mut scan = Scan::default();
-        let mut parser = Parser::default();
-        let mut written = 0u64;
-        let mut reader = BufReader::new(reader);
-        let mut buf = Vec::new();
-        let mut complete = true;
-        let mut digest = project_run.then(Sha256::new);
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) => break,
-                Err(_) => {
-                    complete = false;
-                    break;
-                }
-                Ok(n) => {
-                    let saved = if project_run {
-                        n.min(LOG_CAP_BYTES.saturating_sub(written) as usize)
-                    } else if written < LOG_CAP_BYTES {
-                        n
-                    } else {
-                        0
-                    };
-                    if saved != n {
-                        complete = false;
-                    }
-                    if saved != 0 {
-                        match log.write_all(&buf[..saved]) {
-                            Ok(()) => {
-                                if let Some(digest) = &mut digest {
-                                    digest.update(&buf[..saved]);
-                                }
-                            }
-                            Err(_) => {
-                                complete = false;
-                                digest = None;
-                            }
-                        }
-                        written += saved as u64;
-                    }
-                    parser.line_bytes(&buf);
-                    scan.line(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']));
-                }
-            }
-        }
-        (
-            scan,
-            parser.finish(),
-            complete,
-            digest.map(|digest| format!("{:x}", digest.finalize())),
-        )
+        let (scan, parsed, complete, digest, _) =
+            drain_output(reader, &mut log, LOG_CAP_BYTES, LINE_CAP_BYTES, project_run);
+        (scan, parsed, complete, digest)
     });
 
     let deadline =
@@ -515,6 +465,99 @@ pub fn run(req: &Request, stop: &AtomicBool) -> Result<RunResult, Refused> {
         result.engine_version = scan.engine_version;
     }
     Ok(result)
+}
+
+fn drain_output(
+    reader: impl std::io::Read,
+    log: &mut impl Write,
+    log_cap: u64,
+    line_cap: usize,
+    hash: bool,
+) -> (
+    Scan,
+    oxidepm_adapter_unreal::parse::LogReport,
+    bool,
+    Option<String>,
+    usize,
+) {
+    let mut scan = Scan::default();
+    let mut parser = Parser::default();
+    let mut written = 0u64;
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    let mut peak_buf = 0usize;
+    let mut complete = true;
+    let mut digest = hash.then(Sha256::new);
+    let mut saw_bytes = false;
+    let mut dropping = false;
+
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        };
+        let (slice, ended_line) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&chunk[..=pos], true),
+            None => (chunk, false),
+        };
+        let consumed = slice.len();
+        saw_bytes = true;
+
+        let saved = consumed.min(log_cap.saturating_sub(written) as usize);
+        if saved != consumed {
+            complete = false;
+        }
+        if saved != 0 {
+            match log.write_all(&slice[..saved]) {
+                Ok(()) => {
+                    if let Some(digest) = &mut digest {
+                        digest.update(&slice[..saved]);
+                    }
+                }
+                Err(_) => {
+                    complete = false;
+                    digest = None;
+                }
+            }
+            written += saved as u64;
+        }
+
+        if !dropping {
+            let room = line_cap.saturating_sub(buf.len());
+            let take = consumed.min(room);
+            buf.extend_from_slice(&slice[..take]);
+            peak_buf = peak_buf.max(buf.len());
+            if take < consumed {
+                dropping = true;
+            }
+        }
+
+        reader.consume(consumed);
+
+        if ended_line {
+            parser.line_bytes(&buf);
+            scan.line(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']));
+            buf.clear();
+            saw_bytes = false;
+            dropping = false;
+        }
+    }
+    if saw_bytes {
+        parser.line_bytes(&buf);
+        scan.line(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']));
+    }
+    (
+        scan,
+        parser.finish(),
+        complete,
+        digest.map(|digest| format!("{:x}", digest.finalize())),
+        peak_buf,
+    )
 }
 
 #[cfg(test)]
@@ -946,5 +989,68 @@ mod tests {
         assert!(!result.ok);
         assert!(!result.timed_out);
         assert!(result.exit_code.is_none());
+    }
+
+    #[test]
+    fn symlink_confinement_applies_to_exe_project_and_work_subdirs() {
+        let fake = Fake::new("success");
+        let outside = fake.dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        // --exe symlink escaping the project directory
+        let outside_exe = outside.join("outside-game.sh");
+        fs::write(&outside_exe, "#!/bin/sh\necho escaped\n").unwrap();
+        fs::set_permissions(&outside_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside_exe, fake.project.join("linked-game.sh")).unwrap();
+        let mut req = fake.request(Kind::Game);
+        req.exe = Some("linked-game.sh".into());
+        assert!(refused(&req).contains("leads outside"));
+
+        // --project symlink escaping the project directory
+        let outside_project = outside.join("Outside.uproject");
+        fs::write(&outside_project, "{}").unwrap();
+        symlink(&outside_project, fake.project.join("Linked.uproject")).unwrap();
+        let mut req = fake.request(Kind::Ubt);
+        req.project = Some("Linked.uproject".into());
+        assert!(refused(&req).contains("leads outside"));
+
+        // work/{logs,home,tmp} symlinks escaping the project directory
+        for sub in ["logs", "home", "tmp"] {
+            let work = fake.project.join(format!("work-{sub}"));
+            fs::create_dir_all(&work).unwrap();
+            let outside_sub = outside.join(sub);
+            fs::create_dir_all(&outside_sub).unwrap();
+            symlink(&outside_sub, work.join(sub)).unwrap();
+            let mut req = fake.request(Kind::Ubt);
+            req.work = format!("work-{sub}").into();
+            assert!(
+                refused(&req).contains("leads outside"),
+                "work/{sub} symlink must be refused"
+            );
+            assert!(
+                fs::read_dir(&outside_sub).unwrap().next().is_none(),
+                "nothing may be written into outside {sub}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_line_is_bounded_and_respects_log_cap() {
+        let mut input = vec![b'a'; 256 * 1024];
+        input.extend_from_slice(b"\nERROR: after giant line\n");
+        let mut log = Vec::new();
+        let (scan, _parsed, complete, digest, peak_buf) =
+            drain_output(input.as_slice(), &mut log, 128 * 1024, LINE_CAP_BYTES, true);
+        assert!(peak_buf <= LINE_CAP_BYTES, "peak_buf={peak_buf}");
+        assert_eq!(log.len(), 128 * 1024);
+        assert!(!complete);
+        assert!(digest.is_some());
+        assert!(
+            scan.key_lines
+                .iter()
+                .any(|line| line.contains("ERROR: after giant line")),
+            "{:?}",
+            scan.key_lines
+        );
     }
 }

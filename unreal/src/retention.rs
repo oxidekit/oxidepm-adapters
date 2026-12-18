@@ -76,7 +76,6 @@ impl<'a> Command<'a> {
                 Ok(Self::List(root))
             }
             [verb, id] if verb == "request" => Ok(Self::Request(id)),
-            [verb] | [verb, _, _] if verb == "apply" => Err(Failure::stale()),
             [verb, id, flag, approval] if verb == "apply" && flag == "--approval" => {
                 Ok(Self::Apply(id, approval))
             }
@@ -615,6 +614,28 @@ pub fn invoke(
                 exit_code: error.code,
                 result: Some(json!({"ok": false, "error": error.message})),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_retain_apply_arity_returns_usage_exit_code() {
+        for raw in [
+            &["apply"][..],
+            &["apply", "ret-1-abcdef"],
+            &["apply", "ret-1-abcdef", "--approval"],
+            &["apply", "ret-1-abcdef", "extra"],
+        ] {
+            let args: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
+            let err = match Command::parse(&args) {
+                Ok(_) => panic!("expected usage error for {raw:?}"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code, 2, "args {raw:?}: {}", err.message);
         }
     }
 }

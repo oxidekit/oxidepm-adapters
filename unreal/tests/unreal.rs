@@ -483,3 +483,17 @@ fn the_runtime_refuses_a_game_without_a_build() {
     assert!(reply.to_string().contains("build"), "{reply}");
     assert!(engine.args_log().is_empty());
 }
+
+#[test]
+fn manifest_requires_network_and_fs_write_enforcement() {
+    let manifest: Value =
+        serde_json::from_str(&adapter().manifest).expect("valid unreal manifest JSON");
+    let required: Vec<&str> = manifest["permissions"]["requires_enforcement"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(required.contains(&"network"), "{required:?}");
+    assert!(required.contains(&"fs_write"), "{required:?}");
+}

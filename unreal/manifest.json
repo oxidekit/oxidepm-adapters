@@ -55,6 +55,6 @@
     "fs": {"read": ["any"], "write": ["$CWD", "$STATE"]},
     "spawn": {"mode": "any"},
     "memory_mb": 512,
-    "requires_enforcement": ["network"]
+    "requires_enforcement": ["network", "fs_write"]
   }
 }
