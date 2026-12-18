@@ -362,7 +362,7 @@ mod tests {
             "index sequence=7 generated=2026-11-01T10:00:00Z"
         );
         assert_eq!(
-            Timestamp::try_from(index.expires).unwrap().rfc3339_plus00(),
+            index.expires.rfc3339_plus00(),
             "2027-01-30T10:00:00+00:00",
             "90 days after it was generated"
         );

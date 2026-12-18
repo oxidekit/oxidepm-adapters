@@ -228,7 +228,7 @@ impl Flow<'_> {
             Err(error) => return Err(error),
         };
         let policy_allowed = refusal.is_none();
-        let active = policy_allowed && approval.expires_at > Timestamp::now().into();
+        let active = policy_allowed && approval.expires_at > Timestamp::now();
         let next = match approval.state {
             ApprovalState::Pending if active => vec![
                 format!("oxidepm approvals approve {}", approval.id),
@@ -289,7 +289,7 @@ impl Flow<'_> {
         if approval.state != ApprovalState::Approved {
             return Err(Error::NotApproved(approval.state));
         }
-        if approval.expires_at <= Timestamp::now().into() {
+        if approval.expires_at <= Timestamp::now() {
             return Err(Error::NotApproved(ApprovalState::Expired));
         }
         let (request, digest) = AgentRequest::from_approval(&approval)?;
@@ -442,10 +442,10 @@ mod tests {
             subject_sha256: Some(payload_digest(payload)),
             purpose: purpose.into(),
             state: ApprovalState::Approved,
-            created_at: now.into(),
-            expires_at: (now + SignedDuration::from_mins(5)).into(),
+            created_at: now,
+            expires_at: now + SignedDuration::from_mins(5),
             decider: Some("human:cli".into()),
-            decided_at: Some(now.into()),
+            decided_at: Some(now),
             decision_note: None,
             consumed_at: None,
             handler: Some(HANDLER.into()),

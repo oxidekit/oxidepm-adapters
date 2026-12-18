@@ -301,7 +301,7 @@ impl From<Approval> for ProposalSummary {
             state: approval.state,
             subject: approval.subject,
             requester: approval.requester,
-            expires_at: Timestamp::try_from(approval.expires_at).unwrap_or(Timestamp::MAX),
+            expires_at: approval.expires_at,
         }
     }
 }

@@ -267,9 +267,7 @@ impl Rule {
         now: u64,
         redact: bool,
     ) -> Option<LogMatch> {
-        let captured_ms = oxidepm_time::Timestamp::try_from(line.ts)
-            .ok()
-            .and_then(|ts| u64::try_from(ts.unix_millis()).ok())?;
+        let captured_ms = u64::try_from(line.ts.unix_millis()).ok()?;
         if captured_ms > now
             || now - captured_ms > self.window_ms
             || !self.pattern.matches(&line.line)
@@ -418,10 +416,7 @@ impl LogBatch {
         let mut evidence = BTreeMap::new();
         let mut groups: BTreeMap<Option<String>, Vec<u64>> = BTreeMap::new();
         for line in &self.lines {
-            let Some(captured_ms) = oxidepm_time::Timestamp::try_from(line.ts)
-                .ok()
-                .and_then(|ts| u64::try_from(ts.unix_millis()).ok())
-            else {
+            let Ok(captured_ms) = u64::try_from(line.ts.unix_millis()) else {
                 continue;
             };
             let found: BTreeSet<_> = registry.find(&line.line).into_iter().collect();

@@ -143,7 +143,7 @@ impl Batch {
             && approval.kind == self.kind()
             && approval.subject == self.subject()
             && approval.subject_sha256.as_deref() == Some(&self.digest)
-            && approval.expires_at == grant.expires.into()
+            && approval.expires_at == grant.expires
     }
 }
 

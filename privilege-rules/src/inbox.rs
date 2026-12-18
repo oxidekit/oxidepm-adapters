@@ -185,7 +185,7 @@ pub(crate) async fn accept(
     let approval = fetch_approval(host, id).await?;
     if !is_agent_proposal(&approval)
         || approval.state != ApprovalState::Approved
-        || approval.expires_at <= now.into()
+        || approval.expires_at <= now
     {
         return Err(APPROVAL_REQUIRED);
     }
@@ -358,10 +358,10 @@ mod tests {
             subject_sha256: digest,
             purpose: "Request fixed report command".into(),
             state: ApprovalState::Approved,
-            created_at: now.into(),
-            expires_at: (now + SignedDuration::from_mins(10)).into(),
+            created_at: now,
+            expires_at: now + SignedDuration::from_mins(10),
             decider: Some("human:cli".into()),
-            decided_at: Some(now.into()),
+            decided_at: Some(now),
             decision_note: None,
             consumed_at: None,
             handler: Some(HANDLER.into()),

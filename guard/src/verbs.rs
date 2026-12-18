@@ -433,8 +433,7 @@ impl Guard {
                             approval.id,
                             PendingOverride {
                                 request,
-                                expires_at: Timestamp::try_from(approval.expires_at)
-                                    .unwrap_or(Timestamp::MAX),
+                                expires_at: approval.expires_at,
                                 decision_seen: false,
                             },
                             now,

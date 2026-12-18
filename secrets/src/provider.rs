@@ -225,7 +225,7 @@ impl SecretsService {
                         }
                     };
                 if approval.state == ApprovalState::Approved
-                    && approval.expires_at > Timestamp::now().into()
+                    && approval.expires_at > Timestamp::now()
                 {
                     let replace = match earliest {
                         None => true,
@@ -633,12 +633,12 @@ mod tests {
                 subject_sha256: Some(digest_clone.clone()),
                 purpose: "Database token".into(),
                 state,
-                created_at: (Timestamp::now() - SignedDuration::from_secs(5)).into(),
-                expires_at: exp.into(),
+                created_at: Timestamp::now() - SignedDuration::from_secs(5),
+                expires_at: exp,
                 decider: Some("human:cli".into()),
-                decided_at: Some(Timestamp::now().into()),
+                decided_at: Some(Timestamp::now()),
                 decision_note: None,
-                consumed_at: (state == ApprovalState::Consumed).then(|| Timestamp::now().into()),
+                consumed_at: (state == ApprovalState::Consumed).then(Timestamp::now),
                 handler: None,
                 payload: None,
             };

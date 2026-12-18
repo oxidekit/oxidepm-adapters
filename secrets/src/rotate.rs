@@ -195,7 +195,7 @@ impl Flow<'_> {
         let expires_at = approval.expires_at;
         batch.grants.push(Grant {
             id: id.clone(),
-            expires: Timestamp::try_from(expires_at).map_err(|_| Error::UsesFile)?,
+            expires: expires_at,
             claiming: false,
         });
 

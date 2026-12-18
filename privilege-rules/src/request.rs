@@ -100,7 +100,7 @@ pub(crate) async fn check(
             .ok_or(APPROVAL_UNAVAILABLE)?;
         digest = Some(approval_digest.to_owned());
         if approval.kind != KIND
-            || approval.expires_at <= now.into()
+            || approval.expires_at <= now
             || !matches!(
                 approval.state,
                 ApprovalState::Approved | ApprovalState::Pending

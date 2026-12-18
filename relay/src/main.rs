@@ -204,8 +204,7 @@ impl Relay {
             recipient,
             peer: peer.into(),
             text,
-            expires_at: Timestamp::try_from(approval.expires_at)
-                .map_err(|_| "approval expiry is out of range")?,
+            expires_at: approval.expires_at,
         };
         let sha12 = &sha256[..12];
         let row = json!({
@@ -366,7 +365,7 @@ impl Relay {
         if approval.state != ApprovalState::Approved {
             return Err(format!("relay approval is {}", approval.state.as_str()));
         }
-        if approval.expires_at <= Timestamp::now().into() {
+        if approval.expires_at <= Timestamp::now() {
             return Err("relay approval is expired".into());
         }
         let (request, payload_sha256) = AgentPaste::from_approval(&approval)?;
