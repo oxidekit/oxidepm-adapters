@@ -226,7 +226,7 @@ pub fn build(out: &Path, inputs: &[Input], opts: &Options) -> Result<Built, Stri
             json!({
                 "name": manifest.name,
                 "kind": raw["kind"],
-                "tags": raw["tags"],
+                "tags": manifest.tags,
                 "summary": text("summary"),
                 "description": text("description"),
                 "releases": [{
@@ -606,5 +606,25 @@ mod tests {
                 "nanos={nanos}"
             );
         }
+    }
+
+    #[test]
+    fn manifest_omitting_optional_tags_serializes_empty_array_and_parses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = adapter_dir(tmp.path(), "notags", "0.1.0", "[]");
+        let manifest_path = input.manifest_dir.join("manifest.json");
+        let mut raw: Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("tags");
+        std::fs::write(&manifest_path, raw.to_string()).unwrap();
+
+        let out = tmp.path().join("out");
+        let built = build(&out, &[input], &options()).unwrap();
+        let bytes = std::fs::read(&built.index_path).unwrap();
+        let index = Index::parse(&bytes).unwrap();
+        assert_eq!(index.adapters.len(), 1);
+        assert!(index.adapters[0].tags.is_empty());
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["adapters"][0]["tags"], json!([]));
     }
 }
