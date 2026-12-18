@@ -1489,3 +1489,54 @@ async fn doctor_marks_unhealthy_when_audit_chain_verification_breaks() {
         .iter()
         .any(|r| r.as_str().unwrap().contains("oxidepm audit --verify")));
 }
+
+#[allow(dead_code)]
+mod timestamp_cases {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+    ));
+}
+
+#[test]
+fn audit_tail_since_reads_with_the_strict_rfc3339_profile() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let daemon = FakeDaemon::new();
+    let server = std::cell::RefCell::new(rt.block_on(initialized_server(Arc::clone(&daemon))));
+
+    let accepts = |raw: &str| -> bool {
+        let val = rt
+            .block_on(
+                server.borrow_mut().handle_line(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 91,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "oxidepm_audit_tail",
+                            "arguments": { "since": raw }
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+        if let Some(err) = val.get("error") {
+            assert_eq!(err["code"], -32602, "raw={raw:?} resp={val}");
+            return false;
+        }
+        let last_tail = daemon
+            .recorded_requests()
+            .into_iter()
+            .rev()
+            .find(|r| r["type"] == "audit.tail")
+            .unwrap();
+        assert_eq!(last_tail["since"], raw);
+        true
+    };
+
+    timestamp_cases::check_timestamp_acceptance(timestamp_cases::Profile::Strict, accepts);
+}
