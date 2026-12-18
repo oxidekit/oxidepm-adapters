@@ -19,12 +19,12 @@ oxidepm-adapter-sdk = { path = "../sdk" }
 oxidepm-adapter-kit = { path = "../kit" }
 oxidepm-adapter-proto = { workspace = true }
 oxidepm-core = { workspace = true }
+oxidepm-time = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-chrono = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

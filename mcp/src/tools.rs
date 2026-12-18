@@ -1938,7 +1938,7 @@ async fn tool_audit_tail(daemon: &dyn Daemon, args: &Map<String, Value>) -> Tool
     };
     let since = match opt_str(args, "since") {
         Ok(Some(raw)) => {
-            if has_forbidden_chars(raw) || chrono::DateTime::parse_from_rfc3339(raw).is_err() {
+            if has_forbidden_chars(raw) || oxidepm_time::Timestamp::parse_rfc3339(raw).is_err() {
                 return ToolOutcome::InvalidParams(
                     "parameter 'since' must be a valid RFC 3339 timestamp".into(),
                 );

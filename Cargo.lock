@@ -2082,13 +2082,13 @@ name = "oxidepm-adapter-mcp"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "chrono",
  "flate2",
  "nix",
  "oxidepm-adapter-kit",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
  "oxidepm-core",
+ "oxidepm-time",
  "semver",
  "serde",
  "serde_json",
@@ -2581,6 +2581,7 @@ dependencies = [
 name = "oxidepm-time"
 version = "0.6.0"
 dependencies = [
+ "chrono",
  "jiff 1.1.1",
  "serde",
 ]
