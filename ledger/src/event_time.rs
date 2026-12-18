@@ -80,3 +80,77 @@ pub(crate) fn display_time(ms: u64) -> String {
 fn date_time(ms: u64) -> Option<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp_millis(i64::try_from(ms).ok()?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn parts(time: DateTime<Utc>) -> (i64, u32) {
+        (time.timestamp(), time.timestamp_subsec_nanos())
+    }
+
+    #[test]
+    fn event_time_display_and_serde_are_pinned() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+
+        assert_eq!(display_time(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            display_time(1_796_906_096_000),
+            "2026-12-10T12:34:56Z"
+        );
+        assert_eq!(
+            display_time(1_796_906_096_120),
+            "2026-12-10T12:34:56.120Z"
+        );
+        assert_eq!(
+            display_time(1_796_906_096_123),
+            "2026-12-10T12:34:56.123Z"
+        );
+        assert_eq!(
+            display_time(1_796_906_096_001),
+            "2026-12-10T12:34:56.001Z"
+        );
+        assert_eq!(
+            display_time(u64::MAX),
+            format!("{} ms since the Unix epoch", u64::MAX)
+        );
+
+        for ((secs, nanos), want) in [
+            ((BASE, 0), "2026-12-10T12:34:56Z"),
+            ((BASE, 120_000_000), "2026-12-10T12:34:56.120Z"),
+            ((BASE, 123_400_000), "2026-12-10T12:34:56.123400Z"),
+            ((BASE, 123_456_780), "2026-12-10T12:34:56.123456780Z"),
+            ((BASE, 123_456_789), "2026-12-10T12:34:56.123456789Z"),
+            ((0, 0), "1970-01-01T00:00:00Z"),
+        ] {
+            let entry = EventTime {
+                journal_sha256: "a".repeat(64),
+                event_at: at(secs, nanos),
+            };
+            let val = serde_json::to_value(&entry).unwrap();
+            assert_eq!(val["event_at"], want, "nanos={nanos}");
+        }
+
+        cases::check_timestamp_reader(cases::Profile::Relaxed, |text| {
+            let raw = serde_json::json!({
+                "journal_sha256": "a".repeat(64),
+                "event_at": text,
+            });
+            serde_json::from_value::<EventTime>(raw)
+                .ok()
+                .map(|e| parts(e.event_at))
+        });
+    }
+}

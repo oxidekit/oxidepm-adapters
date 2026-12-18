@@ -309,14 +309,7 @@ fn proposals(state: &Path, approvals: &ProposalApprovals<'_>, args: &[&str]) -> 
     match args {
         ["show", id] => {
             let preview = approvals.show(state, id)?;
-            let mut text = format!(
-                "{}  {}  {}  {}  {}\n",
-                preview.approval.id,
-                preview.approval.state.as_str(),
-                preview.approval.subject,
-                preview.approval.requester,
-                preview.approval.expires_at.to_rfc3339(),
-            );
+            let mut text = format!("{}\n", format_proposal_line(&preview.approval));
             if let (Some(before), Some(after)) = (&preview.before, &preview.after) {
                 writeln!(
                     text,
@@ -362,16 +355,7 @@ fn proposals(state: &Path, approvals: &ProposalApprovals<'_>, args: &[&str]) -> 
                 String::from("ID  STATE  SUBJECT  REQUESTER  EXPIRES\n")
             };
             for proposal in &page.proposals {
-                writeln!(
-                    text,
-                    "{}  {}  {}  {}  {}",
-                    proposal.id,
-                    proposal.state.as_str(),
-                    proposal.subject,
-                    proposal.requester,
-                    proposal.expires_at.to_rfc3339(),
-                )
-                .expect("write to string");
+                writeln!(text, "{}", format_proposal_line(proposal)).expect("write to string");
             }
             if let Some(next) = page.next_offset {
                 writeln!(text, "More approvals available with --offset {next}.")
@@ -862,4 +846,71 @@ fn operation(op: Operation) -> &'static str {
 
 fn usage() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, HELP)
+}
+
+fn format_proposal_line(proposal: &oxidepm_adapter_ledger::proposals::ProposalSummary) -> String {
+    format!(
+        "{}  {}  {}  {}  {}",
+        proposal.id,
+        proposal.state.as_str(),
+        proposal.subject,
+        proposal.requester,
+        proposal.expires_at.to_rfc3339(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidepm_adapter_ledger::proposals::ProposalSummary;
+    use oxidepm_core::approval::ApprovalState;
+
+    fn at(secs: i64, nanos: u32) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    #[test]
+    fn proposal_summary_pins_plus00_text_and_auto_si_z_json() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        for (nanos, want_plus00, want_z) in [
+            (0, "2026-12-10T12:34:56+00:00", "2026-12-10T12:34:56Z"),
+            (
+                120_000_000,
+                "2026-12-10T12:34:56.120+00:00",
+                "2026-12-10T12:34:56.120Z",
+            ),
+            (
+                123_400_000,
+                "2026-12-10T12:34:56.123400+00:00",
+                "2026-12-10T12:34:56.123400Z",
+            ),
+            (
+                123_456_780,
+                "2026-12-10T12:34:56.123456780+00:00",
+                "2026-12-10T12:34:56.123456780Z",
+            ),
+            (
+                123_456_789,
+                "2026-12-10T12:34:56.123456789+00:00",
+                "2026-12-10T12:34:56.123456789Z",
+            ),
+        ] {
+            let summary = ProposalSummary {
+                id: "apr_0123456789abcdef0123456789abcdef".into(),
+                state: ApprovalState::Pending,
+                subject: "move row R-1".into(),
+                requester: "ai:planner".into(),
+                expires_at: at(BASE, nanos),
+            };
+            assert_eq!(
+                format_proposal_line(&summary),
+                format!(
+                    "apr_0123456789abcdef0123456789abcdef  pending  move row R-1  ai:planner  {want_plus00}"
+                ),
+                "nanos={nanos}"
+            );
+            let val = serde_json::to_value(&summary).unwrap();
+            assert_eq!(val["expires_at"], want_z, "nanos={nanos}");
+        }
+    }
 }
