@@ -379,4 +379,74 @@ mod tests {
         assert!(Known::new("name".into(), "reason", "2027-3-03", now).is_err());
         assert!(Known::new("name".into(), "\n", "2027-03-03", now).is_err());
     }
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn day(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
+    fn ymd(date: NaiveDate) -> (i32, u32, u32) {
+        use chrono::Datelike;
+        (date.year(), date.month(), date.day())
+    }
+
+    #[test]
+    fn known_expires_pins_strict_ymd_and_serde() {
+        // today + 90 days == 9999-12-31, so every valid 4-digit YYYY-MM-DD in DATE_CASES fits.
+        let far_today = day(9999, 10, 2);
+        for &(text, _, pattern) in cases::DATE_CASES.iter().chain(cases::DATE_FAR_CASES) {
+            let expected = pattern.filter(|&(y, m, d)| {
+                (0..=9999).contains(&y)
+                    && text.len() == 10
+                    && format!("{y:04}-{m:02}-{d:02}") == text
+            });
+            let got = Known::new("t".into(), "reason", text, far_today)
+                .ok()
+                .map(|k| ymd(k.expires));
+            assert_eq!(got, expected, "Known::new date case {text:?}");
+        }
+
+        // Leap-year 90-day boundary (2027-12-01 + 90 days == 2028-02-29)
+        let leap_base = day(2027, 12, 1);
+        assert!(Known::new("t".into(), "reason", "2028-02-29", leap_base).is_ok());
+        assert!(Known::new("t".into(), "reason", "2028-03-01", leap_base).is_err());
+
+        // Serialised JSON and Display output
+        for (input, want) in [
+            ((2026, 12, 10), "2026-12-10"),
+            ((2028, 2, 29), "2028-02-29"),
+            ((1, 1, 1), "0001-01-01"),
+            ((9999, 12, 31), "9999-12-31"),
+        ] {
+            let entry = Known {
+                test: "sample".into(),
+                reason: "flaky".into(),
+                expires: day(input.0, input.1, input.2),
+                added_ms: 1,
+            };
+            assert_eq!(entry.expires.to_string(), want);
+            let value = serde_json::to_value(&entry).unwrap();
+            assert_eq!(value["expires"], want);
+        }
+
+        // Serde Deserialize follows the relaxed date profile.
+        cases::check_date_reader(cases::DateProfile::Parse, |text| {
+            let raw = serde_json::json!({
+                "test": "sample",
+                "reason": "flaky",
+                "expires": text,
+                "added_ms": 1
+            });
+            serde_json::from_value::<Known>(raw)
+                .ok()
+                .map(|k| ymd(k.expires))
+        });
+    }
 }

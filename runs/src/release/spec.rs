@@ -384,3 +384,59 @@ fn compile_known_red(entries: Vec<RawKnownRed>) -> io::Result<BTreeMap<CheckId, 
     }
     Ok(known)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::release::checks::Check;
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn day(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
+    fn ymd(date: NaiveDate) -> (i32, u32, u32) {
+        use chrono::Datelike;
+        (date.year(), date.month(), date.day())
+    }
+
+    #[test]
+    fn known_red_expires_pins_strict_ymd_and_serialization() {
+        for &(text, _, pattern) in cases::DATE_CASES.iter().chain(cases::DATE_FAR_CASES) {
+            let expected = pattern.filter(|&(y, m, d)| {
+                (0..=9999).contains(&y)
+                    && text.len() == 10
+                    && format!("{y:04}-{m:02}-{d:02}") == text
+            });
+            let got = compile_known_red(vec![RawKnownRed {
+                id: CheckId::Branch,
+                reason: "fixture".into(),
+                expires: Expiry::Text(text.into()),
+            }])
+            .ok()
+            .and_then(|map| map.get(&CheckId::Branch).map(|entry| ymd(entry.expires)));
+            assert_eq!(got, expected, "compile_known_red case {text:?}");
+        }
+
+        let known = KnownRed {
+            reason: "known flake".into(),
+            expires: day(2026, 12, 10),
+        };
+        let value = serde_json::to_value(&known).unwrap();
+        assert_eq!(value["expires"], "2026-12-10");
+
+        let mut check = Check::fail(CheckId::Branch, "branch_mismatch", "wrong branch");
+        check.annotate(&known, day(2026, 12, 9));
+        assert_eq!(
+            check.note(),
+            "wrong branch (known red: known flake, expires 2026-12-10)"
+        );
+    }
+}
