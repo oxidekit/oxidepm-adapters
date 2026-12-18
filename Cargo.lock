@@ -2384,12 +2384,12 @@ name = "oxidepm-adapter-sentinel"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "chrono",
  "getrandom 0.4.3",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
  "oxidepm-core",
  "oxidepm-runtime-testkit",
+ "oxidepm-time",
  "regex",
  "rustix",
  "serde",

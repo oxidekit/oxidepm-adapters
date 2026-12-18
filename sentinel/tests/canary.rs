@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use oxidepm_core::{AppSpec, Runtime};
 use oxidepm_runtime_testkit::{hex, wait_for, Env};
 use serde_json::{json, Value};
@@ -138,7 +138,7 @@ impl Service {
     }
 
     fn logs(&mut self, seq: u64, lines: &[(&str, bool)]) {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let lines: Vec<_> = lines
             .iter()
             .enumerate()

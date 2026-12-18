@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{SecondsFormat, TimeDelta, Utc};
+use oxidepm_time::{Precision, SignedDuration, Timestamp};
 use oxidepm_adapter_sdk::Host;
 use oxidepm_adapter_sentinel::rules::logpat::{Action, LogMatch};
 use serde::Deserialize;
@@ -30,7 +30,7 @@ pub async fn apply(host: Host, mut hit: LogMatch) -> (LogMatch, String) {
     } else {
         "Sentinel log rule matched"
     };
-    let (until, expires) = format_hold_expiry(Utc::now(), hit.hold_secs);
+    let (until, expires) = format_hold_expiry(Timestamp::now(), hit.hold_secs);
     let response = tokio::time::timeout(
         HOLD_TIMEOUT,
         host.request(json!({
@@ -48,7 +48,7 @@ pub async fn apply(host: Host, mut hit: LogMatch) -> (LogMatch, String) {
         _ => return (hit, "Daemon did not confirm the app hold".into()),
     }
 
-    hit.expires_at = hit.expires_at.max(until.timestamp_millis() as u64);
+    hit.expires_at = hit.expires_at.max(until.unix_millis() as u64);
     let detail = if cluster {
         format!("Cluster held until {expires}")
     } else {
@@ -57,7 +57,7 @@ pub async fn apply(host: Host, mut hit: LogMatch) -> (LogMatch, String) {
     if !breaker {
         return (hit, detail);
     }
-    if Utc::now() >= until {
+    if Timestamp::now() >= until {
         return (
             hit,
             format!("{detail}. The hold expired before the stop request."),
@@ -127,12 +127,9 @@ async fn breaker_hold_target(host: &Host, app: u32) -> Option<u32> {
         .map(|parent| parent.id)
 }
 
-fn format_hold_expiry(
-    now: chrono::DateTime<Utc>,
-    hold_secs: u64,
-) -> (chrono::DateTime<Utc>, String) {
-    let until = now + TimeDelta::seconds(hold_secs as i64);
-    let expires = until.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+fn format_hold_expiry(now: Timestamp, hold_secs: u64) -> (Timestamp, String) {
+    let until = now + SignedDuration::from_secs(hold_secs as i64);
+    let expires = until.rfc3339(Precision::Auto);
     (until, expires)
 }
 
@@ -148,12 +145,12 @@ fn stopped(response: &Value, app: u32) -> bool {
 mod tests {
     use super::*;
 
-    fn at(secs: i64, nanos: u32) -> chrono::DateTime<Utc> {
-        chrono::DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn millis(time: chrono::DateTime<Utc>) -> i64 {
-        time.timestamp_millis()
+    fn millis(time: Timestamp) -> i64 {
+        time.unix_millis()
     }
 
     #[test]

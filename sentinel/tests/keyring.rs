@@ -2,7 +2,7 @@ use std::future::pending;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{TimeZone, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::EventParams;
 use oxidepm_adapter_sentinel::config::Config;
 use oxidepm_adapter_sentinel::dbus;
@@ -416,7 +416,7 @@ fn keyring_prompt_pack_rule_is_off_by_default_and_matches_when_on() {
     {
         let seq = index + 1;
         let event = || -> EventParams {
-            let at = Utc.timestamp_millis_opt(now as i64).unwrap();
+            let at = Timestamp::from_unix_millis(now as i64).unwrap();
             serde_json::from_value(json!({
                 "seq": seq, "at": at, "family": "log", "kind": "lines",
                 "app": {"id": 7, "name": "forge"},

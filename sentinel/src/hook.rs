@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use chrono::DateTime;
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::EventParams;
 use oxidepm_adapter_sdk::Host;
 use serde::Serialize;
@@ -208,9 +208,9 @@ fn write_ready(state: &Path, hook: &str, approval: &str, consumed_at: u64) -> io
 }
 
 fn parse_consumed_at_ms(raw: &str) -> Option<u64> {
-    DateTime::parse_from_rfc3339(raw)
+    Timestamp::parse_rfc3339(raw)
         .ok()
-        .and_then(|at| u64::try_from(at.timestamp_millis()).ok())
+        .and_then(|at| u64::try_from(at.unix_millis()).ok())
 }
 
 #[cfg(test)]

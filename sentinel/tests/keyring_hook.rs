@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_sentinel::config::Config;
 use oxidepm_adapter_sentinel::rules::keyring;
 use oxidepm_runtime_testkit::{core_bins, wait_for, Env};
@@ -225,7 +225,7 @@ impl Service {
     fn event(&mut self, seq: u64, family: &str, kind: &str, app: Value, data: Value) {
         self.send(json!({
             "jsonrpc": "2.0", "method": "event", "params": {
-                "seq": seq, "at": Utc::now(), "family": family, "kind": kind,
+                "seq": seq, "at": Timestamp::now(), "family": family, "kind": kind,
                 "app": app, "data": data
             }
         }));
@@ -239,7 +239,7 @@ impl Service {
             Value::Null,
             json!({
                 "id": id, "kind": KIND, "requester": "adapter:sentinel", "state": state,
-                "expires_at": Utc::now()
+                "expires_at": Timestamp::now()
             }),
         );
     }
@@ -469,7 +469,7 @@ async fn ready_file_and_request_never_contain_log_or_alert_text() {
         "lines",
         json!({"id": 7, "name": "worker"}),
         json!({
-            "lines": [{"seq": 1, "ts": Utc::now(), "line": log, "stream": "stderr",
+            "lines": [{"seq": 1, "ts": Timestamp::now(), "line": log, "stream": "stderr",
                        "level": "unknown", "untrusted": true}]
         }),
     );

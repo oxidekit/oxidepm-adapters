@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
-use chrono::{TimeZone, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::EventParams;
 use oxidepm_adapter_sentinel::config::Config;
 use oxidepm_adapter_sentinel::delta::Engine;
@@ -16,7 +16,7 @@ fn event(app: u32, name: &str, lines: &[(u64, u64, &str)]) -> EventParams {
         .iter()
         .map(|(seq, at, line)| {
             json!({
-                "seq": seq, "ts": Utc.timestamp_millis_opt(*at as i64).unwrap(),
+                "seq": seq, "ts": Timestamp::from_unix_millis(*at as i64).unwrap(),
                 "line": line, "stream": "stdout", "level": "unknown", "untrusted": true,
             })
         })

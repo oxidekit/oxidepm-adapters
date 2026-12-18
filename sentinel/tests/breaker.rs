@@ -1,6 +1,6 @@
 use std::fs;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_core::{AppSpec, Runtime};
 use oxidepm_runtime_testkit::{wait_for, Env};
 use serde_json::{json, Value};
@@ -146,7 +146,7 @@ fn breaker_holds_and_stops_only_the_app_that_reaches_the_threshold() {
         running_without_hold(&env, app);
     }
 
-    let started = Utc::now();
+    let started = Timestamp::now();
     release_last_line(&env, "login-worker");
     assert!(
         wait_for(10, || item(&env, "login_breaker", app.id)
@@ -180,13 +180,13 @@ fn breaker_holds_and_stops_only_the_app_that_reaches_the_threshold() {
     );
     let expires = held["hold_until"].as_str().unwrap();
     assert!(item["detail"].as_str().unwrap().contains(expires));
-    let expires = DateTime::parse_from_rfc3339(expires).unwrap().to_utc();
+    let expires = Timestamp::parse_rfc3339(expires).unwrap();
     assert!(
-        expires >= started + chrono::TimeDelta::seconds(120),
+        expires >= started + SignedDuration::from_secs(120),
         "{held}"
     );
     assert!(
-        expires <= Utc::now() + chrono::TimeDelta::seconds(120),
+        expires <= Timestamp::now() + SignedDuration::from_secs(120),
         "{held}"
     );
     assert!(wait_for(5, || process(app.child)
@@ -240,7 +240,7 @@ fn breaker_holds_the_cluster_and_stops_only_the_emitting_instance() {
     running_without_hold(&env, &app);
     assert!(snapshot(&env, parent)["hold_until"].is_null());
 
-    let tripped_after = Utc::now();
+    let tripped_after = Timestamp::now();
     release_last_line(&env, "login-cluster-0");
     assert!(
         wait_for(10, || item(&env, "login_breaker", app.id).is_some_and(
@@ -255,10 +255,10 @@ fn breaker_holds_the_cluster_and_stops_only_the_emitting_instance() {
     );
     assert!(item(&env, "login_breaker", sibling).is_none());
     let held = snapshot(&env, parent);
-    let expires = DateTime::parse_from_rfc3339(held["hold_until"].as_str().unwrap()).unwrap();
-    let duration = chrono::TimeDelta::seconds(120);
+    let expires = Timestamp::parse_rfc3339(held["hold_until"].as_str().unwrap()).unwrap();
+    let duration = SignedDuration::from_secs(120);
     assert!(expires >= tripped_after + duration, "{held}");
-    assert!(expires <= Utc::now() + duration, "{held}");
+    assert!(expires <= Timestamp::now() + duration, "{held}");
     assert_eq!(held["hold_reason"], "Sentinel login circuit breaker");
     let stopped = snapshot(&env, app.id);
     assert_eq!(stopped["state"], "stopped", "{stopped}");
