@@ -788,6 +788,8 @@ async fn poll_ci(
             "failed_jobs": [],
             "failures": [],
             "truncated": false,
+            "logs_unavailable": false,
+            "logs_unavailable_reason": Value::Null,
             "note": UNTRUSTED_NOTE,
         });
         return Ok((value, "none"));
@@ -830,6 +832,7 @@ async fn poll_ci(
     let mut failed_jobs = Vec::new();
     let mut failures = Vec::new();
     let mut truncated = false;
+    let mut logs_unavailable = false;
 
     for job in jobs_resp.jobs {
         if !matches!(
@@ -880,14 +883,18 @@ async fn poll_ci(
             true,
             true,
         )
-        .await?
+        .await
         {
-            FetchResult::NotFound => {}
-            FetchResult::Ok {
+            Ok(FetchResult::NotFound) => {}
+            Err(err) if err.code == REDIRECT_REFUSED => {
+                logs_unavailable = true;
+            }
+            Err(err) => return Err(err),
+            Ok(FetchResult::Ok {
                 body: log_body,
                 body_truncated,
                 ..
-            } => {
+            }) => {
                 if body_truncated {
                     truncated = true;
                 }
@@ -936,6 +943,8 @@ async fn poll_ci(
         "failed_jobs": failed_jobs,
         "failures": failures,
         "truncated": truncated,
+        "logs_unavailable": logs_unavailable,
+        "logs_unavailable_reason": logs_unavailable.then_some(REDIRECT_REFUSED),
         "note": UNTRUSTED_NOTE,
     });
     Ok((value, audit_conclusion))
@@ -1077,7 +1086,7 @@ fn check_scope_headers(headers: &HeaderMap) -> Result<(), CiError> {
 
 fn is_read_only_scope(scope: &str) -> bool {
     let lower = scope.to_ascii_lowercase();
-    lower.starts_with("read:") || lower.ends_with(":read") || lower == "repo:status"
+    lower.starts_with("read:") || lower.ends_with(":read")
 }
 
 fn write_token_error() -> CiError {
@@ -1200,12 +1209,12 @@ mod tests {
             "metadata:read",
             "contents:read",
             "read:org",
-            "repo:status",
         ] {
             assert!(is_read_only_scope(allowed), "{allowed}");
         }
         for refused in [
             "repo",
+            "repo:status",
             "public_repo",
             "write:packages",
             "admin:org",

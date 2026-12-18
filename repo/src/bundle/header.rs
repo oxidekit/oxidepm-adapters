@@ -30,13 +30,14 @@ impl Header {
         let heads = repository.run("bundle", [OsStr::new("list-heads"), path.as_os_str()], &[])?;
         let heads: Vec<_> = as_text(&heads)?
             .lines()
-            .filter_map(|line| {
-                let (oid, name) = line.split_once(' ')?;
-                monitored(name).then_some((oid, name))
-            })
-            .map(|(oid, name)| {
-                if !is_oid(oid) || !valid_ref(name) {
-                    return Err(Failure::from("invalid bundle branch or tag"));
+            .map(|line| {
+                let Some((oid, name)) = line.split_once(' ') else {
+                    return Err(Failure::from("invalid bundle ref line"));
+                };
+                if !is_oid(oid) || !valid_ref(name) || !monitored(name) {
+                    return Err(Failure::from(
+                        "bundle advertises an unmonitored or invalid ref",
+                    ));
                 }
                 Ok(Head {
                     oid: oid.into(),

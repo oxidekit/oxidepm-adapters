@@ -68,9 +68,9 @@ impl Destination {
             .filter(|name| name.len() <= 248 && !name.chars().any(char::is_control))
             .ok_or("bundle needs a file name of at most 248 bytes without control characters")?;
         let target = root.join(relative);
-        if target.starts_with(state.join("scratch"))
-            || target.starts_with(state.join(AUDIT_DIR))
-            || target.starts_with(repo)
+        if matches_excluded(&target, state, Some("scratch"))
+            || matches_excluded(&target, state, Some(AUDIT_DIR))
+            || matches_excluded(&target, repo, None)
         {
             return Err(
                 "bundle files must be outside the scratch and audit directories and repository"
@@ -194,6 +194,31 @@ impl Destination {
     }
 }
 
+fn matches_excluded(target: &Path, base: &Path, sub: Option<&str>) -> bool {
+    let raw = match sub {
+        Some(child) => base.join(child),
+        None => base.to_path_buf(),
+    };
+    if target.starts_with(&raw) {
+        return true;
+    }
+    if let Ok(canon_raw) = raw.canonicalize() {
+        if target.starts_with(&canon_raw) {
+            return true;
+        }
+    }
+    if let Ok(canon_base) = base.canonicalize() {
+        let via_canon_base = match sub {
+            Some(child) => canon_base.join(child),
+            None => canon_base,
+        };
+        if target.starts_with(&via_canon_base) {
+            return true;
+        }
+    }
+    false
+}
+
 fn copy_hashed(
     mut source: File,
     target: &mut File,
@@ -224,5 +249,63 @@ pub(super) fn oversize() -> Failure {
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         format!("handoff file or scratch directory: {error}").into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn destination_excludes_canonical_state_and_repo_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_state = dir.path().join("real-state");
+        let real_repo = dir.path().join("real-repo");
+        fs::create_dir_all(real_state.join("scratch")).unwrap();
+        fs::create_dir_all(real_state.join(AUDIT_DIR)).unwrap();
+        fs::create_dir_all(&real_repo).unwrap();
+        for p in [
+            &real_state,
+            &real_state.join("scratch"),
+            &real_state.join(AUDIT_DIR),
+            &real_repo,
+        ] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let state_link = dir.path().join("state-link");
+        let repo_link = dir.path().join("repo-link");
+        symlink(&real_state, &state_link).unwrap();
+        symlink(&real_repo, &repo_link).unwrap();
+
+        let scratch_canon = real_state.join("scratch").canonicalize().unwrap();
+        let audit_canon = real_state.join(AUDIT_DIR).canonicalize().unwrap();
+        let repo_canon = real_repo.canonicalize().unwrap();
+
+        for forbidden_root in [&scratch_canon, &audit_canon, &repo_canon] {
+            assert!(
+                Destination::open(forbidden_root, "out.bundle", &state_link, &repo_link).is_err(),
+                "must refuse handoff inside {}",
+                forbidden_root.display()
+            );
+        }
+
+        // Also check when `scratch` does not exist yet under a symlinked state directory.
+        let uncreated_state = dir.path().join("empty-state");
+        fs::create_dir(&uncreated_state).unwrap();
+        fs::set_permissions(&uncreated_state, fs::Permissions::from_mode(0o700)).unwrap();
+        let uncreated_link = dir.path().join("empty-state-link");
+        symlink(&uncreated_state, &uncreated_link).unwrap();
+        let handoff_parent = uncreated_state.canonicalize().unwrap();
+        assert!(
+            Destination::open(
+                &handoff_parent,
+                "scratch/out.bundle",
+                &uncreated_link,
+                &repo_link,
+            )
+            .is_err(),
+            "must refuse uncreated scratch subdir under symlinked state dir"
+        );
     }
 }

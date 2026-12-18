@@ -824,3 +824,83 @@ fn audit_note_format_has_zero_token_or_remote_text() {
     assert!(!outcome.audit.contains(CANARY_TOKEN));
     assert!(!outcome.audit.contains("remote_secret_line"));
 }
+
+#[test]
+fn job_logs_redirect_degrades_gracefully_without_following_redirect() {
+    let fixture = Fixture::new();
+    let log_target = FakeServer::start(|_m, _t| FakeResponse::text(200, "FAILED should not fetch"));
+    let redirect_location = format!("{}/signed-log-blob", log_target.base_url());
+    let server = FakeServer::start(move |_method, target| {
+        match target {
+        "/repos/acme/widget" => FakeResponse::json(
+            200,
+            json!({"permissions": {"pull": true, "push": false, "admin": false, "maintain": false}}),
+        )
+        .with_header("X-OAuth-Scopes", "actions:read, metadata:read"),
+        t if t.starts_with("/repos/acme/widget/actions/runs?branch=main") => FakeResponse::json(
+            200,
+            json!({
+                "workflow_runs": [{
+                    "id": 9101,
+                    "status": "completed",
+                    "conclusion": "failure"
+                }]
+            }),
+        ),
+        "/repos/acme/widget/actions/runs/9101/jobs?per_page=50" => FakeResponse::json(
+            200,
+            json!({
+                "jobs": [{
+                    "id": 601,
+                    "name": "build-and-test",
+                    "conclusion": "failure",
+                    "steps": [
+                        {"name": "Checkout", "conclusion": "success"},
+                        {"name": "Run cargo test", "conclusion": "failure"}
+                    ]
+                }]
+            }),
+        ),
+        "/repos/acme/widget/actions/jobs/601/logs" => {
+            FakeResponse::text(302, "Found").with_header("Location", redirect_location.clone())
+        }
+        other => FakeResponse::text(404, format!("unexpected {other}")),
+    }
+    });
+
+    write_token(&fixture.state, "tokens/ci.token", CANARY_TOKEN, 0o600);
+    configure(
+        &fixture.state,
+        &fixture.repo,
+        &ci_config(
+            &server.base_url(),
+            r#"["127.0.0.1"]"#,
+            "tokens/ci.token",
+            "",
+        ),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let human = ActorView {
+        class: "human".into(),
+        label: "cli".into(),
+    };
+    let outcome = rt.block_on(RepoCommands::new(&fixture.state).ci(
+        &human,
+        false,
+        &["example", "--branch", "main"],
+    ));
+    let value = outcome
+        .result
+        .expect("redirect on job logs should degrade cleanly");
+    assert_eq!(value["status"], "completed");
+    assert_eq!(value["conclusion"], "failure");
+    assert_eq!(value["failed_jobs"], json!(["build-and-test"]));
+    assert_eq!(value["failures"], json!(["step failed: Run cargo test"]));
+    assert_eq!(value["logs_unavailable"], true);
+    assert_eq!(value["logs_unavailable_reason"], "redirect_refused");
+    assert_eq!(log_target.count(), 0, "redirect must never be followed");
+}

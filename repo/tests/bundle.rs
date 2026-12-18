@@ -325,10 +325,24 @@ fn a_bundle_with_hook_config_or_odd_refs_is_inert() {
     );
     transfer.write_digest();
     let result = transfer.verify(ALLOW);
-    assert_code(&result, "OK");
-    assert!(!result["details"].to_string().contains(odd), "{result}");
+    assert_code(&result, "BAD_FORMAT");
     assert!(!marker.exists());
     assert!(!git(&transfer.dst, ["show-ref"]).contains(odd));
+
+    // A bundle advertising only a monitored branch ref verifies cleanly without running hooks.
+    git(
+        &transfer.src.repo,
+        [
+            "bundle",
+            "create",
+            transfer.bundle().to_str().unwrap(),
+            "refs/heads/main",
+            "^HEAD~2",
+        ],
+    );
+    transfer.write_digest();
+    assert_code(&transfer.verify(ALLOW), "OK");
+    assert!(!marker.exists());
 }
 
 #[test]
@@ -423,4 +437,42 @@ fn annotated_tag_handoff_keeps_the_tag_object_id() {
         json!([{"oid":tag.trim(), "name":"refs/tags/demo"}])
     );
     assert_code(&transfer.verify(ALLOW), "OK");
+}
+
+#[test]
+fn unmonitored_bundle_refs_are_refused() {
+    let transfer = Transfer::new();
+    for odd in ["refs/notes/fixture", "refs/replace/fixture"] {
+        git(&transfer.src.repo, ["update-ref", odd, "HEAD"]);
+        git(
+            &transfer.src.repo,
+            [
+                "bundle",
+                "create",
+                transfer.bundle().to_str().unwrap(),
+                "refs/heads/main",
+                odd,
+                "^HEAD^",
+            ],
+        );
+        transfer.write_digest();
+        let result = transfer.verify(ALLOW);
+        assert_code(&result, "BAD_FORMAT");
+        assert!(!git(&transfer.dst, ["show-ref"]).contains(odd));
+    }
+
+    // HEAD is also not a monitored branch/tag ref and must be rejected.
+    git(
+        &transfer.src.repo,
+        [
+            "bundle",
+            "create",
+            transfer.bundle().to_str().unwrap(),
+            "HEAD",
+            "refs/heads/main",
+            "^HEAD^",
+        ],
+    );
+    transfer.write_digest();
+    assert_code(&transfer.verify(ALLOW), "BAD_FORMAT");
 }

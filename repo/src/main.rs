@@ -71,9 +71,12 @@ impl Service for Adapter {
             if call.verb != "repo" {
                 return Reply::Gate(Err("unknown repository command".into()));
             }
+            if let Err(error) = require_human(&call.actor) {
+                return Reply::Gate(Err(error.to_string()));
+            }
             let args: Vec<_> = call.argv.iter().map(String::as_str).collect();
             if let Some(bundle) = args.strip_prefix(&["bundle"]) {
-                if let Err(error) = require_human(&call.actor).and_then(|()| require_live(&call)) {
+                if let Err(error) = require_live(&call) {
                     return Reply::Gate(Err(error.to_string()));
                 }
                 Reply::Bundle(commands.commands.bundle(bundle))
@@ -166,5 +169,121 @@ async fn main() {
     if let Exit::Refused(error) = exit {
         eprintln!("{error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidepm_adapter_proto::limits::Limits;
+    use oxidepm_adapter_proto::manifest::Kind;
+    use oxidepm_adapter_proto::messages::{
+        method, Grant, InitPaths, InitializeParams, NameVersion,
+    };
+    use oxidepm_adapter_proto::permissions::{HostLevel, HostScope};
+    use oxidepm_adapter_proto::{AsyncFrameReader, Frame, Read};
+    use oxidepm_adapter_sdk::run_session_on;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn direct_ai_actor_is_refused_for_frozen_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("repo-session.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let sock_clone = sock.clone();
+        let state_dir = dir.path().to_path_buf();
+        let adapter = tokio::spawn(async move {
+            run_session_on(
+                &sock_clone,
+                "tok",
+                "repo",
+                env!("CARGO_PKG_VERSION"),
+                |_, host| Adapter {
+                    commands: RepoCommands::new(&state_dir),
+                    host,
+                },
+            )
+            .await
+        });
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.unwrap();
+        let mut frames = AsyncFrameReader::new(reader, Limits::PROTOCOL_1.max_line * 2);
+
+        let init = Frame::request(
+            1,
+            method::INITIALIZE,
+            &InitializeParams {
+                protocols: vec![1],
+                host: NameVersion {
+                    name: "oxidepmd".into(),
+                    version: "0.5.0".into(),
+                },
+                adapter: NameVersion {
+                    name: "repo".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                },
+                kind: Kind::Service,
+                grant: Grant {
+                    level: HostLevel::Read,
+                    scope: HostScope::OptedIn,
+                },
+                paths: InitPaths {
+                    state: dir.path().to_string_lossy().into_owned(),
+                },
+                limits: Limits::PROTOCOL_1.for_initialize(),
+            },
+        )
+        .unwrap();
+        write.write_all(&init.encode()).await.unwrap();
+        let Read::Frame(Frame::Response { id: 1, .. }) = frames.read_frame().await.unwrap() else {
+            panic!("expected initialize response");
+        };
+
+        for (id, sub) in [(2u64, "frozen"), (3u64, "size")] {
+            let call = Frame::request(
+                id,
+                method::COMMAND_INVOKE,
+                &json!({
+                    "verb": "repo",
+                    "argv": [sub, "example"],
+                    "cwd": "/",
+                    "actor": { "class": "ai", "label": "ai:demo" },
+                    "tty": false
+                }),
+            )
+            .unwrap();
+            write.write_all(&call.encode()).await.unwrap();
+            loop {
+                match frames.read_frame().await.unwrap() {
+                    Read::Frame(Frame::Notification { .. }) => continue,
+                    Read::Frame(Frame::Response { id: rid, result }) if rid == id => {
+                        let res: InvokeResult =
+                            oxidepm_adapter_proto::from_params(&result).unwrap();
+                        assert_eq!(res.exit_code, 2, "{sub}: {res:?}");
+                        let msg = res
+                            .result
+                            .as_ref()
+                            .and_then(|v| v["message"].as_str())
+                            .unwrap_or("");
+                        assert!(
+                            msg.to_ascii_lowercase().contains("human"),
+                            "{sub} expected human-only refusal, got {msg:?}"
+                        );
+                        break;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        }
+
+        let shutdown = Frame::request(4, method::SHUTDOWN, &json!({})).unwrap();
+        write.write_all(&shutdown.encode()).await.unwrap();
+        let _ = frames.read_frame().await;
+        let _ = adapter.await.unwrap();
     }
 }
