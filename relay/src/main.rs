@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_kit::actor::{require_human, require_live};
 use oxidepm_adapter_kit::approval::ApprovalClient;
 use oxidepm_adapter_kit::audit::audit_note;
@@ -204,7 +204,8 @@ impl Relay {
             recipient,
             peer: peer.into(),
             text,
-            expires_at: approval.expires_at,
+            expires_at: Timestamp::try_from(approval.expires_at)
+                .map_err(|_| "approval expiry is out of range")?,
         };
         let sha12 = &sha256[..12];
         let row = json!({
@@ -365,7 +366,7 @@ impl Relay {
         if approval.state != ApprovalState::Approved {
             return Err(format!("relay approval is {}", approval.state.as_str()));
         }
-        if approval.expires_at <= Utc::now() {
+        if approval.expires_at <= Timestamp::now().into() {
             return Err("relay approval is expired".into());
         }
         let (request, payload_sha256) = AgentPaste::from_approval(&approval)?;
@@ -479,7 +480,7 @@ impl Relay {
         {
             if state
                 .pending(&id)
-                .is_ok_and(|entry| entry.expires_at > Utc::now())
+                .is_ok_and(|entry| entry.expires_at > Timestamp::now())
             {
                 match approvals.show(&id).await {
                     Ok(approval)

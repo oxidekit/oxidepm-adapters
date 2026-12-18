@@ -296,11 +296,11 @@ fn request_creates_one_approval_bound_to_target_enter_and_text() {
     );
     assert_eq!(approval["purpose"], PURPOSE);
     assert_eq!(approval["subject_sha256"], request["sha256"]);
-    let created: chrono::DateTime<chrono::Utc> =
+    let created: oxidepm_time::Timestamp =
         serde_json::from_value(approval["created_at"].clone()).unwrap();
-    let expires: chrono::DateTime<chrono::Utc> =
+    let expires: oxidepm_time::Timestamp =
         serde_json::from_value(approval["expires_at"].clone()).unwrap();
-    assert_eq!((expires - created).num_seconds(), 300);
+    assert_eq!((expires - created).as_secs(), 300);
     let file = f.pending(id(&request));
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(

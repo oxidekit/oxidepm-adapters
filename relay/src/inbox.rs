@@ -191,14 +191,14 @@ fn same_binding(first: &Approval, second: &Approval) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use oxidepm_adapter_kit::actor::require_human;
     use oxidepm_adapter_proto::messages::ActorView;
+    use oxidepm_time::{SignedDuration, Timestamp};
 
     use super::*;
 
     fn sample_approval(payload: &str) -> Approval {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Approval {
             id: "apr_0123456789abcdef0123456789abcdef".into(),
             requester: "ai:demo".into(),
@@ -208,10 +208,10 @@ mod tests {
             subject_sha256: Some(payload_digest(payload)),
             purpose: "Share status update".into(),
             state: ApprovalState::Approved,
-            created_at: now,
-            expires_at: now + chrono::Duration::minutes(5),
+            created_at: now.into(),
+            expires_at: (now + SignedDuration::from_mins(5)).into(),
             decider: Some("human:cli".into()),
-            decided_at: Some(now),
+            decided_at: Some(now.into()),
             decision_note: None,
             consumed_at: None,
             handler: Some(HANDLER.into()),
