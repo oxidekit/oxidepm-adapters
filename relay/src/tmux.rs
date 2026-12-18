@@ -9,7 +9,8 @@ use tokio::process::Command;
 
 pub const SOCKET_ENV: &str = "OXIDEPM_RELAY_TMUX_SOCKET";
 const TIMEOUT: Duration = Duration::from_secs(4);
-const FORMAT: &str = "#{pane_id}\t#{pid}\t#{pane_pid}\t#{pane_dead}\t#{pane_in_mode}\t#{pane_input_off}\t#{pane_current_command}\t#{pane_start_command}";
+const META_FORMAT: &str =
+    "#{pane_id}\t#{pid}\t#{pane_pid}\t#{pane_dead}\t#{pane_in_mode}\t#{pane_input_off}";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +37,8 @@ impl Expected {
 pub struct Tmux {
     socket: PathBuf,
     pub endpoint: String,
+    #[cfg(test)]
+    program: PathBuf,
 }
 
 impl Tmux {
@@ -45,10 +48,18 @@ impl Tmux {
             return None;
         }
         let endpoint = digest_hex(socket.as_os_str().as_encoded_bytes());
-        Some(Self { socket, endpoint })
+        Some(Self {
+            socket,
+            endpoint,
+            #[cfg(test)]
+            program: PathBuf::from("tmux"),
+        })
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        #[cfg(test)]
+        let mut cmd = Command::new(&self.program);
+        #[cfg(not(test))]
         let mut cmd = Command::new("tmux");
         cmd.args(["-N", "-S"])
             .arg(&self.socket)
@@ -61,14 +72,10 @@ impl Tmux {
         cmd
     }
 
-    pub async fn foreground(
-        &self,
-        pane: &str,
-        expected: &[Expected],
-    ) -> Result<String, &'static str> {
+    async fn display(&self, pane: &str, format: &str) -> Result<String, &'static str> {
         let output = tokio::time::timeout(TIMEOUT, async {
             let mut child = self
-                .command(&["display-message", "-p", "-t", pane, FORMAT])
+                .command(&["display-message", "-p", "-t", pane, format])
                 .stdout(Stdio::piped())
                 .spawn()
                 .ok()?;
@@ -89,8 +96,25 @@ impl Tmux {
         .ok()
         .flatten()
         .ok_or("could not inspect the tmux foreground")?;
+        Ok(output.strip_suffix('\n').unwrap_or(&output).to_owned())
+    }
 
-        let mut fields = output.strip_suffix('\n').unwrap_or(&output).splitn(8, '\t');
+    pub async fn foreground(
+        &self,
+        pane: &str,
+        expected: &[Expected],
+    ) -> Result<String, &'static str> {
+        // Query pane metadata, current command, and start command separately so a tab or
+        // other control character in one field cannot split into another.
+        let meta = self.display(pane, META_FORMAT).await?;
+        let command = self.display(pane, "#{pane_current_command}").await?;
+        let start_command = self.display(pane, "#{pane_start_command}").await?;
+        let meta_after = self.display(pane, META_FORMAT).await?;
+        if meta_after != meta {
+            return Err("tmux foreground is unavailable");
+        }
+
+        let mut fields = meta.split('\t');
         let valid_pid = |field: Option<&str>| {
             field
                 .and_then(|pid| pid.parse::<u32>().ok())
@@ -102,15 +126,18 @@ impl Tmux {
             || fields.next() != Some("0")
             || fields.next() != Some("0")
             || fields.next() != Some("0")
+            || fields.next().is_some()
         {
             return Err("tmux foreground is unavailable");
         }
-        let command = fields
-            .next()
-            .filter(|value| !value.is_empty() && !value.contains(char::is_control));
-        let start_command = fields.next().ok_or("tmux foreground is unavailable")?;
+        if command.is_empty()
+            || command.contains(char::is_control)
+            || start_command.contains(char::is_control)
+        {
+            return Err("tmux foreground is unavailable");
+        }
         if !expected.iter().any(|entry| {
-            entry.exe.file_name().and_then(|name| name.to_str()) == command
+            entry.exe.file_name().and_then(|name| name.to_str()) == Some(command.as_str())
                 && entry
                     .argv_contains
                     .as_ref()
@@ -119,7 +146,8 @@ impl Tmux {
             return Err("tmux foreground does not match the expected command");
         }
 
-        Ok(digest_hex(output.as_bytes()))
+        let canonical = format!("{meta}\0{command}\0{start_command}");
+        Ok(digest_hex(canonical.as_bytes()))
     }
 
     pub async fn paste(
@@ -182,5 +210,71 @@ impl Tmux {
         .ok()
         .flatten()
         .is_some_and(|status| status.success())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fake_tmux(dir: &std::path::Path, current_cmd: &str, start_cmd: &str) -> Tmux {
+        let script_path = dir.join("fake-tmux");
+        // Substitute tmux format placeholders in the last argument (the format string)
+        // using Python so arbitrary tab/control characters are preserved verbatim.
+        let script = format!(
+            "#!/usr/bin/env python3\n\
+import sys\n\
+fmt = sys.argv[-1]\n\
+out = (fmt\n\
+    .replace('#{{pane_id}}', '%0')\n\
+    .replace('#{{pid}}', '100')\n\
+    .replace('#{{pane_pid}}', '101')\n\
+    .replace('#{{pane_dead}}', '0')\n\
+    .replace('#{{pane_in_mode}}', '0')\n\
+    .replace('#{{pane_input_off}}', '0')\n\
+    .replace('#{{pane_current_command}}', {current_cmd:?})\n\
+    .replace('#{{pane_start_command}}', {start_cmd:?}))\n\
+sys.stdout.write(out + '\\n')\n"
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join("tmux.sock");
+        Tmux {
+            endpoint: digest_hex(socket.as_os_str().as_encoded_bytes()),
+            socket,
+            program: script_path,
+        }
+    }
+
+    #[tokio::test]
+    async fn tab_in_pane_current_command_cannot_spoof_command_or_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmux = fake_tmux(dir.path(), "cat\t--flag", "/usr/bin/python3 other.py");
+        let expected = [Expected {
+            exe: PathBuf::from("/usr/bin/cat"),
+            argv_contains: Some("--flag".into()),
+        }];
+        let result = tmux.foreground("%0", &expected).await;
+        assert!(
+            result.is_err(),
+            "tab in pane_current_command must not spoof exe or argv_contains: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_chars_in_start_command_are_rejected_and_clean_match_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = [Expected {
+            exe: PathBuf::from("/usr/bin/dd"),
+            argv_contains: Some("bs=1".into()),
+        }];
+
+        let dirty = fake_tmux(dir.path(), "dd", "/bin/sh\t-c dd bs=1");
+        assert!(dirty.foreground("%0", &expected).await.is_err());
+
+        let clean = fake_tmux(dir.path(), "dd", "/bin/sh -c dd bs=1");
+        let digest = clean.foreground("%0", &expected).await.unwrap();
+        assert_eq!(digest.len(), 64);
     }
 }
