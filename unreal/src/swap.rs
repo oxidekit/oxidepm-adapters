@@ -636,7 +636,7 @@ impl<'a> Swap<'a> {
         }
 
         let store = Store::open(state_dir, true)?;
-        let started_ms = chrono::Utc::now().timestamp_millis();
+        let started_ms = oxidepm_time::Timestamp::now().unix_millis();
         let id = format!("swap-{started_ms}-{}", record::nonce()?);
         let pid = std::process::id();
         let journal = Journal {

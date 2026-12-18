@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use rustix::fs::{self as at, AtFlags, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -475,7 +475,7 @@ pub fn check_directory(cwd: &Path, path: &Path) -> io::Result<()> {
 pub fn choose_archive(
     cwd: &Path,
     root: &Path,
-    mut time: DateTime<Utc>,
+    mut time: Timestamp,
     commit: &str,
     suffix: &str,
     dry_run: bool,
@@ -487,7 +487,7 @@ pub fn choose_archive(
         Err(e) => return Err(e),
     };
     loop {
-        let name = format!("{}-{part}{suffix}", time.format("%Y%m%d-%H%M%S"));
+        let name = format!("{}-{part}{suffix}", time.strftime("%Y%m%d-%H%M%S"));
         let Some(dir) = &parent else {
             return Ok(root.join(name));
         };
@@ -508,7 +508,7 @@ pub fn choose_archive(
                 Err(e) => return Err(e.into()),
             }
         }
-        time += TimeDelta::seconds(1);
+        time += SignedDuration::from_secs(1);
     }
 }
 
@@ -519,9 +519,7 @@ mod tests {
     #[test]
     fn archives_reserved_at_the_same_instant_get_distinct_utc_names() {
         let root = tempfile::tempdir().unwrap();
-        let time = DateTime::parse_from_rfc3339("2026-12-31T23:59:59Z")
-            .unwrap()
-            .to_utc();
+        let time = Timestamp::parse_rfc3339("2026-12-31T23:59:59Z").unwrap();
         let reserve =
             || choose_archive(root.path(), root.path(), time, "0123456789", "", false).unwrap();
         let (first, second) = std::thread::scope(|scope| {
@@ -536,12 +534,12 @@ mod tests {
         assert!(paths.iter().all(|path| path.is_dir()));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn millis(time: DateTime<Utc>) -> i64 {
-        time.timestamp_millis()
+    fn millis(time: Timestamp) -> i64 {
+        time.unix_millis()
     }
 
     #[test]

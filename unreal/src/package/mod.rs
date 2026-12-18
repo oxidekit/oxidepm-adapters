@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult};
 use oxidepm_adapter_sdk::Output;
 use serde_json::{json, Value};
@@ -185,8 +185,8 @@ impl Build {
         } else {
             revision::read(&project)?
         };
-        let time = Utc::now();
-        let created_ms = time.timestamp_millis();
+        let time = Timestamp::now();
+        let created_ms = time.unix_millis();
         let id = format!(
             "pkg-{created_ms}-{}",
             record::nonce().map_err(io_error("package ID"))?
@@ -657,7 +657,7 @@ impl Runner<'_> {
         }
         let mut phase = Phase::new(Name::Validate);
         phase.status = Status::Running;
-        phase.started_ms = Some(Utc::now().timestamp_millis());
+        phase.started_ms = Some(Timestamp::now().unix_millis());
         *state.phase_mut(Name::Validate) = phase;
         state.paused = false;
         store
@@ -678,7 +678,7 @@ impl Runner<'_> {
         )?;
         let stopped = limit.poll().is_err();
         let validation = state.phase_mut(Name::Validate);
-        validation.ended_ms = Some(Utc::now().timestamp_millis());
+        validation.ended_ms = Some(Timestamp::now().unix_millis());
         if stopped {
             validation.status = Status::PhaseTimeout;
             validation.fail_kind = Some(FailKind::Timeout);
@@ -801,7 +801,7 @@ impl Runner<'_> {
             let opts = GateOpts::until(self.deadline.min(Instant::now() + PHASE_LIMIT));
             let mut phase = Phase::new(name);
             phase.status = Status::Running;
-            phase.started_ms = Some(Utc::now().timestamp_millis());
+            phase.started_ms = Some(Timestamp::now().unix_millis());
             state.phases[name as usize] = phase;
             state.paused = false;
             store
@@ -834,7 +834,7 @@ impl Runner<'_> {
                     Some(why)
                 }
             };
-            phase.ended_ms = Some(Utc::now().timestamp_millis());
+            phase.ended_ms = Some(Timestamp::now().unix_millis());
             self.out.stdout(format!(
                 "{}: {}\n",
                 name.as_str(),

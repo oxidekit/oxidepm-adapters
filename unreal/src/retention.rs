@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::{InvokeParams, InvokeResult};
 use oxidepm_adapter_proto::Limits;
 use oxidepm_adapter_runs_kit::actor::require_human;
@@ -147,8 +147,8 @@ struct RetentionPlan {
 
 impl RetentionPlan {
     fn fresh(&self) -> bool {
-        Utc::now()
-            .timestamp_millis()
+        Timestamp::now()
+            .unix_millis()
             .checked_sub(self.created_ms)
             .is_some_and(|age| (0..=MAX_AGE_MS).contains(&age))
     }
@@ -314,7 +314,7 @@ impl Retention<'_> {
     fn preview(&self, path: &str, keep_last: usize) -> Result<Value, Failure> {
         let (root, snapshot) = self.snapshot(path, keep_last)?;
         let total = total_bytes(&snapshot)?;
-        let created_ms = Utc::now().timestamp_millis();
+        let created_ms = Timestamp::now().unix_millis();
         let plan = RetentionPlan {
             id: format!("ret-{created_ms}-{}", record::nonce()?),
             archive_root: root,
@@ -398,7 +398,7 @@ impl Retention<'_> {
             archive_root: &root.path,
             approval_id: &approval.id,
             approved_by: &approval.decider,
-            applied_ms: Utc::now().timestamp_millis(),
+            applied_ms: Timestamp::now().unix_millis(),
             deleted: Vec::new(),
             skipped: Vec::new(),
             error: None,

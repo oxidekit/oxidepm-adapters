@@ -2483,7 +2483,6 @@ name = "oxidepm-adapter-unreal"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "chrono",
  "libc",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-runs",
@@ -2491,6 +2490,7 @@ dependencies = [
  "oxidepm-adapter-sdk",
  "oxidepm-core",
  "oxidepm-runtime-testkit",
+ "oxidepm-time",
  "regex",
  "rustix",
  "serde",
