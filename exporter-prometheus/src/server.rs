@@ -67,11 +67,14 @@ fn plain(status: StatusCode, text: &str) -> Response<Body> {
 fn is_local_host(host: &str, port: u16) -> bool {
     let (name, given) = match host.rsplit_once(':') {
         Some((name, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-            (name, p.parse::<u32>().ok())
+            let Ok(parsed) = p.parse::<u16>() else {
+                return false;
+            };
+            (name, Some(parsed))
         }
         _ => (host, None),
     };
-    if given.is_some_and(|p| p != u32::from(port)) {
+    if given.is_some_and(|p| p != port) {
         return false;
     }
     let name = name.trim_start_matches('[').trim_end_matches(']');
@@ -84,9 +87,12 @@ fn is_local_host(host: &str, port: u16) -> bool {
 pub async fn handle(state: &State, request: Request<Body>) -> Response<Body> {
     match &state.key {
         Some(key) => {
-            let given = request
-                .headers()
-                .get(AUTHORIZATION)
+            let mut auths = request.headers().get_all(AUTHORIZATION).iter();
+            let first = auths.next();
+            let duplicate = auths.next().is_some();
+            let given = (!duplicate)
+                .then_some(first)
+                .flatten()
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer "));
             if !given.is_some_and(|given| same(given.as_bytes(), key.as_bytes())) {
@@ -316,6 +322,38 @@ mod tests {
                 200,
                 "{host}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn overflowing_host_ports_and_duplicate_authorization_headers_are_refused() {
+        let no_key = state(Ok(Arc::new(vec![app()])), None);
+        for host in [
+            "127.0.0.1:999999999999",
+            "localhost:999999999999",
+            "127.0.0.1:70000",
+            "[::1]:70000",
+            "[::1]:999999999999",
+        ] {
+            assert_eq!(
+                handle(&no_key, get("/metrics", &[("host", host)]))
+                    .await
+                    .status(),
+                403,
+                "{host}"
+            );
+        }
+
+        let with_key = state(Ok(Arc::new(vec![app()])), Some(KEY));
+        let valid = format!("Bearer {KEY}");
+        for headers in [
+            vec![("authorization", valid.as_str()), ("authorization", valid.as_str())],
+            vec![("authorization", valid.as_str()), ("authorization", "Bearer wrong")],
+            vec![("authorization", "Bearer wrong"), ("authorization", valid.as_str())],
+        ] {
+            let response = handle(&with_key, get("/metrics", &headers)).await;
+            assert_eq!(response.status(), 401, "{headers:?}");
+            assert_eq!(response.headers()[WWW_AUTHENTICATE], "Bearer");
         }
     }
 
