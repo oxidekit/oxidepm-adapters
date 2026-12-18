@@ -30,8 +30,7 @@ pub async fn apply(host: Host, mut hit: LogMatch) -> (LogMatch, String) {
     } else {
         "Sentinel log rule matched"
     };
-    let until = Utc::now() + TimeDelta::seconds(hit.hold_secs as i64);
-    let expires = until.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+    let (until, expires) = format_hold_expiry(Utc::now(), hit.hold_secs);
     let response = tokio::time::timeout(
         HOLD_TIMEOUT,
         host.request(json!({
@@ -128,10 +127,60 @@ async fn breaker_hold_target(host: &Host, app: u32) -> Option<u32> {
         .map(|parent| parent.id)
 }
 
+fn format_hold_expiry(
+    now: chrono::DateTime<Utc>,
+    hold_secs: u64,
+) -> (chrono::DateTime<Utc>, String) {
+    let until = now + TimeDelta::seconds(hold_secs as i64);
+    let expires = until.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+    (until, expires)
+}
+
 fn stopped(response: &Value, app: u32) -> bool {
     response["type"] == "stopped"
         && response["items"].as_array().is_some_and(|items| {
             matches!(items.as_slice(), [item]
                 if item["id"] == app && item["result"]["outcome"] == "ok")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(secs: i64, nanos: u32) -> chrono::DateTime<Utc> {
+        chrono::DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn millis(time: chrono::DateTime<Utc>) -> i64 {
+        time.timestamp_millis()
+    }
+
+    #[test]
+    fn hold_expiry_uses_auto_si_z_and_exact_millis() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        for (nanos, want_text, want_ms) in [
+            (0, "2026-12-10T12:36:56Z", 1_796_906_216_000),
+            (120_000_000, "2026-12-10T12:36:56.120Z", 1_796_906_216_120),
+            (
+                123_400_000,
+                "2026-12-10T12:36:56.123400Z",
+                1_796_906_216_123,
+            ),
+            (
+                123_456_780,
+                "2026-12-10T12:36:56.123456780Z",
+                1_796_906_216_123,
+            ),
+            (
+                123_456_789,
+                "2026-12-10T12:36:56.123456789Z",
+                1_796_906_216_123,
+            ),
+        ] {
+            let (until, text) = format_hold_expiry(at(BASE, nanos), 120);
+            assert_eq!(text, want_text, "nanos={nanos}");
+            assert_eq!(millis(until), want_ms, "nanos={nanos}");
+        }
+    }
 }

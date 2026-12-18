@@ -139,8 +139,7 @@ impl<'a> UnlockHook<'a> {
             .approval(&response, "consumed")
             .filter(|approval| approval["id"] == id)
             .and_then(|approval| approval["consumed_at"].as_str())
-            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-            .and_then(|at| u64::try_from(at.timestamp_millis()).ok());
+            .and_then(parse_consumed_at_ms);
         let Some(consumed_at) = consumed_at else {
             let code = match response["code"].as_str() {
                 Some("E_POLICY_DENIED") => " (E_POLICY_DENIED)",
@@ -206,4 +205,57 @@ fn write_ready(state: &Path, hook: &str, approval: &str, consumed_at: u64) -> io
         consumed_at,
     };
     atomic_json(&ready, ".ready.json.tmp", &format!("{hook}.json"), &doc)
+}
+
+fn parse_consumed_at_ms(raw: &str) -> Option<u64> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .and_then(|at| u64::try_from(at.timestamp_millis()).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    #[test]
+    fn consumed_at_reads_with_the_strict_rfc3339_profile_and_non_negative_millis() {
+        for &(text, strict, _) in cases::TIMESTAMP_CASES {
+            let expected =
+                strict.and_then(|(s, n)| u64::try_from(s * 1000 + i64::from(n / 1_000_000)).ok());
+            assert_eq!(parse_consumed_at_ms(text), expected, "case {text:?}");
+        }
+        for &(text, strict, _) in cases::LEAP_SECOND_CASES {
+            let got = parse_consumed_at_ms(text);
+            let Some((s, n)) = strict else {
+                assert_eq!(got, None, "leap {text:?}");
+                continue;
+            };
+            let clamped = u64::try_from(s * 1000 + 999).unwrap();
+            let raw_ms = u64::try_from(s * 1000 + i64::from(n / 1_000_000)).unwrap();
+            assert!(
+                got == Some(clamped) || got == Some(raw_ms),
+                "leap {text:?}: got {got:?}, expected {clamped} or {raw_ms}"
+            );
+        }
+        for &(text, strict, _) in cases::FAR_CASES {
+            let got = parse_consumed_at_ms(text);
+            if let Some(ms) = got {
+                let (s, n) = strict.expect("far case should not be accepted if strict is None");
+                let clamped = u64::try_from(s * 1000 + 999).ok();
+                let exact = u64::try_from(s * 1000 + i64::from(n / 1_000_000)).ok();
+                assert!(
+                    Some(ms) == exact || (n >= 1_000_000_000 && Some(ms) == clamped),
+                    "far {text:?}: got {ms}"
+                );
+            }
+        }
+    }
 }
