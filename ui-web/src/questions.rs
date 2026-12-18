@@ -458,4 +458,89 @@ mod tests {
         assert!(matches!(result, Err(WriteError::AlreadyAnswered)));
         assert_eq!(fs::read_to_string(answers).unwrap(), prior);
     }
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn parts(time: DateTime<Utc>) -> (i64, u32) {
+        (time.timestamp(), time.timestamp_subsec_nanos())
+    }
+
+    #[test]
+    fn questions_and_answers_pin_auto_si_z_and_relaxed_parse() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        for (nanos, want) in [
+            (0, "2026-12-10T12:34:56Z"),
+            (120_000_000, "2026-12-10T12:34:56.120Z"),
+            (123_400_000, "2026-12-10T12:34:56.123400Z"),
+            (123_456_780, "2026-12-10T12:34:56.123456780Z"),
+            (123_456_789, "2026-12-10T12:34:56.123456789Z"),
+        ] {
+            let instant = at(BASE, nanos);
+            let answer = AnswerRecord {
+                id: "q1".into(),
+                answer: "yes".into(),
+                kind: AnswerKind::Option,
+                actor: "human:web".into(),
+                at: instant,
+            };
+            assert_eq!(serde_json::to_value(&answer).unwrap()["at"], want);
+            let written = WrittenAnswer {
+                id: "q1".into(),
+                status: Status::Answered,
+                answered_by: WEB_ACTOR,
+                answered_at: instant,
+            };
+            assert_eq!(serde_json::to_value(&written).unwrap()["answered_at"], want);
+            let row = QuestionRecord {
+                id: "q1".into(),
+                kind: Kind::Choice,
+                text: "Proceed?".into(),
+                options: vec!["yes".into(), "no".into()],
+                allow_text: false,
+                recommended_default: None,
+                timeout_secs: None,
+                asked_by: "runner".into(),
+                asked_at: instant,
+            };
+            let q = Question::new(&row, Some(&answer), false, instant);
+            let val = serde_json::to_value(&q).unwrap();
+            assert_eq!(val["asked_at"], want);
+            assert_eq!(val["answered_at"], want);
+        }
+
+        cases::check_timestamp_reader(cases::Profile::Relaxed, |text| {
+            let q: QuestionRecord = serde_json::from_value(json!({
+                "id": "q1",
+                "kind": "choice",
+                "text": "Proceed?",
+                "options": ["yes"],
+                "asked_by": "runner",
+                "asked_at": text,
+            }))
+            .ok()?;
+            Some(parts(q.asked_at))
+        });
+
+        cases::check_timestamp_reader(cases::Profile::Relaxed, |text| {
+            let a: AnswerRecord = serde_json::from_value(json!({
+                "id": "q1",
+                "answer": "yes",
+                "kind": "option",
+                "actor": "human:web",
+                "at": text,
+            }))
+            .ok()?;
+            Some(parts(a.at))
+        });
+    }
 }

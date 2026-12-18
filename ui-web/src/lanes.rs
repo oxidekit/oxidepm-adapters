@@ -565,4 +565,51 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files["build"].0.project.as_deref(), Some("new"));
     }
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    #[test]
+    fn lane_commit_at_uses_strict_rfc3339_and_document_times_pin_auto_si_z() {
+        cases::check_timestamp_acceptance(cases::Profile::Strict, |text| {
+            LaneFile::parse(json!({
+                "schema": 1,
+                "name": "build",
+                "last_commit": { "hash": "abc1234", "subject": "commit", "at": text }
+            }))
+            .is_some()
+        });
+
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        let state = tempfile::tempdir().unwrap();
+        let sources = Sources::new(state.path().to_path_buf(), Default::default());
+        for (nanos, want) in [
+            (0, "2026-12-10T12:34:56Z"),
+            (120_000_000, "2026-12-10T12:34:56.120Z"),
+            (123_400_000, "2026-12-10T12:34:56.123400Z"),
+            (123_456_780, "2026-12-10T12:34:56.123456780Z"),
+            (123_456_789, "2026-12-10T12:34:56.123456789Z"),
+        ] {
+            let doc = Document::load(
+                &json!([{"spec": {"id": 1, "name": "build"}, "state": {"status": "stopped", "restarts": 0}}]),
+                &json!([{"id": 1, "name": "build", "state": "stopped", "restarts": 0, "hold_reason": "maint", "hold_until": want}]),
+                &sources,
+                LanesConfig::default(),
+                at(BASE, nanos),
+            )
+            .unwrap();
+            let val = serde_json::to_value(&doc).unwrap();
+            assert_eq!(val["generated_at"], want, "nanos={nanos}");
+            assert_eq!(val["lanes"][0]["hold_until"], want, "nanos={nanos}");
+        }
+    }
 }

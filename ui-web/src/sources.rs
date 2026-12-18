@@ -769,4 +769,27 @@ mod tests {
         assert_eq!(sanitize(&mut value), 9);
         assert_eq!(value, json!({"rows": [{}, {}, {"text": "linebreak"}]}));
     }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    #[test]
+    fn source_response_stale_since_pins_auto_si_z() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        for (nanos, want) in [
+            (0, "2026-12-10T12:34:56Z"),
+            (120_000_000, "2026-12-10T12:34:56.120Z"),
+            (123_400_000, "2026-12-10T12:34:56.123400Z"),
+            (123_456_780, "2026-12-10T12:34:56.123456780Z"),
+            (123_456_789, "2026-12-10T12:34:56.123456789Z"),
+        ] {
+            let resp = SourceResponse::new(true, Some(at(BASE, nanos)), json!({}));
+            assert_eq!(
+                serde_json::to_value(&resp).unwrap()["stale_since"],
+                want,
+                "nanos={nanos}"
+            );
+        }
+    }
 }
