@@ -17,8 +17,8 @@ pub struct Python;
 /// interpreter that runs it.
 const PROBE_PREFIX: &str = "interpreter-";
 
-/// Print the interpreter of the project's virtualenv, the first of `venv` and `.venv` that has one.
-const PROBE: &str = "import os\nfor d in ('venv', '.venv'):\n    p = os.path.join(os.getcwd(), d, 'bin', 'python')\n    if os.path.exists(p):\n        print(p)\n        break\n";
+/// Print the project's virtualenv directory name, the first of `venv` and `.venv` that has one.
+const PROBE: &str = "import os\nfor d in ('venv', '.venv'):\n    if os.path.exists(os.path.join(d, 'bin', 'python')):\n        print(d)\n        break\n";
 
 fn check(spec: &SpecView) -> Result<Vec<String>, Refusal> {
     if spec.runtime != "python" {
@@ -58,7 +58,13 @@ impl RuntimeProvider for Python {
         Ok(PrepareResult {
             steps: vec![Step {
                 id: format!("{PROBE_PREFIX}{interpreter}"),
-                argv: vec![interpreter.to_string(), "-c".to_string(), PROBE.to_string()],
+                argv: vec![
+                    interpreter.to_string(),
+                    "-I".to_string(),
+                    "-S".to_string(),
+                    "-c".to_string(),
+                    PROBE.to_string(),
+                ],
                 cwd: None,
                 env_add: Default::default(),
                 timeout_secs: 20,
@@ -85,19 +91,27 @@ impl RuntimeProvider for Python {
                 "python3"
             }
         });
-        // the virtualenv's interpreter if the project has one: an absolute path to a file called python
+        // the virtualenv's interpreter if the project has one: strictly `venv` or `.venv`
+        // inside the app's working directory
         let venv = probe
             .filter(|s| s.exit_code == 0)
             .and_then(|s| s.stdout.as_deref())
             .and_then(|out| out.lines().next())
             .map(str::trim)
-            .filter(|line| {
-                Path::new(line).is_absolute()
-                    && Path::new(line).file_name().is_some_and(|n| n == "python")
+            .filter(|line| matches!(*line, "venv" | ".venv"))
+            .filter(|_| Path::new(&spec.cwd).is_absolute())
+            .and_then(|dir| {
+                Path::new(&spec.cwd)
+                    .join(dir)
+                    .join("bin")
+                    .join("python")
+                    .into_os_string()
+                    .into_string()
+                    .ok()
             });
         args.extend(spec.args.iter().cloned());
         Ok(PlanResult {
-            program: venv.unwrap_or(system).to_string(),
+            program: venv.unwrap_or_else(|| system.to_string()),
             args,
             cwd: spec.cwd.clone(),
             // unbuffered output, so the log sees lines as they are printed
@@ -206,22 +220,23 @@ mod tests {
 
     #[test]
     fn the_virtualenv_wins_when_the_probe_found_one() {
-        let found = done(
-            "interpreter-python3",
-            0,
-            Some("/srv/app/.venv/bin/python\n"),
-        );
+        let found = done("interpreter-python3", 0, Some(".venv\n"));
         assert_eq!(
             plan("app.py", &[], vec![found]).unwrap().program,
             "/srv/app/.venv/bin/python"
         );
-        // nothing printed, a failed probe, or an answer that is not an interpreter: the system one
+        let found_venv = done("interpreter-python3", 0, Some("venv\n"));
+        assert_eq!(
+            plan("app.py", &[], vec![found_venv]).unwrap().program,
+            "/srv/app/venv/bin/python"
+        );
+        // nothing printed, a failed probe, or an answer that is not `venv`/`.venv`: the system one
         for step in [
             done("interpreter-python3", 0, Some("")),
             done("interpreter-python3", 1, None),
             done("interpreter-python3", 0, Some("/bin/sh\n")),
             done("interpreter-python3", 0, Some("venv/bin/python\n")),
-            done("interpreter-python3", 1, Some("/srv/app/venv/bin/python\n")),
+            done("interpreter-python3", 1, Some("venv\n")),
         ] {
             assert_eq!(
                 plan("app.py", &[], vec![step.clone()]).unwrap().program,
@@ -285,7 +300,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let run = || {
             let out = std::process::Command::new("python3")
-                .args(["-c", PROBE])
+                .args(["-I", "-S", "-c", PROBE])
                 .current_dir(dir.path())
                 .output()
                 .unwrap();
@@ -295,12 +310,11 @@ mod tests {
         assert_eq!(run(), "");
         std::fs::create_dir_all(dir.path().join(".venv/bin")).unwrap();
         std::fs::write(dir.path().join(".venv/bin/python"), "").unwrap();
-        let cwd = std::fs::canonicalize(dir.path()).unwrap();
-        assert_eq!(run().trim(), cwd.join(".venv/bin/python").to_string_lossy());
+        assert_eq!(run().trim(), ".venv");
         // venv is looked at first
         std::fs::create_dir_all(dir.path().join("venv/bin")).unwrap();
         std::fs::write(dir.path().join("venv/bin/python"), "").unwrap();
-        assert_eq!(run().trim(), cwd.join("venv/bin/python").to_string_lossy());
+        assert_eq!(run().trim(), "venv");
     }
 
     #[test]
@@ -315,5 +329,84 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.0.contains("'go'"), "{err}");
+    }
+
+    #[test]
+    fn probe_runs_isolated_and_ignores_project_os_module() {
+        let (_dir, hint) = dirs_with(&["python3"]);
+        let prepared = Python
+            .prepare(&PrepareParams {
+                spec: spec("app.py", &[]),
+                path_hint: hint,
+                phase: Phase::Start,
+            })
+            .unwrap();
+        let probe = &prepared.steps[0];
+        assert_eq!(probe.argv.get(1).map(String::as_str), Some("-I"));
+        assert_eq!(probe.argv.get(2).map(String::as_str), Some("-S"));
+        assert_eq!(probe.argv.get(3).map(String::as_str), Some("-c"));
+
+        let Ok(python) = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+        else {
+            return;
+        };
+        if !python.status.success() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(
+            site.join("sitecustomize.py"),
+            "open('site-ran.txt', 'w').write('ran')\nraise RuntimeError('sitecustomize imported')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("os.py"),
+            "open('shadowed.txt', 'w').write('ran')\nraise RuntimeError('local os imported')\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("venv/bin")).unwrap();
+        std::fs::write(dir.path().join("venv/bin/python"), "").unwrap();
+
+        let out = std::process::Command::new(&probe.argv[0])
+            .args(&probe.argv[1..])
+            .env("PYTHONPATH", &site)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "venv");
+        assert!(
+            !dir.path().join("shadowed.txt").exists(),
+            "probe must not import os.py from the project directory"
+        );
+        assert!(
+            !dir.path().join("site-ran.txt").exists(),
+            "probe must not import sitecustomize.py"
+        );
+    }
+
+    #[test]
+    fn external_interpreter_paths_from_probe_are_rejected() {
+        for bad in [
+            "/other/venv/bin/python\n",
+            "/srv/app/../other/venv/bin/python\n",
+            "/srv/app/custom/bin/python\n",
+            "../venv\n",
+        ] {
+            let step = done("interpreter-python3", 0, Some(bad));
+            assert_eq!(
+                plan("app.py", &[], vec![step]).unwrap().program,
+                "python3",
+                "rejected probe output {bad:?}"
+            );
+        }
     }
 }

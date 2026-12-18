@@ -197,6 +197,52 @@ fn the_apps_environment_does_not_reach_the_probe() {
 }
 
 #[test]
+fn a_local_os_module_does_not_run_during_the_probe() {
+    if !has_python3() {
+        eprintln!("python3 is not installed here; skipped");
+        return;
+    }
+    let env = Env::new(&adapter());
+    let dir = env.project();
+    let made = std::process::Command::new("python3")
+        .args(["-m", "venv", "--without-pip", "venv"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    write(
+        &dir,
+        "os.py",
+        "open('os-imported.txt', 'w').write('ran')\nraise RuntimeError('local os imported')\n",
+    );
+    write(
+        &dir,
+        "app.py",
+        "import sys, time\nopen('prefix.txt', 'w').write(sys.prefix)\ntime.sleep(300)\n",
+    );
+    let reply = env.start("iso", "python", "app.py", &[], &dir);
+    assert_eq!(reply["type"], "started", "{reply}");
+    assert!(
+        wait_for(30, || dir.join("prefix.txt").exists()),
+        "log: {} {}",
+        env.app_log("iso", "out"),
+        env.app_log("iso", "err")
+    );
+    assert!(
+        !dir.join("os-imported.txt").exists(),
+        "probe must not import os.py from the app directory"
+    );
+    assert_eq!(
+        Path::new(std::fs::read_to_string(dir.join("prefix.txt")).unwrap().trim()),
+        dir.join("venv")
+    );
+}
+
+#[test]
 fn a_machine_without_python_fails_the_start_and_says_which_program() {
     let empty = tempfile::tempdir().unwrap();
     let mut env = Env::bare(&[("PATH", empty.path().to_str().unwrap())]);
