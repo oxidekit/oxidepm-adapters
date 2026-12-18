@@ -31,6 +31,6 @@
     "fs": {"read": ["$STATE", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/host.conf", "/etc/gai.conf"], "write": ["$STATE"]},
     "spawn": {"mode": "none"},
     "memory_mb": 128,
-    "requires_enforcement": []
+    "requires_enforcement": ["fs_read", "fs_write", "spawn"]
   }
 }

@@ -160,6 +160,9 @@ impl Config {
             if t.chat_id.trim().is_empty() {
                 problems.push("telegram: chat_id is empty".to_string());
             }
+            if !t.bot_token.is_empty() && !valid_telegram_token(&t.bot_token) {
+                problems.push("telegram: bot_token contains invalid characters".to_string());
+            }
             if let Some(name) = &t.bot_token_env {
                 if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
@@ -169,7 +172,7 @@ impl Config {
                 }
             }
             if let Some(base) = &t.api_base {
-                if let Err(why) = check_url(base) {
+                if let Err(why) = check_telegram_base(base) {
                     problems.push(format!("telegram: api_base {why}"));
                 }
             }
@@ -199,13 +202,78 @@ impl Config {
     }
 }
 
-/// A URL is never put in a message: only what is wrong with it.
-fn check_url(text: &str) -> Result<(), &'static str> {
-    match url::Url::parse(text) {
-        Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => Ok(()),
-        Ok(_) => Err("must be an http or https URL with a host"),
-        Err(_) => Err("is not a URL"),
+pub fn valid_telegram_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 256
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+}
+
+fn is_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
     }
+}
+
+fn is_disallowed_ip(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(_) => false,
+        url::Host::Ipv4(ip) => {
+            !ip.is_loopback()
+                && (ip.is_private()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_broadcast()
+                    || ip.is_multicast()
+                    || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64))
+        }
+        url::Host::Ipv6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_disallowed_ip(&url::Host::Ipv4(v4));
+            }
+            let first = ip.segments()[0];
+            let unique_local = (first & 0xfe00) == 0xfc00;
+            let link_local = (first & 0xffc0) == 0xfe80;
+            !ip.is_loopback()
+                && (ip.is_unspecified() || ip.is_multicast() || unique_local || link_local)
+        }
+    }
+}
+
+/// A URL is never put in a message: only what is wrong with it.
+fn parse_checked_url(text: &str) -> Result<url::Url, &'static str> {
+    let u = url::Url::parse(text).map_err(|_| "is not a URL")?;
+    let Some(host) = u.host() else {
+        return Err("must be an http or https URL with a host");
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err("must be an http or https URL with a host");
+    }
+    if u.scheme() == "http" && !is_loopback_host(&host) {
+        return Err("must use https for non-loopback hosts");
+    }
+    if is_disallowed_ip(&host) {
+        return Err("must not target a private, link-local, or metadata IP address");
+    }
+    Ok(u)
+}
+
+fn check_url(text: &str) -> Result<(), &'static str> {
+    parse_checked_url(text).map(|_| ())
+}
+
+fn check_telegram_base(text: &str) -> Result<(), &'static str> {
+    let u = parse_checked_url(text)?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("must not contain credentials");
+    }
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err("must not contain a query or fragment");
+    }
+    Ok(())
 }
 
 /// Parse a file's text. The error names the line and the problem and never quotes the file (it
@@ -387,5 +455,40 @@ mod tests {
             api_base: None,
         };
         assert_eq!(none.resolve_token(), None);
+    }
+
+    #[test]
+    fn url_and_token_validation_enforces_https_ssrf_and_token_safety() {
+        for bad in [
+            "[webhook]\nurl = \"http://example.com/hook\"\n",
+            "[discord]\nwebhook_url = \"http://discord.com/api/webhooks/1/2\"\n",
+            "[slack]\nwebhook_url = \"http://hooks.slack.com/services/1/2/3\"\n",
+            "[telegram]\nchat_id = \"1\"\napi_base = \"http://api.telegram.org\"\n",
+            "[webhook]\nurl = \"https://169.254.169.254/latest/meta-data\"\n",
+            "[webhook]\nurl = \"https://10.0.0.5/hook\"\n",
+            "[webhook]\nurl = \"https://172.16.0.1/hook\"\n",
+            "[webhook]\nurl = \"https://192.168.1.2/hook\"\n",
+            "[webhook]\nurl = \"https://0.0.0.0/hook\"\n",
+            "[webhook]\nurl = \"https://[fe80::1]/hook\"\n",
+            "[webhook]\nurl = \"https://[fc00::1]/hook\"\n",
+            "[webhook]\nurl = \"https://[::ffff:169.254.169.254]/hook\"\n",
+            "[telegram]\nchat_id = \"1\"\napi_base = \"https://user:pass@api.telegram.org\"\n",
+            "[telegram]\nchat_id = \"1\"\napi_base = \"https://api.telegram.org?a=1\"\n",
+            "[telegram]\nchat_id = \"1\"\napi_base = \"https://api.telegram.org#frag\"\n",
+            "[telegram]\nchat_id = \"1\"\nbot_token = \"123:abc/../../evil\"\n",
+            "[telegram]\nchat_id = \"1\"\nbot_token = \"123:abc?x=1\"\n",
+        ] {
+            assert!(parse(bad).is_err(), "accepted unsafe config: {bad}");
+        }
+        for ok in [
+            "[webhook]\nurl = \"http://127.0.0.1:9000/hook\"\n",
+            "[webhook]\nurl = \"http://localhost:9000/hook\"\n",
+            "[webhook]\nurl = \"http://[::1]:9000/hook\"\n",
+            "[webhook]\nurl = \"https://example.com/hook\"\n",
+            "[telegram]\nchat_id = \"1\"\nbot_token = \"123456:ABCdef_01-23\"\napi_base = \"https://api.telegram.org\"\n",
+            "[telegram]\nchat_id = \"1\"\napi_base = \"http://127.0.0.1:9000\"\n",
+        ] {
+            assert!(parse(ok).is_ok(), "rejected valid config {ok}: {:?}", parse(ok));
+        }
     }
 }

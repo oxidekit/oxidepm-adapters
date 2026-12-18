@@ -22,6 +22,7 @@ pub fn budget(timeout: Duration) -> Duration {
 }
 
 const DEFAULT_TELEGRAM_BASE: &str = "https://api.telegram.org";
+const MAX_TELEGRAM_RESPONSE_BYTES: usize = 64 * 1024;
 
 pub fn client(timeout: Duration) -> reqwest::Client {
     oxidepm_fetch::http_client_builder()
@@ -228,6 +229,9 @@ async fn send_telegram(
                 .to_string(),
         );
     };
+    if !crate::config::valid_telegram_token(token) {
+        return Err("bot token contains invalid characters".to_string());
+    }
     let url = format!("{base}/bot{token}/sendMessage");
     // formatted first; a 400 is Telegram refusing the formatting, and the text goes again as it is
     let formatted = json!({ "chat_id": chat_id, "text": alert.html, "parse_mode": "HTML" });
@@ -259,14 +263,25 @@ async fn telegram_once(
     url: &str,
     body: &serde_json::Value,
 ) -> Result<(), Tried> {
-    let response = http
+    let mut response = http
         .post(url)
         .json(body)
         .send()
         .await
         .map_err(|e| Tried::Other(describe(e)))?;
     let status = response.status();
-    let reply: Option<serde_json::Value> = response.json().await.ok();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| Tried::Other(describe(e)))?
+    {
+        if bytes.len() + chunk.len() > MAX_TELEGRAM_RESPONSE_BYTES {
+            return Err(Tried::Other("Telegram reply was too large".to_string()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let reply: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
     let ok = reply
         .as_ref()
         .and_then(|r| r.get("ok"))
@@ -510,5 +525,56 @@ mod tests {
         );
         let (late_unix, _) = late_signed.unwrap();
         assert_eq!(late_unix, "4102444799");
+    }
+
+    #[tokio::test]
+    async fn telegram_refuses_an_oversized_response_body_and_unsafe_tokens() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            let body = format!("{{\"ok\":true,\"pad\":\"{}\"}}", "a".repeat(1024 * 1024));
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let http = client(Duration::from_secs(5));
+        let alert = Alert::own("test", "hello");
+        for bad in ["123:abc/../../other", "123:abc?x=1", "123:abc#frag", "123 abc"] {
+            let channel = Channel::Telegram {
+                token: Some(bad.to_string()),
+                chat_id: "1".to_string(),
+                base: format!("http://127.0.0.1:{port}"),
+            };
+            let err = channel.send(&http, &alert).await.unwrap_err();
+            assert!(!err.contains(bad), "{err}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let channel = Channel::Telegram {
+            token: Some("123456:ABCdef_01-23".to_string()),
+            chat_id: "1".to_string(),
+            base: format!("http://127.0.0.1:{port}"),
+        };
+        let err = channel.send(&http, &alert).await.unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

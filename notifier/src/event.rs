@@ -16,6 +16,7 @@ pub const VALID_EVENTS: &[&str] = &[
     "health_check",
     "disk",
     "held",
+    "keyring",
     "load",
     "login_breaker",
     "memory_limit_near",
@@ -26,18 +27,30 @@ pub const VALID_EVENTS: &[&str] = &[
     "tree_cpu",
     "tree_ram",
     "unhealthy",
+    "canary_unknown",
+    "canary_file_missing",
+    "canary_file_changed",
+    "canary_file_read",
+    "repo_remote_added",
+    "repo_remote_changed",
+    "repo_remote_removed",
+    "repo_push",
+    "scan_truncated",
+    "repo_reflog_gap",
 ];
+
+fn valid_event_suffix(name: &str) -> bool {
+    (1..=48).contains(&name.len())
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
 
 pub fn valid_event(event: &str) -> bool {
     VALID_EVENTS.contains(&event)
-        || event.strip_prefix("log_pattern:").is_some_and(|name| {
-            (1..=48).contains(&name.len())
-                && name.bytes().all(|byte| {
-                    byte.is_ascii_lowercase()
-                        || byte.is_ascii_digit()
-                        || matches!(byte, b'_' | b'-')
-                })
-        })
+        || ["log_pattern:", "canary:", "canary_commit:", "leak:"]
+            .iter()
+            .any(|prefix| event.strip_prefix(prefix).is_some_and(valid_event_suffix))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -385,5 +398,31 @@ mod tests {
         assert_eq!("crit".parse::<Severity>(), Ok(Severity::Critical));
         assert!("loud".parse::<Severity>().is_err());
         assert!(Severity::Info < Severity::Warning && Severity::Warning < Severity::Critical);
+    }
+
+    #[test]
+    fn valid_event_accepts_sentinel_and_scanner_event_kinds() {
+        for kind in [
+            "keyring",
+            "canary_unknown",
+            "canary_file_missing",
+            "canary_file_changed",
+            "canary_file_read",
+            "repo_remote_added",
+            "repo_remote_changed",
+            "repo_remote_removed",
+            "repo_push",
+            "scan_truncated",
+            "repo_reflog_gap",
+            "canary:prod-key",
+            "canary_commit:prod-key",
+            "leak:aws_access_key",
+            "leak:marker",
+        ] {
+            assert!(valid_event(kind), "rejected valid event {kind}");
+        }
+        for bad in ["canary:", "canary_commit:", "leak:", "leak:BAD", "canary:../x"] {
+            assert!(!valid_event(bad), "accepted invalid event {bad}");
+        }
     }
 }
