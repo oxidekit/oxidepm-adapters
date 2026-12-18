@@ -249,3 +249,62 @@ fn read_regular(
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(dead_code)]
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oxidepm/crates/oxidepm-core/tests/fixtures/timestamp_cases.rs"
+        ));
+    }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn parts(time: DateTime<Utc>) -> (i64, u32) {
+        (time.timestamp(), time.timestamp_subsec_nanos())
+    }
+
+    #[test]
+    fn pending_expires_at_pins_auto_si_z_and_relaxed_parse() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        for ((secs, nanos), want) in [
+            ((BASE, 0), "2026-12-10T12:34:56Z"),
+            ((BASE, 120_000_000), "2026-12-10T12:34:56.120Z"),
+            ((BASE, 123_400_000), "2026-12-10T12:34:56.123400Z"),
+            ((BASE, 123_456_780), "2026-12-10T12:34:56.123456780Z"),
+            ((BASE, 123_456_789), "2026-12-10T12:34:56.123456789Z"),
+            ((0, 0), "1970-01-01T00:00:00Z"),
+        ] {
+            let pending = Pending {
+                target: "%1".into(),
+                endpoint: "/tmp/tmux".into(),
+                recipient: "pane".into(),
+                peer: "peer".into(),
+                text: "hello".into(),
+                expires_at: at(secs, nanos),
+            };
+            let val = serde_json::to_value(&pending).unwrap();
+            assert_eq!(val["expires_at"], want, "nanos={nanos}");
+        }
+
+        cases::check_timestamp_reader(cases::Profile::Relaxed, |text| {
+            let raw = serde_json::json!({
+                "target": "%1",
+                "endpoint": "/tmp/tmux",
+                "recipient": "pane",
+                "peer": "peer",
+                "text": "hello",
+                "expires_at": text,
+            });
+            serde_json::from_value::<Pending>(raw)
+                .ok()
+                .map(|p| parts(p.expires_at))
+        });
+    }
+}
