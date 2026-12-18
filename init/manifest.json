@@ -28,9 +28,9 @@
     "events": [],
     "env_pass": [],
     "network": {"mode": "none"},
-    "fs": {"read": ["$CWD", "$STATE"], "write": ["$CWD", "$STATE"]},
+    "fs": {"read": ["$CWD"], "write": ["$CWD"]},
     "spawn": {"mode": "none"},
     "memory_mb": 64,
-    "requires_enforcement": ["network"]
+    "requires_enforcement": ["network", "fs_write"]
   }
 }

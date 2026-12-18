@@ -128,3 +128,19 @@ fn init_refuses_to_overwrite_existing_config() {
     assert!(run.all().contains("Config already exists"), "{}", run.all());
     assert_eq!(fs::read_to_string(&config).unwrap(), "existing content\n");
 }
+
+#[test]
+fn init_manifest_omits_state_access_and_requires_fs_write() {
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../manifest.json")).expect("valid init manifest JSON");
+    assert_eq!(manifest["permissions"]["fs"]["read"], serde_json::json!(["$CWD"]));
+    assert_eq!(manifest["permissions"]["fs"]["write"], serde_json::json!(["$CWD"]));
+    let required: Vec<&str> = manifest["permissions"]["requires_enforcement"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(required.contains(&"network"), "{required:?}");
+    assert!(required.contains(&"fs_write"), "{required:?}");
+}
