@@ -13,8 +13,16 @@ use serde_json::{json, Value};
 use support::*;
 
 fn start() -> (Env, u16) {
+    start_with("")
+}
+
+fn start_with_controls() -> (Env, u16) {
+    start_with("controls = true\n")
+}
+
+fn start_with(extra_config: &str) -> (Env, u16) {
     let port = free_port();
-    let env = Env::new(port, "");
+    let env = Env::new(port, extra_config);
     assert!(
         wait_for(20, || listening(port)),
         "the adapter does not listen: {}\n{}",
@@ -236,7 +244,7 @@ fn cross_origin_websocket_upgrade_is_refused() {
 
 #[test]
 fn state_changing_requests_from_another_origin_are_refused() {
-    let (env, port) = start();
+    let (env, port) = start_with_controls();
     assert_eq!(env.start_app("web", "sleep 60", false)["type"], "started");
     let pid = app_pid(&env, "web");
     for (method, path) in [
@@ -640,7 +648,7 @@ fn health_answers_only_ok_and_there_is_no_metrics() {
 
 #[test]
 fn the_default_scope_is_the_apps_that_opted_in() {
-    let (env, port) = start();
+    let (env, port) = start_with_controls();
     assert_eq!(
         env.start_app_with("mine", "sleep 60", false, &[], true)["type"],
         "started"
@@ -687,7 +695,7 @@ fn the_default_scope_is_the_apps_that_opted_in() {
 
 #[test]
 fn what_the_adapter_does_is_audited_as_the_adapter() {
-    let (env, port) = start();
+    let (env, port) = start_with_controls();
     assert_eq!(env.start_app("web", "sleep 60", false)["type"], "started");
     assert_eq!(
         api(port, "POST", "/api/processes/web/restart", "").status,
@@ -712,7 +720,7 @@ fn what_the_adapter_does_is_audited_as_the_adapter() {
 
 #[test]
 fn at_the_default_level_it_cannot_create_delete_or_flush() {
-    let (env, port) = start();
+    let (env, port) = start_with_controls();
     assert_eq!(env.start_app("web", "sleep 60", false)["type"], "started");
     let before = app_count(&env);
     // creating: refused by the adapter, with the reason, whatever the body is
@@ -741,7 +749,7 @@ fn at_the_default_level_it_cannot_create_delete_or_flush() {
 #[test]
 fn an_adapter_with_the_admin_level_creates_cmd_apps_and_deletes_only_what_is_confirmed() {
     let port = free_port();
-    let env = Env::new_admin(port, "");
+    let env = Env::new_admin(port, "controls = true\n");
     assert!(
         wait_for(20, || listening(port)),
         "{}\n{}",
@@ -1203,7 +1211,7 @@ fn hammering_the_api_is_answered_by_the_adapter_and_never_gets_it_struck() {
 
 #[test]
 fn a_body_over_the_limit_is_refused() {
-    let (_env, port) = start();
+    let (_env, port) = start_with_controls();
     let big = format!(
         r#"{{"name":"x","command":"{}","cwd":"/tmp"}}"#,
         "a".repeat(100_000)
@@ -1236,4 +1244,140 @@ fn the_adapter_stays_up_when_apps_come_and_go() {
     env.restart_adapter(false);
     assert!(wait_for(20, || listening(port)));
     assert_eq!(env.adapter_pids().len(), 1);
+}
+
+#[test]
+fn controls_false_keeps_legacy_lifecycle_routes_read_only() {
+    let (env, port) = start();
+    assert_eq!(env.start_app("web", "sleep 60", false)["type"], "started");
+    let pid = env.wait_running("web");
+    for (method, path, body) in [
+        (
+            "POST",
+            "/api/processes",
+            r#"{"name":"x","command":"sleep","args":["1"],"cwd":"/tmp"}"#,
+        ),
+        ("DELETE", "/api/processes/web", ""),
+        ("POST", "/api/processes/web/stop", ""),
+        ("POST", "/api/processes/web/restart", ""),
+        ("POST", "/api/save", ""),
+        ("POST", "/api/resurrect", ""),
+    ] {
+        let r = api(port, method, path, body);
+        assert!(
+            matches!(r.status, 404 | 405),
+            "{method} {path} returned {}: {}",
+            r.status,
+            r.body
+        );
+    }
+    assert_eq!(app_pid(&env, "web"), Some(u64::from(pid)));
+}
+
+#[test]
+fn non_human_actors_cannot_reveal_or_rotate_the_web_key() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Command;
+
+    let state = tempfile::tempdir().unwrap();
+    let port = free_port();
+    std::fs::write(
+        state.path().join("config.toml"),
+        format!("listen = \"127.0.0.1:{port}\"\n"),
+    )
+    .unwrap();
+    let (protocol, child_io) = UnixStream::pair().unwrap();
+    protocol
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxidepm-ui-web"))
+        .env("OXIDEPM_ADAPTER_PROTOCOLS", "1")
+        .stdin(OwnedFd::from(child_io.try_clone().unwrap()))
+        .stdout(OwnedFd::from(child_io))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(protocol);
+    let mut next_id = 0u64;
+    let mut call = |method: &str, params: Value| -> (i64, String, String) {
+        next_id += 1;
+        let id = next_id;
+        let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        serde_json::to_writer(reader.get_mut(), &frame).unwrap();
+        reader.get_mut().write_all(b"\n").unwrap();
+        let (mut stdout, mut stderr) = (String::new(), String::new());
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            match msg["method"].as_str() {
+                Some("invoke.output") => match msg["params"]["stream"].as_str().unwrap() {
+                    "stdout" => stdout.push_str(msg["params"]["text"].as_str().unwrap()),
+                    "stderr" => stderr.push_str(msg["params"]["text"].as_str().unwrap()),
+                    _ => {}
+                },
+                None if msg["id"] == id => {
+                    let code = msg["result"]["exit_code"].as_i64().unwrap_or(0);
+                    return (code, stdout, stderr);
+                }
+                _ => {}
+            }
+        }
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    call(
+        "initialize",
+        json!({
+            "protocols": [1],
+            "host": {"name": "oxidepmd", "version": version},
+            "adapter": {"name": "ui-web", "version": version},
+            "kind": "service",
+            "grant": {"level": "read", "scope": "opted-in"},
+            "paths": {"state": state.path()},
+            "limits": {"max_line": 262144, "max_in_flight": 32, "event_queue": 1024}
+        }),
+    );
+    let before = std::fs::read_to_string(state.path().join("config.toml")).unwrap();
+    for class in ["ai", "system", "adapter"] {
+        let (code, stdout, _) = call(
+            "command.invoke",
+            json!({
+                "verb": "web", "argv": ["status"], "cwd": "/", "dry_run": false,
+                "actor": {"class": class, "label": "bot"}
+            }),
+        );
+        assert_eq!(code, 0, "{class}");
+        assert!(
+            !stdout.contains("This is the only time the key is shown"),
+            "{class} revealed one-time key: {stdout}"
+        );
+        let (code, _, stderr) = call(
+            "command.invoke",
+            json!({
+                "verb": "web", "argv": ["new-key"], "cwd": "/", "dry_run": false,
+                "actor": {"class": class, "label": "bot"}
+            }),
+        );
+        assert_eq!(code, 1, "{class}");
+        assert!(stderr.contains("only a human actor"), "{class}: {stderr}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(state.path().join("config.toml")).unwrap(),
+        before
+    );
+    let (code, stdout, _) = call(
+        "command.invoke",
+        json!({
+            "verb": "web", "argv": ["status"], "cwd": "/", "dry_run": false,
+            "actor": {"class": "human", "label": "operator"}
+        }),
+    );
+    assert_eq!(code, 0);
+    assert!(
+        stdout.contains("This is the only time the key is shown"),
+        "human did not receive unshown key: {stdout}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
 }

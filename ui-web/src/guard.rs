@@ -197,6 +197,9 @@ fn check_peer(rules: &Rules, method: &Method, headers: &HeaderMap) -> Result<(),
     if !rules.host_ok(host) {
         return Err(Refusal::Host);
     }
+    if headers.get_all(ORIGIN).iter().count() > 1 {
+        return Err(Refusal::Origin);
+    }
     if needs_origin_check(method, headers) {
         let origin = headers
             .get(ORIGIN)
@@ -533,5 +536,24 @@ mod tests {
             check(&r, &Method::GET, &headers(&ws), KEY, true),
             Err(Refusal::Origin)
         );
+    }
+
+    #[test]
+    fn duplicate_origin_headers_are_refused() {
+        let r = rules("127.0.0.1:9615", Some("http://localhost:3000"), &[]);
+        let dup = [
+            ("host", "127.0.0.1:9615"),
+            ("x-api-key", KEY),
+            ("origin", "http://localhost:3000"),
+            ("origin", "http://evil.example"),
+        ];
+        for method in [Method::GET, Method::POST, Method::DELETE] {
+            assert_eq!(
+                check(&r, &method, &headers(&dup), KEY, true),
+                Err(Refusal::Origin),
+                "{method}"
+            );
+        }
+        assert_eq!(check_write(&r, &headers(&dup), KEY), Err(Refusal::Origin));
     }
 }

@@ -12,7 +12,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{
-    HeaderMap, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ORIGIN, VARY, WWW_AUTHENTICATE,
+    HeaderMap, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, VARY, WWW_AUTHENTICATE,
 };
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -293,6 +293,22 @@ impl Shared {
         Ok(response)
     }
 
+    /// Like `ask_for`, attributing the request to the web end user.
+    async fn ask_for_web(&self, request: Value, expect: &str) -> Result<Value, ApiError> {
+        let options = RequestOptions {
+            end_user: Some("web".to_string()),
+            ..RequestOptions::default()
+        };
+        let response = self.ask_with(request, options).await?;
+        if response["type"] != expect {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "the daemon answered with something else than was asked for",
+            ));
+        }
+        Ok(response)
+    }
+
     /// The apps, at most one question a second however many clients ask; a failure is reused too.
     async fn apps(&self) -> Result<Arc<Value>, ApiError> {
         self.cached_apps(&self.status, "status").await
@@ -422,16 +438,31 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/roadmap/:name", get(roadmap))
         .route("/api/presence", get(presence))
         .merge(inbox::routes())
-        .route("/api/processes", get(list).post(start))
-        .route("/api/processes/:selector", get(show).delete(delete))
-        .route("/api/processes/:selector/stop", post(stop))
-        .route("/api/processes/:selector/restart", post(restart))
+        .route(
+            "/api/processes",
+            if shared.controls {
+                get(list).post(start)
+            } else {
+                get(list)
+            },
+        )
+        .route(
+            "/api/processes/:selector",
+            if shared.controls {
+                get(show).delete(delete)
+            } else {
+                get(show)
+            },
+        )
         .route("/api/processes/:selector/logs", get(logs))
-        .route("/api/save", post(save))
-        .route("/api/resurrect", post(resurrect))
         .route("/ws", get(websocket));
     if shared.controls {
-        app = app.merge(controls::routes());
+        app = app
+            .route("/api/processes/:selector/stop", post(stop))
+            .route("/api/processes/:selector/restart", post(restart))
+            .route("/api/save", post(save))
+            .route("/api/resurrect", post(resurrect))
+            .merge(controls::routes());
     }
     app.fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -479,10 +510,7 @@ struct StreamAuthorization(watch::Receiver<String>);
 /// time limit; and the CORS answer for the one configured origin.
 async fn guard_layer(State(sh): State<Arc<Shared>>, mut request: Request, next: Next) -> Response {
     let headers = request.headers();
-    let origin = headers
-        .get(ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let origin = guard::single_header(headers, "origin").map(str::to_string);
     let path = request.uri().path().to_string();
     let inbox_route = inbox::route(&request);
     let control_route = controls::route(&request);
@@ -506,7 +534,9 @@ async fn guard_layer(State(sh): State<Arc<Shared>>, mut request: Request, next: 
                 );
                 h.insert(
                     "access-control-allow-headers",
-                    HeaderValue::from_static("x-api-key, content-type"),
+                    HeaderValue::from_static(
+                        "x-api-key, content-type, x-oxd-confirm, x-oxd-actor",
+                    ),
                 );
                 h.insert("access-control-max-age", HeaderValue::from_static("600"));
                 response
@@ -730,13 +760,26 @@ async fn show(
     Ok(success(response["app"].clone()))
 }
 
+fn check_write_actor(headers: &HeaderMap) -> Result<(), ApiError> {
+    if !guard::write_actor_ok(headers) {
+        return Err(ApiError::coded(
+            StatusCode::FORBIDDEN,
+            "E_ACTOR_REFUSED",
+            "only a human actor may mutate apps",
+        ));
+    }
+    Ok(())
+}
+
 async fn stop(
     State(sh): State<Arc<Shared>>,
+    headers: HeaderMap,
     Path(raw): Path<String>,
 ) -> Result<Response, ApiError> {
+    check_write_actor(&headers)?;
     let selector = parse_selector(&raw)?;
     let r = sh
-        .ask_for(
+        .ask_for_web(
             json!({ "type": "stop", "selector": selector_json(&selector) }),
             "stopped",
         )
@@ -748,11 +791,13 @@ async fn stop(
 
 async fn restart(
     State(sh): State<Arc<Shared>>,
+    headers: HeaderMap,
     Path(raw): Path<String>,
 ) -> Result<Response, ApiError> {
+    check_write_actor(&headers)?;
     let selector = parse_selector(&raw)?;
     let r = sh
-        .ask_for(
+        .ask_for_web(
             json!({ "type": "restart", "selector": selector_json(&selector) }),
             "restarted",
         )
@@ -767,10 +812,12 @@ async fn restart(
 /// adapter that was given more.)
 async fn delete(
     State(sh): State<Arc<Shared>>,
+    headers: HeaderMap,
     Path(raw): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    check_write_actor(&headers)?;
     let selector = parse_selector(&raw)?;
     if selector == Selector::All {
         let in_body = serde_json::from_slice::<Value>(&body)
@@ -781,7 +828,7 @@ async fn delete(
         }
     }
     let r = sh
-        .ask_for(
+        .ask_for_web(
             json!({ "type": "delete", "selector": selector_json(&selector) }),
             "deleted",
         )
@@ -791,16 +838,21 @@ async fn delete(
     ))
 }
 
-async fn save(State(sh): State<Arc<Shared>>) -> Result<Response, ApiError> {
+async fn save(State(sh): State<Arc<Shared>>, headers: HeaderMap) -> Result<Response, ApiError> {
+    check_write_actor(&headers)?;
     let r = sh
-        .ask_for(json!({ "type": "save", "force": false }), "saved")
+        .ask_for_web(json!({ "type": "save", "force": false }), "saved")
         .await?;
     Ok(success(json!({ "saved": r["count"], "path": r["path"] })))
 }
 
-async fn resurrect(State(sh): State<Arc<Shared>>) -> Result<Response, ApiError> {
+async fn resurrect(
+    State(sh): State<Arc<Shared>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    check_write_actor(&headers)?;
     let r = sh
-        .ask_for(json!({ "type": "resurrect" }), "resurrected")
+        .ask_for_web(json!({ "type": "resurrect" }), "resurrected")
         .await?;
     let failed: Vec<Value> = r["failed"]
         .as_array()
@@ -971,7 +1023,12 @@ pub fn spec_of(body: StartBody) -> Result<AppSpec, ApiError> {
 
 /// `POST /api/processes`: creating an app starts a program of the caller's choosing, so it is
 /// refused unless the adapter was given the `admin` level when it was enabled.
-async fn start(State(sh): State<Arc<Shared>>, body: Bytes) -> Result<Response, ApiError> {
+async fn start(
+    State(sh): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    check_write_actor(&headers)?;
     if sh.grant.level < HostLevel::Admin {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -983,7 +1040,7 @@ async fn start(State(sh): State<Arc<Shared>>, body: Bytes) -> Result<Response, A
         .map_err(|e| ApiError::bad(format!("the body is not a valid start request: {e}")))?;
     let spec = spec_of(parsed)?;
     let r = sh
-        .ask_for(json!({ "type": "start", "spec": spec }), "started")
+        .ask_for_web(json!({ "type": "start", "spec": spec }), "started")
         .await?;
     Ok(success(json!({ "id": r["id"], "name": r["name"] })))
 }
@@ -1101,6 +1158,7 @@ mod tests {
     /// A daemon that records what it is asked and answers from a list.
     struct Fake {
         seen: Mutex<Vec<Value>>,
+        end_users: Mutex<Vec<Option<String>>>,
         answers: Mutex<Vec<Result<Value, Fail>>>,
     }
 
@@ -1108,6 +1166,7 @@ mod tests {
         fn new(answers: Vec<Result<Value, Fail>>) -> Arc<Fake> {
             Arc::new(Fake {
                 seen: Mutex::new(Vec::new()),
+                end_users: Mutex::new(Vec::new()),
                 answers: Mutex::new(answers),
             })
         }
@@ -1115,12 +1174,25 @@ mod tests {
         fn seen(&self) -> Vec<Value> {
             self.seen.lock().unwrap().clone()
         }
+
+        fn end_users(&self) -> Vec<Option<String>> {
+            self.end_users.lock().unwrap().clone()
+        }
     }
 
     #[async_trait]
     impl Daemon for Fake {
         async fn call(&self, request: Value) -> Result<Value, Fail> {
+            self.call_with(request, RequestOptions::default()).await
+        }
+
+        async fn call_with(
+            &self,
+            request: Value,
+            options: RequestOptions,
+        ) -> Result<Value, Fail> {
             self.seen.lock().unwrap().push(request);
+            self.end_users.lock().unwrap().push(options.end_user);
             let mut answers = self.answers.lock().unwrap();
             if answers.is_empty() {
                 Err(Fail::Gone)
@@ -1142,11 +1214,19 @@ mod tests {
     }
 
     fn app_router(daemon: Arc<Fake>, level: HostLevel) -> Router {
+        app_router_controls(daemon, level, false)
+    }
+
+    fn app_router_controls(daemon: Arc<Fake>, level: HostLevel, controls: bool) -> Router {
         let rules = Rules::new(
             "127.0.0.1:9615".parse().unwrap(),
             Some("http://localhost:3000".to_string()),
             vec![],
         );
+        let config = Config {
+            controls,
+            ..Config::default()
+        };
         router(Shared::new(
             daemon,
             KEY.to_string(),
@@ -1154,7 +1234,7 @@ mod tests {
             grant(level),
             Hub::new(),
             Sources::new(std::path::PathBuf::new(), Default::default()),
-            &Config::default(),
+            &config,
         ))
     }
 
@@ -1382,10 +1462,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.status(), 204);
-        assert!(ok.headers()["access-control-allow-headers"]
+        let allow_headers = ok.headers()["access-control-allow-headers"]
             .to_str()
-            .unwrap()
-            .contains("x-api-key"));
+            .unwrap();
+        for header in ["x-api-key", "content-type", "x-oxd-confirm", "x-oxd-actor"] {
+            assert!(allow_headers.contains(header), "{allow_headers}");
+        }
         assert_eq!(
             router
                 .clone()
@@ -1434,7 +1516,7 @@ mod tests {
             let fake = Fake::new(vec![Ok(
                 json!({ "type": "error", "code": code_name, "message": "nope" }),
             )]);
-            let router = app_router(fake, HostLevel::Lifecycle);
+            let router = app_router_controls(fake, HostLevel::Lifecycle, true);
             let (code, body, headers) =
                 call(&router, "POST", "/api/processes/web/restart", &[], "").await;
             assert_eq!(code, expected, "{code_name}");
@@ -1452,7 +1534,7 @@ mod tests {
             Ok(json!({ "type": "stopped", "count": 2, "items": [] })),
             Ok(json!({ "type": "restarted", "count": 1, "items": [] })),
         ]);
-        let router = app_router(fake.clone(), HostLevel::Lifecycle);
+        let router = app_router_controls(fake.clone(), HostLevel::Lifecycle, true);
         let (code, body, _) = call(&router, "POST", "/api/processes/@web/stop", &[], "").await;
         assert_eq!((code, &body["data"]["stopped"]), (200, &json!(2)));
         let (code, body, _) = call(&router, "POST", "/api/processes/7/restart", &[], "").await;
@@ -1471,7 +1553,7 @@ mod tests {
     #[tokio::test]
     async fn a_selector_with_control_characters_is_a_400() {
         let fake = Fake::new(vec![]);
-        let router = app_router(fake.clone(), HostLevel::Lifecycle);
+        let router = app_router_controls(fake.clone(), HostLevel::Lifecycle, true);
         let (code, ..) = call(&router, "POST", "/api/processes/a%0Ab/stop", &[], "").await;
         assert_eq!(code, 400);
         let long = "x".repeat(200);
@@ -1484,7 +1566,7 @@ mod tests {
     async fn delete_all_needs_the_confirmation_field() {
         let deleted = || Ok(json!({ "type": "deleted", "count": 0, "items": [] }));
         let fake = Fake::new(vec![deleted(), deleted(), deleted()]);
-        let router = app_router(fake.clone(), HostLevel::Admin);
+        let router = app_router_controls(fake.clone(), HostLevel::Admin, true);
         for (path, body) in [
             ("/api/processes/all", ""),
             ("/api/processes/all", "{}"),
@@ -1564,7 +1646,7 @@ mod tests {
     async fn creating_an_app_is_refused_below_admin_whatever_the_body() {
         let fake = Fake::new(vec![]);
         for level in [HostLevel::Read, HostLevel::Lifecycle] {
-            let router = app_router(fake.clone(), level);
+            let router = app_router_controls(fake.clone(), level, true);
             for body in [
                 r#"{"name":"x","command":"true","cwd":"/tmp"}"#,
                 "not json",
@@ -1583,7 +1665,7 @@ mod tests {
         let fake = Fake::new(vec![Ok(
             json!({ "type": "started", "id": 4, "name": "x", "status": "running", "child_ids": [] }),
         )]);
-        let router = app_router(fake.clone(), HostLevel::Admin);
+        let router = app_router_controls(fake.clone(), HostLevel::Admin, true);
         let (code, body, _) = call(
             &router,
             "POST",
@@ -1648,7 +1730,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_over_the_limit_is_413() {
-        let router = app_router(Fake::new(vec![]), HostLevel::Admin);
+        let router = app_router_controls(Fake::new(vec![]), HostLevel::Admin, true);
         let huge = format!(
             r#"{{"name":"x","command":"{}","cwd":"/tmp"}}"#,
             "a".repeat(MAX_BODY + 10)
@@ -1763,5 +1845,80 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
+    }
+
+    #[tokio::test]
+    async fn legacy_lifecycle_mutations_are_disabled_when_controls_is_false() {
+        let fake = Fake::new(vec![]);
+        let router = app_router(fake.clone(), HostLevel::Admin);
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/processes",
+                r#"{"name":"x","command":"sleep","args":["1"],"cwd":"/tmp"}"#,
+            ),
+            ("DELETE", "/api/processes/web", ""),
+            ("POST", "/api/processes/web/stop", ""),
+            ("POST", "/api/processes/web/restart", ""),
+            ("POST", "/api/save", ""),
+            ("POST", "/api/resurrect", ""),
+        ] {
+            let (code, ..) = call(&router, method, path, &[], body).await;
+            assert!(
+                matches!(code, 404 | 405),
+                "{method} {path} returned {code} while controls=false"
+            );
+        }
+        assert!(fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_lifecycle_mutations_enforce_human_actor_and_web_end_user() {
+        let fake = Fake::new(vec![
+            Ok(json!({ "type": "stopped", "count": 1, "items": [] })),
+            Ok(json!({ "type": "restarted", "count": 1, "items": [] })),
+            Ok(json!({ "type": "saved", "count": 1, "path": "/tmp/dump" })),
+            Ok(json!({ "type": "resurrected", "started": 1, "imported": 0, "failed": [] })),
+            Ok(json!({ "type": "started", "id": 1, "name": "x", "status": "running", "child_ids": [] })),
+            Ok(json!({ "type": "deleted", "count": 1, "items": [] })),
+        ]);
+        let router = app_router_controls(fake.clone(), HostLevel::Admin, true);
+        let non_human = [("x-oxd-actor", "ai:bot")];
+        for (method, path, body) in [
+            ("POST", "/api/processes/web/stop", ""),
+            ("POST", "/api/processes/web/restart", ""),
+            ("POST", "/api/save", ""),
+            ("POST", "/api/resurrect", ""),
+            (
+                "POST",
+                "/api/processes",
+                r#"{"name":"x","command":"sleep","args":["1"],"cwd":"/tmp"}"#,
+            ),
+            ("DELETE", "/api/processes/web", ""),
+        ] {
+            let (code, json, _) = call(&router, method, path, &non_human, body).await;
+            assert_eq!(code, 403, "{method} {path}: {json}");
+            assert_eq!(json["code"], "E_ACTOR_REFUSED", "{method} {path}: {json}");
+        }
+        assert!(fake.seen().is_empty());
+
+        for (method, path, body) in [
+            ("POST", "/api/processes/web/stop", ""),
+            ("POST", "/api/processes/web/restart", ""),
+            ("POST", "/api/save", ""),
+            ("POST", "/api/resurrect", ""),
+            (
+                "POST",
+                "/api/processes",
+                r#"{"name":"x","command":"sleep","args":["1"],"cwd":"/tmp"}"#,
+            ),
+            ("DELETE", "/api/processes/web", ""),
+        ] {
+            let (code, json, _) = call(&router, method, path, &[], body).await;
+            assert_eq!(code, 200, "{method} {path}: {json}");
+        }
+        let users = fake.end_users();
+        assert_eq!(users.len(), 6);
+        assert!(users.iter().all(|u| u.as_deref() == Some("web")));
     }
 }

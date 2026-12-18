@@ -335,40 +335,55 @@ impl Service for Web {
         match argv.as_slice() {
             [] | ["status"] => {
                 out.stdout(self.status_text());
-                match std::fs::remove_file(self.unshown_path()) {
-                    // the key was made by this adapter and nobody has seen it yet: this is the one time
-                    Ok(()) => match config::load(&self.config_path()) {
-                        Ok(Some(Config { key: Some(key), .. })) => {
-                            out.stdout(format!("key: {key}\n"));
-                            out.stdout("This is the only time the key is shown. It is kept in config.toml (mode 0600); replace it with: oxidepm web new-key\n".to_string());
-                            out.stdout("Send it as the X-API-Key header (a browser WebSocket sends it as the subprotocol oxidepm-key.<key>). There is no TLS: put a proxy in front for anything but a trusted network.\n".to_string());
-                        }
-                        _ => out.stdout("The key is in config.toml.\n".to_string()),
-                    },
-                    Err(_) => out.stdout("key: kept in config.toml (mode 0600); replace it with: oxidepm web new-key\n".to_string()),
+                if call.actor.class == "human" {
+                    match std::fs::remove_file(self.unshown_path()) {
+                        // the key was made by this adapter and nobody has seen it yet: this is the one time
+                        Ok(()) => match config::load(&self.config_path()) {
+                            Ok(Some(Config { key: Some(key), .. })) => {
+                                out.stdout(format!("key: {key}\n"));
+                                out.stdout("This is the only time the key is shown. It is kept in config.toml (mode 0600); replace it with: oxidepm web new-key\n".to_string());
+                                out.stdout("Send it as the X-API-Key header (a browser WebSocket sends it as the subprotocol oxidepm-key.<key>). There is no TLS: put a proxy in front for anything but a trusted network.\n".to_string());
+                            }
+                            _ => out.stdout("The key is in config.toml.\n".to_string()),
+                        },
+                        Err(_) => out.stdout("key: kept in config.toml (mode 0600); replace it with: oxidepm web new-key\n".to_string()),
+                    }
+                } else {
+                    out.stdout("key: kept in config.toml (mode 0600); replace it with: oxidepm web new-key\n".to_string());
                 }
                 InvokeResult {
                     exit_code: 0,
                     result: None,
                 }
             }
-            ["new-key"] => match self.new_key() {
-                Ok(key) => {
-                    out.stdout(format!("key: {key}\n"));
-                    out.stdout("This is the only time the key is shown. The old key no longer works; the previous file is kept as config.toml.bak.\n".to_string());
-                    InvokeResult {
-                        exit_code: 0,
-                        result: None,
-                    }
-                }
-                Err(why) => {
-                    out.stderr(format!("ui-web: {why}\n"));
-                    InvokeResult {
+            ["new-key"] => {
+                if call.actor.class != "human" {
+                    out.stderr(
+                        "ui-web: only a human actor may rotate the web API key\n".to_string(),
+                    );
+                    return InvokeResult {
                         exit_code: 1,
                         result: None,
+                    };
+                }
+                match self.new_key() {
+                    Ok(key) => {
+                        out.stdout(format!("key: {key}\n"));
+                        out.stdout("This is the only time the key is shown. The old key no longer works; the previous file is kept as config.toml.bak.\n".to_string());
+                        InvokeResult {
+                            exit_code: 0,
+                            result: None,
+                        }
+                    }
+                    Err(why) => {
+                        out.stderr(format!("ui-web: {why}\n"));
+                        InvokeResult {
+                            exit_code: 1,
+                            result: None,
+                        }
                     }
                 }
-            },
+            }
             ["lanes"] => match self.show_lanes(&out).await {
                 Ok(result) => InvokeResult {
                     exit_code: 0,
