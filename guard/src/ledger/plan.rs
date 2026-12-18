@@ -78,32 +78,38 @@ impl Default for CleanConfig {
 }
 
 impl CleanConfig {
-    pub(crate) fn validate(&self, owner_home: &Path) -> Result<(), ConfigError> {
+    pub(crate) fn validate_homes(&self, owner_homes: &[PathBuf]) -> Result<(), ConfigError> {
         let invalid = |detail| ConfigError::new("E_GUARD_CONFIG_CLEAN", detail);
         if self.allowed_parents.is_empty() {
             return Err(invalid(
                 "ledger.clean.allowed_parents needs at least one directory".to_owned(),
             ));
         }
-        if !valid_path(owner_home) || owner_home.parent().is_none() {
+        if owner_homes.is_empty()
+            || owner_homes
+                .iter()
+                .any(|home| !valid_path(home) || home.parent().is_none())
+        {
             return Err(invalid(
                 "could not identify the owner's home directory".to_owned(),
             ));
         }
-        let home_id = fs::metadata(owner_home)
-            .ok()
-            .map(|stat| (stat.dev(), stat.ino()));
+        let home_ids: Vec<_> = owner_homes
+            .iter()
+            .filter_map(|home| fs::metadata(home).ok().map(|stat| (stat.dev(), stat.ino())))
+            .collect();
         for parent in &self.allowed_parents {
             let depth = parent
                 .components()
                 .filter(|part| matches!(part, Component::Normal(_)))
                 .count();
+            let parent_id = fs::metadata(parent)
+                .ok()
+                .map(|stat| (stat.dev(), stat.ino()));
             if !valid_path(parent)
                 || depth < 3
-                || parent == owner_home
-                || home_id.is_some_and(|id| {
-                    fs::metadata(parent).is_ok_and(|stat| (stat.dev(), stat.ino()) == id)
-                })
+                || owner_homes.iter().any(|home| parent == home)
+                || parent_id.is_some_and(|id| home_ids.contains(&id))
             {
                 return Err(invalid(format!(
                     "cleanup parent {parent:?} must be an absolute directory at least three components deep and must exclude the owner's home directory itself"
@@ -118,13 +124,21 @@ impl CleanConfig {
         ledger: &'a LedgerConfig,
         owner_home: &Path,
     ) -> Result<&'a Self, ConfigError> {
+        Self::for_ledger_homes(ledger, &[owner_home.to_path_buf()])
+    }
+
+    /// Read and validate the configured cleanup policy against all protected home roots.
+    pub fn for_ledger_homes<'a>(
+        ledger: &'a LedgerConfig,
+        owner_homes: &[PathBuf],
+    ) -> Result<&'a Self, ConfigError> {
         let policy = ledger.clean.as_ref().ok_or_else(|| {
             ConfigError::new(
                 "E_GUARD_CONFIG_CLEAN",
                 "ledger.clean.allowed_parents is required",
             )
         })?;
-        policy.validate(owner_home)?;
+        policy.validate_homes(owner_homes)?;
         Ok(policy)
     }
 }
@@ -180,7 +194,26 @@ impl Plan {
         owner_home: &Path,
         now: Timestamp,
     ) -> Result<Self, ConfigError> {
-        let policy = CleanConfig::for_ledger(ledger, owner_home)?;
+        Self::build_with_homes(
+            report,
+            states,
+            ledger,
+            protection,
+            &[owner_home.to_path_buf()],
+            now,
+        )
+    }
+
+    /// Build a plan protecting all resolved owner and OxidePM home directories.
+    pub fn build_with_homes(
+        report: &Report,
+        states: &LaneStates,
+        ledger: &LedgerConfig,
+        protection: &Protection,
+        owner_homes: &[PathBuf],
+        now: Timestamp,
+    ) -> Result<Self, ConfigError> {
+        let policy = CleanConfig::for_ledger_homes(ledger, owner_homes)?;
         let mut plan = Self {
             plan_id: new_id()
                 .map_err(|error| ConfigError::new("E_GUARD_CLEAN_PLAN", error.to_string()))?,
@@ -215,7 +248,7 @@ impl Plan {
                     .zip(root.file_name())
                     .filter(|(parent, _)| policy.allowed_parents.contains(*parent))
                     .ok_or("lane root is outside the allowed parents")?;
-                if contains_home(&root, owner_home)
+                if owner_homes.iter().any(|home| contains_home(&root, home))
                     || protection.check(&root).is_some()
                     || protection.has_descendant(&root)
                 {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use oxidepm_adapter_guard::approvals::{ApprovalError, ApprovalSubject};
-use oxidepm_adapter_guard::config::Config;
+use oxidepm_adapter_guard::config::{owner_home_dirs, Config};
 use oxidepm_adapter_guard::ledger::clean::{CleanReport, Cleaner, Hooks, Outcome};
 use oxidepm_adapter_guard::ledger::lane_states::LaneStates;
 use oxidepm_adapter_guard::ledger::plan::{CleanConfig, Plan};
@@ -131,7 +131,7 @@ impl Jobs {
 struct Worker {
     host: Host,
     dir: PathBuf,
-    home: PathBuf,
+    homes: Vec<PathBuf>,
     protection: Protection,
     plan: Plan,
     jobs: Jobs,
@@ -155,7 +155,7 @@ impl Worker {
         let Self {
             host,
             dir,
-            home,
+            homes,
             protection,
             plan,
             mut jobs,
@@ -174,7 +174,7 @@ impl Worker {
             let state = dir.clone();
             let updates = progress.clone();
             match task::spawn_blocking(move || {
-                Cleaner::new(&state, &home).execute_audited(
+                Cleaner::with_homes(&state, homes).execute_audited(
                     &plan,
                     &protection,
                     updates.as_ref(),
@@ -274,10 +274,11 @@ impl Guard {
 
         let dir = &self.store.dir;
         let home = oxidepm_home(dir)?;
+        let homes = owner_home_dirs(Some(home)).map_err(|error| error.to_string())?;
         if args == ["--grant"] {
             let config = Config::load(dir).map_err(|error| error.to_string())?;
-            let policy =
-                CleanConfig::for_ledger(&config.ledger, home).map_err(|error| error.to_string())?;
+            let policy = CleanConfig::for_ledger_homes(&config.ledger, &homes)
+                .map_err(|error| error.to_string())?;
             let mut entries = vec!["$STATE".to_owned()];
             for path in &policy.allowed_parents {
                 entries.push(
@@ -309,12 +310,12 @@ impl Guard {
                 let mut protected_paths = config.protected_paths.clone();
                 protected_paths.push(home.to_owned());
                 protection.refresh(&protected_paths, &config.protected_names);
-                let plan = Plan::build(
+                let plan = Plan::build_with_homes(
                     &report,
                     &states,
                     &config.ledger,
                     &protection,
-                    home,
+                    &homes,
                     Timestamp::now(),
                 )
                 .map_err(|error| error.to_string())?;
@@ -376,7 +377,7 @@ impl Guard {
                         plan_result(&plan, &digest, true)?,
                     ));
                 }
-                self.start_cleanup(plan, approval, home).await
+                self.start_cleanup(plan, approval, home, homes).await
             }
             _ => Err(USAGE.into()),
         }
@@ -387,6 +388,7 @@ impl Guard {
         plan: Plan,
         approval_id: &str,
         home: &Path,
+        homes: Vec<PathBuf>,
     ) -> Result<(String, Value), String> {
         if self.cleanup.is_running() {
             return Err(BUSY.into());
@@ -444,7 +446,7 @@ impl Guard {
         let worker = Worker {
             host: self.host.clone(),
             dir: dir.clone(),
-            home: home.to_owned(),
+            homes,
             protection,
             plan,
             jobs,

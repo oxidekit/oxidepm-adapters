@@ -139,14 +139,21 @@ impl ItemReport {
 /// The paths needed to reload the current configuration and lane states during cleanup.
 pub struct Cleaner<'a> {
     state_dir: &'a Path,
-    owner_home: &'a Path,
+    owner_homes: Vec<PathBuf>,
 }
 
 impl<'a> Cleaner<'a> {
     pub fn new(state_dir: &'a Path, owner_home: &'a Path) -> Self {
         Self {
             state_dir,
-            owner_home,
+            owner_homes: vec![owner_home.to_path_buf()],
+        }
+    }
+
+    pub fn with_homes(state_dir: &'a Path, owner_homes: Vec<PathBuf>) -> Self {
+        Self {
+            state_dir,
+            owner_homes,
         }
     }
 
@@ -310,7 +317,7 @@ impl<'a> Cleaner<'a> {
 
     fn validate_plan(&self, plan: &Plan) -> Result<(), String> {
         plan.policy
-            .validate(self.owner_home)
+            .validate_homes(&self.owner_homes)
             .map_err(|error| error.to_string())?;
         if plan.total_expected_bytes
             != plan.items.iter().fold(0u64, |total, item| {
@@ -352,32 +359,34 @@ struct Snapshot<'a> {
     config: Config,
     states: LaneStates,
     protection: Protection,
-    owner_home: &'a Path,
-    owner_home_id: Option<FileId>,
+    owner_homes: &'a [PathBuf],
+    owner_home_ids: Vec<FileId>,
 }
 
 impl<'a> Snapshot<'a> {
-    fn load(cleaner: &Cleaner<'a>, protection: &Protection) -> Result<Self, String> {
+    fn load(cleaner: &'a Cleaner<'a>, protection: &Protection) -> Result<Self, String> {
         let state_dir: PathBuf = cleaner.state_dir.components().collect();
         open_absolute(&state_dir, OFlags::PATH)
             .map_err(|error| format!("could not open cleanup state: {error}"))?;
         let config = Config::load(&state_dir).map_err(|error| error.to_string())?;
-        CleanConfig::for_ledger(&config.ledger, cleaner.owner_home)
+        CleanConfig::for_ledger_homes(&config.ledger, &cleaner.owner_homes)
             .map_err(|error| error.to_string())?;
         let states = LaneStates::load(&state_dir)
             .map_err(|error| format!("could not read current lane states: {error}"))?;
         let mut protection = protection.clone();
         protection.refresh(&config.protected_paths, &config.protected_names);
         protection.refresh(std::slice::from_ref(&state_dir), &[]);
-        let owner_home_id = fs::metadata(cleaner.owner_home)
-            .ok()
-            .map(|stat| (stat.dev(), stat.ino()));
+        let owner_home_ids: Vec<_> = cleaner
+            .owner_homes
+            .iter()
+            .filter_map(|home| fs::metadata(home).ok().map(|stat| (stat.dev(), stat.ino())))
+            .collect();
         Ok(Self {
             config,
             states,
             protection,
-            owner_home: cleaner.owner_home,
-            owner_home_id,
+            owner_homes: &cleaner.owner_homes,
+            owner_home_ids,
         })
     }
 
@@ -412,7 +421,10 @@ impl<'a> Snapshot<'a> {
             .collect();
         let mut protection = self.protection.clone();
         protection.refresh(&roots, &[]);
-        if contains_home(&path, self.owner_home)
+        if self
+            .owner_homes
+            .iter()
+            .any(|home| contains_home(&path, home))
             || protection.check(&path).is_some()
             || protection.has_descendant(&path)
         {
@@ -424,7 +436,7 @@ impl<'a> Snapshot<'a> {
             .max(approved.min_age_days);
         Ok(Rules {
             protection,
-            owner_home_id: self.owner_home_id,
+            owner_home_ids: self.owner_home_ids.clone(),
             min_days,
             now: Timestamp::now(),
         })
@@ -433,7 +445,7 @@ impl<'a> Snapshot<'a> {
 
 struct Rules {
     protection: Protection,
-    owner_home_id: Option<FileId>,
+    owner_home_ids: Vec<FileId>,
     min_days: u32,
     now: Timestamp,
 }
@@ -442,7 +454,7 @@ impl Rules {
     fn check(&self, path: &Path, stat: &Stat) -> Result<(), Problem> {
         let id =
             (FileType::from_raw_mode(stat.st_mode) == FileType::Directory).then(|| identity(stat));
-        if (id.is_some() && id == self.owner_home_id)
+        if id.is_some_and(|id| self.owner_home_ids.contains(&id))
             || self.protection.entry_match(path, id).is_some()
         {
             return Err(Problem::Protected(path.to_owned()));
@@ -476,7 +488,7 @@ impl OpenItem {
         let error = |error| Problem::Filesystem(path.clone(), error);
         let parent = open_absolute(&item.parent, OFlags::PATH).map_err(error)?;
         let parent_id = identity(&fstat(&parent).map_err(error)?);
-        if Some(parent_id) == rules.owner_home_id {
+        if rules.owner_home_ids.contains(&parent_id) {
             return Err(Problem::Protected(item.parent.clone()));
         }
         if expected_parent.is_some_and(|id| id != parent_id) {

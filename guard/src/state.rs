@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, BufReader};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use oxidepm_core::fsutil::write_atomic;
@@ -12,6 +12,7 @@ use crate::floors::Snapshot;
 use crate::holds::{AppHold, HoldRule, Holds};
 
 const STATE_FILE: &str = "state.json";
+const MAX_STATE_BYTES: u64 = 1024 * 1024;
 const SCHEMA_VERSION: u64 = 2;
 const DISK_NOTE_INTERVAL: SignedDuration = SignedDuration::from_secs(30);
 
@@ -52,33 +53,51 @@ impl State {
 
     fn load(state_dir: &Path) -> io::Result<Option<Self>> {
         let path = state_dir.join(STATE_FILE);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "state must be a regular file with owner-only permissions",
-                    ));
-                }
-                let state: Self = serde_json::from_reader(BufReader::new(File::open(&path)?))?;
-                match state.schema_version {
-                    1 if state.snapshot.is_none() => Ok(Some(state)),
-                    SCHEMA_VERSION if state.snapshot.is_some() => Ok(Some(state)),
-                    SCHEMA_VERSION => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "state is missing its resource snapshot",
-                    )),
-                    _ => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "unsupported state schema version {} (expected {SCHEMA_VERSION})",
-                            state.schema_version
-                        ),
-                    )),
-                }
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "state must be a regular file with owner-only permissions",
+                ));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "state must be a regular file with owner-only permissions",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "state file is too large",
+            ));
+        }
+        let state: Self = serde_json::from_slice(&bytes)?;
+        match state.schema_version {
+            1 if state.snapshot.is_none() => Ok(Some(state)),
+            SCHEMA_VERSION if state.snapshot.is_some() => Ok(Some(state)),
+            SCHEMA_VERSION => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "state is missing its resource snapshot",
+            )),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported state schema version {} (expected {SCHEMA_VERSION})",
+                    state.schema_version
+                ),
+            )),
         }
     }
 
@@ -233,6 +252,8 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -333,5 +354,25 @@ mod tests {
 
         let error = State::open(dir.path()).unwrap_err();
         assert!(error.to_string().contains("owner-only permissions"));
+    }
+
+    #[test]
+    fn refuses_symlink_and_oversized_state_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        write_atomic(&target, b"{\"schema_version\":1}\n", true).unwrap();
+        let path = dir.path().join(STATE_FILE);
+        symlink(&target, &path).unwrap();
+        let err = State::open(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        fs::remove_file(&path).unwrap();
+        let huge = vec![b' '; 1024 * 1024 + 64];
+        write_atomic(&path, &huge, true).unwrap();
+        let err = State::open(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("too large"), "{err}");
     }
 }

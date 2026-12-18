@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use oxidepm_adapter_proto::messages::ActorView;
@@ -14,6 +14,7 @@ use crate::config::UsageConfig;
 use crate::holds::HoldRule;
 
 const FILE_NAME: &str = "usage.json";
+const MAX_STATE_BYTES: u64 = 1024 * 1024;
 const EVENT_LIMIT: usize = 64;
 
 /// A percentage with one decimal place, stored in tenths for exact comparisons.
@@ -174,18 +175,37 @@ struct WriterLease {
 impl UsageTracker {
     pub fn read(dir: &Path) -> io::Result<Self> {
         let path = dir.join(FILE_NAME);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&path)
+        {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "usage state must be a regular file with owner-only permissions",
+                ));
+            }
             Err(error) => return Err(error),
         };
+        let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "usage state must be a regular file with owner-only permissions",
             ));
         }
-        let tracker: Self = serde_json::from_slice(&fs::read(path)?)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "usage state file is too large",
+            ));
+        }
+        let tracker: Self = serde_json::from_slice(&bytes)?;
         if tracker.events.len() > EVENT_LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -391,6 +411,7 @@ impl Meter {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     use oxidepm_time::{Date, SignedDuration};
@@ -579,5 +600,25 @@ mod tests {
             status.events.last().unwrap().at,
             start + SignedDuration::from_secs(19)
         );
+    }
+
+    #[test]
+    fn refuses_symlink_and_oversized_usage_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        write_atomic(&target, b"{\"meters\":{},\"events\":[]}\n", true).unwrap();
+        let path = dir.path().join(FILE_NAME);
+        symlink(&target, &path).unwrap();
+        let err = UsageTracker::read(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        fs::remove_file(&path).unwrap();
+        let huge = vec![b' '; 1024 * 1024 + 64];
+        write_atomic(&path, &huge, true).unwrap();
+        let err = UsageTracker::read(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("too large"), "{err}");
     }
 }

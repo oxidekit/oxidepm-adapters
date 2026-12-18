@@ -630,13 +630,8 @@ impl LedgerConfig {
 
     fn validate(&self, mounts: &BTreeMap<String, PathBuf>) -> Result<(), ConfigError> {
         if let Some(policy) = &self.clean {
-            let home = std::env::home_dir().ok_or_else(|| {
-                ConfigError::new(
-                    "E_GUARD_CONFIG_CLEAN",
-                    "could not identify the owner's home directory",
-                )
-            })?;
-            policy.validate(&home)?;
+            let homes = owner_home_dirs(None)?;
+            policy.validate_homes(&homes)?;
         }
         let fail = |detail: String| Err(ConfigError::new("E_GUARD_CONFIG_LEDGER", detail));
         for (name, value) in [
@@ -1052,5 +1047,112 @@ mod tests {
             &format!("[ledger.lanes.a]\nroots = [{}]", many.join(",")),
             "E_GUARD_CONFIG_LEDGER",
         );
+    }
+
+    #[test]
+    fn owner_home_dirs_collects_passwd_env_and_oxidepm_homes() {
+        let passwd = Some(PathBuf::from("/home/team/alice"));
+        let env_home = Some(PathBuf::from("/mnt/work/users/alice"));
+        let oxidepm_home = PathBuf::from("/var/lib/oxidepm");
+        let homes = owner_home_dirs_from(
+            passwd.clone(),
+            env_home.clone(),
+            Some(&oxidepm_home),
+            Some(oxidepm_home.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            homes,
+            vec![
+                PathBuf::from("/home/team/alice"),
+                PathBuf::from("/mnt/work/users/alice"),
+                PathBuf::from("/var/lib/oxidepm"),
+            ]
+        );
+        let fallback = owner_home_dirs_from(None, env_home, None, None).unwrap();
+        assert_eq!(fallback, vec![PathBuf::from("/mnt/work/users/alice")]);
+        assert!(owner_home_dirs_from(None, None, None, None).is_err());
+    }
+}
+
+/// Resolve the real user home directory from the account database with fallback to `$HOME`,
+/// plus any configured OxidePM home, so cleanup guards protect both even when they differ.
+pub fn owner_home_dirs(extra: Option<&Path>) -> Result<Vec<PathBuf>, ConfigError> {
+    owner_home_dirs_from(
+        passwd_home(),
+        std::env::home_dir(),
+        extra,
+        std::env::var_os("OXIDEPM_HOME").map(PathBuf::from),
+    )
+}
+
+fn owner_home_dirs_from(
+    passwd: Option<PathBuf>,
+    env_home: Option<PathBuf>,
+    extra: Option<&Path>,
+    oxidepm_env: Option<PathBuf>,
+) -> Result<Vec<PathBuf>, ConfigError> {
+    let mut homes = Vec::new();
+    for candidate in [
+        passwd,
+        env_home,
+        extra.map(Path::to_path_buf),
+        oxidepm_env,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if valid_path(&candidate) && candidate.parent().is_some() && !homes.contains(&candidate) {
+            homes.push(candidate);
+        }
+    }
+    if homes.is_empty() {
+        return Err(ConfigError::new(
+            "E_GUARD_CONFIG_CLEAN",
+            "could not identify the owner's home directory",
+        ));
+    }
+    Ok(homes)
+}
+
+fn passwd_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: `geteuid`, `sysconf`, and `getpwuid_r` are POSIX thread-safe calls operating on our owned buffer.
+    unsafe {
+        let uid = libc::geteuid();
+        let mut size = match libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) {
+            n if n > 0 => n as usize,
+            _ => 16 * 1024,
+        };
+        loop {
+            let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+            let mut buf = vec![0u8; size];
+            let mut result = std::ptr::null_mut();
+            let rc = libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            );
+            if rc == libc::ERANGE && size < 1024 * 1024 {
+                size *= 2;
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                return None;
+            }
+            let dir = pwd.assume_init().pw_dir;
+            if dir.is_null() {
+                return None;
+            }
+            let bytes = CStr::from_ptr(dir).to_bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            return Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+        }
     }
 }

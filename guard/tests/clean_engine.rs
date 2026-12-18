@@ -715,3 +715,120 @@ fn cleanup_refuses_a_bind_mount_of_protected_content() {
     assert_eq!(fs::read(target.join("record")).unwrap(), b"keep");
     assert_eq!(fs::read(root.join("nested/build")).unwrap(), b"build data");
 }
+
+#[test]
+fn protects_both_user_home_and_oxidepm_home_when_they_differ() {
+    let temp = tempfile::tempdir().unwrap();
+    let user_home = temp.path().join("users/team/alice");
+    let oxidepm_home = temp.path().join("var/lib/oxidepm");
+    let state_dir = temp.path().join("var/lib/oxidepm/adapters/state/guard");
+    let build_parent = temp.path().join("srv/build/lanes");
+    for dir in [&user_home, &oxidepm_home, &state_dir, &build_parent] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let homes = vec![user_home.clone(), oxidepm_home.clone()];
+
+    // CleanConfig rejects both user_home (3+ components) and oxidepm_home as allowed_parents.
+    for forbidden in [&user_home, &oxidepm_home] {
+        let ledger = LedgerConfig {
+            clean: Some(CleanConfig {
+                allowed_parents: [forbidden.clone()].into(),
+                min_age_days: 0,
+                ..CleanConfig::default()
+            }),
+            ..LedgerConfig::default()
+        };
+        let err = CleanConfig::for_ledger_homes(&ledger, &homes).unwrap_err();
+        assert!(err.to_string().starts_with("E_GUARD_CONFIG_CLEAN"), "{err}");
+    }
+
+    // Plan::build_with_homes skips a lane root containing user_home and a lane root containing oxidepm_home.
+    let now = Timestamp::now();
+    let user_parent = user_home.parent().unwrap().to_path_buf();
+    let ox_parent = oxidepm_home.parent().unwrap().to_path_buf();
+    let mut report = Report::default();
+    let mut states = LaneStates::default();
+    for (name, root) in [
+        ("user_lane", user_home.clone()),
+        ("ox_lane", oxidepm_home.clone()),
+        ("ok_lane", build_parent.join("ok_lane")),
+    ] {
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        report.lanes.insert(name.to_owned(), scan(&root));
+        states.lanes.insert(
+            name.to_owned(),
+            LaneRecord {
+                state: LaneState::Merged,
+                updated_at: now,
+            },
+        );
+    }
+    let policy = CleanConfig {
+        allowed_parents: [user_parent.clone(), ox_parent.clone(), build_parent.clone()].into(),
+        min_age_days: 0,
+        ..CleanConfig::default()
+    };
+    let ledger = LedgerConfig {
+        clean: Some(policy.clone()),
+        ..LedgerConfig::default()
+    };
+    let plan = Plan::build_with_homes(
+        &report,
+        &states,
+        &ledger,
+        &Protection::default(),
+        &homes,
+        now,
+    )
+    .unwrap();
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(plan.items[0].lane, "ok_lane");
+    assert!(plan
+        .skipped
+        .iter()
+        .any(|s| s.lane == "user_lane" && s.reason == "protected"));
+    assert!(plan
+        .skipped
+        .iter()
+        .any(|s| s.lane == "ox_lane" && s.reason == "protected"));
+
+    // Cleaner::with_homes refuses a prebuilt plan targeting user_home even if built against oxidepm_home alone.
+    let ox_only_plan = Plan::build(
+        &report,
+        &states,
+        &ledger,
+        &Protection::default(),
+        &oxidepm_home,
+        now,
+    )
+    .unwrap();
+    assert!(ox_only_plan.items.iter().any(|i| i.lane == "user_lane"));
+    fs::write(
+        state_dir.join("config.toml"),
+        format!(
+            "[ledger.clean]\nallowed_parents = [{}, {}, {}]\nmin_age_days = 0\n\
+             [ledger.lanes.user_lane]\nroots = [{}]\n\
+             [ledger.lanes.ox_lane]\nroots = [{}]\n\
+             [ledger.lanes.ok_lane]\nroots = [{}]\n",
+            serde_json::to_string(&user_parent).unwrap(),
+            serde_json::to_string(&ox_parent).unwrap(),
+            serde_json::to_string(&build_parent).unwrap(),
+            serde_json::to_string(&user_home).unwrap(),
+            serde_json::to_string(&oxidepm_home).unwrap(),
+            serde_json::to_string(&build_parent.join("ok_lane")).unwrap(),
+        ),
+    )
+    .unwrap();
+    states.save(&state_dir).unwrap();
+    let report = Cleaner::with_homes(&state_dir, homes).execute(
+        &ox_only_plan,
+        &Protection::default(),
+        &(),
+    );
+    assert!(
+        report.refused.as_deref().is_some_and(|r| r.contains("protected")),
+        "{report:?}"
+    );
+    assert!(user_home.join("file").exists());
+}
