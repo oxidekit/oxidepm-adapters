@@ -31,6 +31,6 @@
     "fs": {"read": [], "write": []},
     "spawn": {"mode": "none"},
     "memory_mb": 64,
-    "requires_enforcement": []
+    "requires_enforcement": ["network", "fs_read", "fs_write", "spawn"]
   }
 }

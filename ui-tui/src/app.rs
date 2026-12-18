@@ -101,14 +101,25 @@ impl Default for App {
     }
 }
 
-/// Text that came from the daemon or from an app, made safe for the terminal: a control
-/// character (an escape sequence in a log line, say) is replaced, so what an app prints can never
-/// move the cursor or change the screen.
+/// Text that came from the daemon or from an app, made safe for the terminal: control
+/// characters, bidirectional overrides/isolates, and Unicode line/paragraph separators are
+/// replaced so what an app prints can never move the cursor or spoof what is on screen.
 pub fn clean(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\t' => ' ',
-            c if c.is_control() => '\u{FFFD}',
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200e}'..='\u{200f}'
+                        | '\u{2028}'..='\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                ) =>
+            {
+                '\u{FFFD}'
+            }
             c => c,
         })
         .collect()
@@ -675,6 +686,18 @@ mod tests {
             panic!("{:?}", app.note)
         };
         assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
+
+    #[test]
+    fn clean_replaces_bidi_controls_and_unicode_line_separators() {
+        for ch in [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202b}',
+            '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let input = format!("a{ch}b");
+            assert_eq!(clean(&input), "a\u{FFFD}b", "U+{:04X}", ch as u32);
+        }
+        assert_eq!(clean("plain\ttext caf\u{e9}"), "plain text caf\u{e9}");
     }
 
     #[tokio::test]
