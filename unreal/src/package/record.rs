@@ -535,4 +535,51 @@ mod tests {
         assert_eq!(paths[1], root.path().join("20270101-000000-01234567"));
         assert!(paths.iter().all(|path| path.is_dir()));
     }
+
+    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, nanos).unwrap()
+    }
+
+    fn millis(time: DateTime<Utc>) -> i64 {
+        time.timestamp_millis()
+    }
+
+    #[test]
+    fn archive_names_and_millis_are_pinned_for_fixed_instants() {
+        const BASE: i64 = 1_796_906_096; // 2026-12-10T12:34:56Z
+        let root = tempfile::tempdir().unwrap();
+        for (nanos, want_ms) in [
+            (0, 1_796_906_096_000),
+            (120_000_000, 1_796_906_096_120),
+            (123_400_000, 1_796_906_096_123),
+            (123_456_780, 1_796_906_096_123),
+            (123_456_789, 1_796_906_096_123),
+        ] {
+            let instant = at(BASE, nanos);
+            let path =
+                choose_archive(root.path(), root.path(), instant, "0123456789", "-low", true)
+                    .unwrap();
+            assert_eq!(
+                path,
+                root.path().join("20261210-123456-01234567-low"),
+                "nanos={nanos}"
+            );
+            assert_eq!(millis(instant), want_ms, "nanos={nanos}");
+        }
+
+        let epoch =
+            choose_archive(root.path(), root.path(), at(0, 0), "01234567", "", true).unwrap();
+        assert_eq!(epoch, root.path().join("19700101-000000-01234567"));
+
+        let late = choose_archive(
+            root.path(),
+            root.path(),
+            at(4_102_444_799, 500_000_000),
+            "01234567",
+            "",
+            true,
+        )
+        .unwrap();
+        assert_eq!(late, root.path().join("20991231-235959-01234567"));
+    }
 }
