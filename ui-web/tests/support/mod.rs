@@ -289,7 +289,7 @@ impl Env {
     }
 
     /// Import by the pinned hash (the name is reserved, and no key signs this build) and enable.
-    /// An admin grant needs a terminal; the test says it has one in the request itself.
+    /// An admin grant needs a real interactive terminal, so the test enables it inside a PTY.
     pub fn install(&mut self, port: u16, admin: bool) {
         let pkg = package(port, admin);
         self.fingerprint = pkg.fingerprint.clone();
@@ -315,8 +315,15 @@ impl Env {
 
     fn enable(&self, admin: bool) {
         if admin {
-            let answer = self.rpc(json!({ "type": "adapter", "op": "enable", "name": ADAPTER, "accept": self.fingerprint, "interactive": true }));
-            assert_ne!(answer["type"], "error", "enable failed: {answer}");
+            let enabled =
+                self.cli_in_pty(&["adapter", "enable", ADAPTER, "--accept", &self.fingerprint]);
+            assert_eq!(
+                enabled.code,
+                0,
+                "enable failed:\n{}\n{}",
+                enabled.all(),
+                self.daemon_stderr()
+            );
         } else {
             let enabled = self.cli(&["adapter", "enable", ADAPTER, "--accept", &self.fingerprint]);
             assert_eq!(
@@ -326,6 +333,64 @@ impl Env {
                 enabled.all(),
                 self.daemon_stderr()
             );
+        }
+    }
+
+    fn cli_in_pty(&self, args: &[&str]) -> Run {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+
+        let mut master_fd: nix::libc::c_int = -1;
+        let mut slave_fd: nix::libc::c_int = -1;
+        assert_eq!(
+            unsafe {
+                nix::libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "openpty: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        let slave_in = slave.try_clone().unwrap();
+        let slave_out = slave.try_clone().unwrap();
+        let slave_err = slave.try_clone().unwrap();
+
+        let mut cmd = Command::new(&core_bins().cli);
+        cmd.args(args)
+            .current_dir(self.project())
+            .env("OXIDEPM_HOME", &self.home)
+            .env("HOME", self.dir.path())
+            .env_remove("OXIDEPM_ACTOR")
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err));
+        unsafe {
+            cmd.pre_exec(|| {
+                if nix::libc::setsid() == -1
+                    || nix::libc::ioctl(nix::libc::STDIN_FILENO, nix::libc::TIOCSCTTY, 0) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("run oxidepm in pty");
+        drop(cmd);
+        drop(slave);
+        let status = child.wait().expect("wait oxidepm in pty");
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut master, &mut buf);
+        Run {
+            code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&buf).into_owned(),
+            stderr: String::new(),
         }
     }
 
