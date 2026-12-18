@@ -28,6 +28,7 @@ impl Runner for Commands {
         if program == "git" {
             command.env("GIT_TERMINAL_PROMPT", "0");
         } else if program == "npm" {
+            command.env_remove("SSH_AUTH_SOCK");
             command.env("npm_config_cache", dir.join(".git/oxidepm-npm-cache"));
             #[cfg(target_os = "linux")]
             limit_npm_stack(&mut command)
@@ -422,6 +423,16 @@ pub mod tests {
                     "refs/heads/feat"
                 ],
             ]
+        );
+    }
+
+    #[test]
+    fn manifest_declares_ssh_auth_sock_connect_env_socket() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../manifest.json")).expect("valid manifest JSON");
+        assert_eq!(
+            manifest["permissions"]["connect_env_socket"],
+            serde_json::json!(["SSH_AUTH_SOCK"])
         );
     }
 }

@@ -35,7 +35,13 @@ impl<'a> RepoUrl<'a> {
                 return Err(invalid());
             }
             let url = Url::parse(input).map_err(|_| invalid())?;
-            if url.query().is_some() || url.fragment().is_some() {
+            let authority = rest.split('/').next().unwrap_or_default();
+            if url.query().is_some()
+                || url.fragment().is_some()
+                || url.password().is_some()
+                || (url.scheme() == "https"
+                    && (!url.username().is_empty() || authority.contains('@')))
+            {
                 return Err(invalid());
             }
             let hostname = url.host_str().ok_or_else(invalid)?;
@@ -115,5 +121,20 @@ mod tests {
         ] {
             assert!(RepoUrl::parse(url).is_ok(), "{url}");
         }
+    }
+
+    #[test]
+    fn url_validation_rejects_embedded_credentials() {
+        for url in [
+            "https://user:pass@host/org/repo",
+            "https://user@host/org/repo",
+            "https://:pass@host/org/repo",
+            "https://@host/org/repo",
+            "ssh://user:pass@host/org/repo",
+            "ssh://:pass@host/org/repo",
+        ] {
+            assert!(RepoUrl::parse(url).is_err(), "{url:?}");
+        }
+        assert!(RepoUrl::parse("ssh://git@host/org/repo").is_ok());
     }
 }

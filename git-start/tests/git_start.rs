@@ -371,7 +371,9 @@ fn git_start_adapter_cannot_call_start_directly() {
     let mut probe = Adapter::new(env!("CARGO_MANIFEST_DIR"), fixture.to_str().unwrap());
     set_manifest(&mut probe, |manifest| {
         assert_eq!(manifest["permissions"]["host"]["level"], "read");
-        manifest["permissions"]["env_pass"] = json!(["FIXTURE_SCRIPT", "FIXTURE_REPORT"]);
+        let env_pass = manifest["permissions"]["env_pass"].as_array_mut().unwrap();
+        env_pass.push(json!("FIXTURE_SCRIPT"));
+        env_pass.push(json!("FIXTURE_REPORT"));
     });
     env.install(&probe);
     let run = env.cli(&["git-start", URL]);
@@ -393,4 +395,78 @@ fn git_start_adapter_cannot_call_start_directly() {
         "{answer}"
     );
     assert!(env.app("forbidden").is_none());
+}
+
+#[test]
+fn npm_does_not_receive_ssh_auth_sock() {
+    use std::os::unix::net::UnixListener;
+
+    let tools = tempfile::tempdir().unwrap();
+    let sock_path = tools.path().join("agent.sock");
+    let _listener = UnixListener::bind(&sock_path).unwrap();
+
+    let bin = tools.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let fake_npm = bin.join("npm");
+    fs::write(
+        &fake_npm,
+        "#!/bin/sh\nprintf '%s' \"${SSH_AUTH_SOCK:-unset}\" > seen-ssh-sock.txt\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fixture = tempfile::tempdir().unwrap();
+    let src = fixture.path().join("work");
+    fs::create_dir(&src).unwrap();
+    git(&src, &["init", "--quiet", "--initial-branch=main"]);
+    fs::write(
+        src.join("package.json"),
+        r#"{"name":"fixture","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    git(&src, &["add", "--", "."]);
+    let out = Command::new("git")
+        .current_dir(&src)
+        .args(["commit", "--quiet", "-m", "Seed"])
+        .env("GIT_AUTHOR_NAME", "OxidePM Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "OxidePM Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bare = fixture.path().join("source.git");
+    git(
+        &src,
+        &["clone", "--quiet", "--bare", ".", bare.to_str().unwrap()],
+    );
+    let config = fixture.path().join("gitconfig");
+    fs::write(
+        &config,
+        format!("[url \"file://{}\"]\n\tinsteadOf = {URL}\n", bare.display()),
+    )
+    .unwrap();
+    let path = format!("{}:/usr/local/bin:/usr/bin:/bin", bin.display());
+    let mut env = Env::bare(&[
+        ("GIT_CONFIG_GLOBAL", config.to_str().unwrap()),
+        ("PATH", &path),
+        ("SSH_AUTH_SOCK", sock_path.to_str().unwrap()),
+    ]);
+    let mut test_adapter = Adapter::new(
+        env!("CARGO_MANIFEST_DIR"),
+        env!("CARGO_BIN_EXE_oxidepm-git-start"),
+    );
+    set_manifest(&mut test_adapter, |manifest| {
+        let env_pass = manifest["permissions"]["env_pass"].as_array_mut().unwrap();
+        env_pass.push(json!("GIT_CONFIG_GLOBAL"));
+        env_pass.push(json!("PATH"));
+    });
+    env.install(&test_adapter);
+
+    let run = env.cli(&["--json", "git-start", URL, "--no-start", "--install"]);
+    assert_eq!(run.code, 0, "{}", run.all());
+    let done: Value = serde_json::from_str(&run.stdout).unwrap();
+    let clone_dir = Path::new(done["result"]["clone_dir"].as_str().unwrap());
+    let seen = fs::read_to_string(clone_dir.join("seen-ssh-sock.txt")).unwrap();
+    assert_eq!(seen, "unset", "npm should not inherit SSH_AUTH_SOCK");
 }

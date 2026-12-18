@@ -27,6 +27,7 @@
     "host": {"level": "read", "scope": "all"},
     "events": [],
     "env_pass": ["SSH_AUTH_SOCK", "HOME"],
+    "connect_env_socket": ["SSH_AUTH_SOCK"],
     "network": {"mode": "outbound", "hosts": []},
     "fs": {"read": ["any"], "write": ["$STATE"]},
     "spawn": {"mode": "any"},
