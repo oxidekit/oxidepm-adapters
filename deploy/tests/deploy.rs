@@ -25,7 +25,7 @@ fn shim_env() -> (Env, tempfile::TempDir) {
         format!(
             r#"#!/bin/sh
 printf '%s\n' "$@" >> '{}'
-case "$7" in
+case "${{10}}" in
     *"git rev-parse --abbrev-ref HEAD") printf '%s\n' main ;;
     *"git pull origin -- 'main'") printf '%s\n' updated ;;
     "'oxidepm' restart 'all'") printf '%s\n' 'restart refused' >&2; exit 1 ;;
@@ -83,6 +83,9 @@ fn shipped_deploy_manifest_runs_a_dry_run_through_the_daemon() {
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=10",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-a",
                 "--",
                 "deploy-test.invalid",
                 command
@@ -133,6 +136,9 @@ fn deploy_dry_run_prints_exact_argv_and_spawns_nothing() {
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=10",
+                    "-o",
+                    "StrictHostKeyChecking=yes",
+                    "-a",
                     "--",
                     "myhost",
                     r#"cd '/srv/a'"'"'b' && git pull origin -- 'main'"#
@@ -142,6 +148,9 @@ fn deploy_dry_run_prints_exact_argv_and_spawns_nothing() {
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=10",
+                    "-o",
+                    "StrictHostKeyChecking=yes",
+                    "-a",
                     "--",
                     "myhost",
                     "'oxidepm' restart 'all'"
@@ -214,7 +223,7 @@ fn diff_quotes_cwd_and_returns_steps_with_fake_ssh_shim() {
     let captured = fs::read_to_string(calls_file(&env)).unwrap();
     let calls: Vec<_> = captured.lines().collect();
     assert_eq!(steps.len(), 3);
-    assert_eq!(calls.len(), 21);
+    assert_eq!(calls.len(), 30);
     for (i, (command, stdout)) in [
         (
             r#"cd '/srv/a'"'"'b' && git log --oneline --no-decorate -n 5"#,
@@ -234,11 +243,14 @@ fn diff_quotes_cwd_and_returns_steps_with_fake_ssh_shim() {
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=10",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-a",
             "--",
             "myhost",
             command,
         ];
-        assert_eq!(&calls[i * 7..(i + 1) * 7], &expected);
+        assert_eq!(&calls[i * 10..(i + 1) * 10], &expected);
         assert_eq!(steps[i]["argv"], json!(expected));
         assert_eq!(steps[i]["command"], command);
         assert_eq!(steps[i]["stdout"], stdout);

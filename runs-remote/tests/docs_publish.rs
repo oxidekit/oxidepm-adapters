@@ -681,3 +681,78 @@ fn a_linked_remote_parent_refuses_to_transfer() {
         "old site"
     );
 }
+
+#[test]
+fn rejects_root_remote_base_and_shallow_remote_dir() {
+    for (remote_base, remote_dir) in [("/", "/site"), ("/", "/docs/site")] {
+        let rig = Rig::new();
+        rig.edit_spec(|text| {
+            text.replace("remote_base = \"/docs\"", &format!("remote_base = \"{remote_base}\""))
+                .replace("remote_dir = \"/docs/site\"", &format!("remote_dir = \"{remote_dir}\""))
+        });
+        let (reply, _) = rig.run(&[]);
+        assert_eq!(reply.exit_code, 1, "{remote_base} {remote_dir}: {reply:?}");
+        assert!(
+            reply.result.unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("at least two levels below /")
+        );
+    }
+}
+
+#[test]
+fn allows_summary_paths_under_symlinked_state_ancestor() {
+    let mut rig = Rig::new();
+    let real_state = rig._root.path().join("real-state");
+    let linked_state = rig._root.path().join("linked-state");
+    let runs_summaries = real_state.join("runs/runs/summaries");
+    fs::create_dir_all(real_state.join("runs-remote")).unwrap();
+    fs::create_dir_all(&runs_summaries).unwrap();
+    symlink(&real_state, &linked_state).unwrap();
+    rig.state = linked_state.join("runs-remote");
+
+    fs::copy(rig.cwd.join(LINT), runs_summaries.join(LINT)).unwrap();
+    fs::copy(rig.cwd.join(BUILD), runs_summaries.join(BUILD)).unwrap();
+    fs::remove_file(rig.cwd.join(LINT)).unwrap();
+    fs::remove_file(rig.cwd.join(BUILD)).unwrap();
+    rig.edit_spec(|text| {
+        text.replace(
+            &format!("lint_summary = \"{LINT}\""),
+            &format!("lint_summary = \"runs/summaries/{LINT}\""),
+        )
+        .replace(
+            &format!("build_summary = \"{BUILD}\""),
+            &format!(
+                "build_summary = \"{}\"",
+                linked_state
+                    .join("runs/runs/summaries")
+                    .join(BUILD)
+                    .display()
+            ),
+        )
+    });
+    let (reply, _) = rig.run(&[]);
+    assert_eq!(reply.exit_code, 0, "{reply:?}");
+
+    // A symbolic link inside the summaries directory itself is still rejected,
+    // both when pointing to another file inside the directory and when escaping it.
+    fs::remove_file(runs_summaries.join(LINT)).unwrap();
+    symlink(runs_summaries.join(BUILD), runs_summaries.join(LINT)).unwrap();
+    let (reply, _) = rig.run(&[]);
+    assert_eq!(reply.exit_code, 1, "{reply:?}");
+    let err = reply.result.unwrap()["error"].as_str().unwrap().to_owned();
+    assert!(err.contains("symbolic links are not allowed"), "{err}");
+
+    fs::remove_file(runs_summaries.join(LINT)).unwrap();
+    let outside = rig._root.path().join("outside-lint.json");
+    fs::copy(runs_summaries.join(BUILD), &outside).unwrap();
+    symlink(&outside, runs_summaries.join(LINT)).unwrap();
+    let (reply, _) = rig.run(&[]);
+    assert_eq!(reply.exit_code, 1, "{reply:?}");
+    let err = reply.result.unwrap()["error"].as_str().unwrap().to_owned();
+    assert!(
+        err.contains("outside the base directory") || err.contains("symbolic links are not allowed"),
+        "{err}"
+    );
+}

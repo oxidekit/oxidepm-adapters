@@ -65,6 +65,12 @@ impl Spec {
             return Err(problem("name", "expected a campaign name"));
         }
         spec.rsync_host()?;
+        if spec.remote_base == "/" || Path::new(&spec.remote_dir).components().count() < 3 {
+            return Err(problem(
+                "remote_dir",
+                "must be a subdirectory of remote_base at least two levels below /",
+            ));
+        }
         for suffix in ["", ".next", ".prev", ".bad"] {
             let path = format!("{}{suffix}", spec.remote_dir);
             if path == spec.remote_base {
@@ -205,6 +211,11 @@ fn summary_path(cwd: &Path, state: &Path, path: &str) -> io::Result<PathBuf> {
         if candidate.is_absolute() && candidate.starts_with(base) {
             return local_path(base, path);
         }
+        if let Ok(real_base) = fs::canonicalize(base) {
+            if candidate.is_absolute() && candidate.starts_with(&real_base) {
+                return local_path(&real_base, path);
+            }
+        }
     }
     let local = local_path(cwd, path)?;
     if local.exists() || !Path::new(path).starts_with("runs/summaries") {
@@ -225,12 +236,23 @@ fn summary_path(cwd: &Path, state: &Path, path: &str) -> io::Result<PathBuf> {
 
 pub(super) fn local_path(base: &Path, path: &str) -> io::Result<PathBuf> {
     let path = confine(base, path).map_err(io::Error::other)?;
-    match fs::canonicalize(&path) {
-        Ok(resolved) if resolved != path => Err(io::Error::other("symbolic links are not allowed")),
-        Ok(_) => Ok(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path),
-        Err(error) => Err(error),
+    let normalized_base = confine(base, ".").map_err(io::Error::other)?;
+    let relative = path
+        .strip_prefix(&normalized_base)
+        .map_err(|_| io::Error::other("path is outside the base directory"))?;
+    let mut prefix = fs::canonicalize(base)?;
+    for part in relative.components() {
+        prefix.push(part);
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(io::Error::other("symbolic links are not allowed"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
     }
+    Ok(path)
 }
 
 pub(super) fn open_regular(path: &Path) -> io::Result<File> {

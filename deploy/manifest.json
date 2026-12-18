@@ -14,9 +14,9 @@
       {
         "name": "deploy",
         "summary": "Deploy to a remote server via SSH (pull, optional post command, restart).",
-        "tier": "caution",
+        "tier": "dangerous",
         "mode": "relayed",
-        "writes": false,
+        "writes": true,
         "dry_run": true,
         "max_runtime_secs": 300,
         "args_summary": "<HOST> [--cwd DIR] [--branch BRANCH] [--restart TARGET] [--post CMD] [--remote-bin PATH]"
@@ -42,6 +42,6 @@
     "fs": {"read": ["any"], "write": []},
     "spawn": {"mode": "named", "names": ["ssh"]},
     "memory_mb": 64,
-    "requires_enforcement": []
+    "requires_enforcement": ["fs_read", "fs_write"]
   }
 }

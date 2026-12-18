@@ -1,7 +1,7 @@
 use oxidepm_runtime_testkit::{Adapter, Env};
 use serde_json::{json, Value};
 
-const NOTICE: &str = "deploy and diff are replaced by `oxidepm runs-remote deploy` and `oxidepm runs-remote diff`; this alias is removed in 0.6.0";
+const NOTICE: &str = "deploy and diff are replaced by `oxidepm runs-remote deploy` and `oxidepm runs-remote diff`; this alias is removed in 0.7.0";
 
 #[test]
 fn both_aliases_report_the_notice_and_keep_their_stdout() {
@@ -39,6 +39,9 @@ fn both_aliases_report_the_notice_and_keep_their_stdout() {
                         "BatchMode=yes",
                         "-o",
                         "ConnectTimeout=10",
+                        "-o",
+                        "StrictHostKeyChecking=yes",
+                        "-a",
                         "--",
                         "alias-test.invalid",
                         command

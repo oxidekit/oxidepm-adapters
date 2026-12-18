@@ -63,10 +63,9 @@ pub async fn run_with_mode(
         Ok(())
     })?;
     let fields = json!({ "host": args.host, "dry_run": args.dry_run });
-    let make_step = if strict { Step::strict } else { Step::new };
     let (labels, mut steps): (Vec<_>, Vec<_>) = commands(&cwd_command(args.cwd), count, strict)
         .into_iter()
-        .map(|(name, label, command)| (label, make_step(name, args.host, command)))
+        .map(|(name, label, command)| (label, Step::strict(name, args.host, command)))
         .unzip();
     check_plan(&fields, &steps)?;
 
@@ -137,7 +136,7 @@ mod tests {
                 < oxidepm_adapter_proto::Limits::PROTOCOL_1.max_line
         );
         let data = result.result.unwrap();
-        assert_eq!(data["steps"][2]["argv"][6], "git diff --stat HEAD");
+        assert_eq!(data["steps"][2]["argv"][9], "git diff --stat HEAD");
         assert_eq!(data["steps"][2]["exit_code"], 0);
         assert!(data["steps"][2]["stdout"]
             .as_str()
@@ -161,5 +160,23 @@ mod tests {
             .unwrap()
             .contains("ssh unavailable"));
         assert_eq!(data["steps"][2]["stdout"], "file | 1 +\n");
+    }
+
+    #[tokio::test]
+    async fn legacy_diff_uses_strict_ssh_options() {
+        let ssh = FakeSsh::new([output(0, "abc\n"), output(0, ""), output(0, "")]);
+        let result = invoke(&ssh, call("diff", &["origin"]), &mut |_, _| {}).await;
+        assert_eq!(result.exit_code, 0);
+        for argv in ssh.calls() {
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["-o", "StrictHostKeyChecking=yes"]),
+                "missing StrictHostKeyChecking=yes: {argv:?}"
+            );
+            assert!(
+                argv.iter().any(|arg| arg == "-a"),
+                "missing -a: {argv:?}"
+            );
+        }
     }
 }

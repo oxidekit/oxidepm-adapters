@@ -94,6 +94,7 @@ pub struct Step {
 const SSH_OPTIONS: &[&str] = &["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
 
 impl Step {
+    #[cfg(test)]
     pub fn new(step: &'static str, host: &str, command: String) -> Self {
         Self::with_options(step, host, command, SSH_OPTIONS)
     }

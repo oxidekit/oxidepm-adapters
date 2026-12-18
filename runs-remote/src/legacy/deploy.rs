@@ -113,8 +113,8 @@ pub async fn run(
     let branch = args.branch;
     let dry_run = args.common.dry_run;
     let post = args.post;
-    let resolution = branch.is_none().then(|| args.resolve_branch(Step::new));
-    let mut steps = args.steps(branch.unwrap_or(CURRENT_BRANCH), Step::new);
+    let resolution = branch.is_none().then(|| args.resolve_branch(Step::strict));
+    let mut steps = args.steps(branch.unwrap_or(CURRENT_BRANCH), Step::strict);
 
     let mut fields = json!({
         "host": host,
@@ -140,7 +140,7 @@ pub async fn run(
             }
             let mut resolved_fields = fields.clone();
             resolved_fields["branch"] = json!(remote);
-            steps[0] = Step::new("git_pull", host, pull_command(&cwd, remote));
+            steps[0] = Step::strict("git_pull", host, pull_command(&cwd, remote));
             if check_plan(&resolved_fields, std::iter::once(&step).chain(&steps)).is_err() {
                 step.ok = Some(false);
                 emit(
@@ -184,8 +184,8 @@ mod tests {
         let result = invoke(&ssh, call("deploy", &["myhost"]), &mut |_, _| {}).await;
         assert_eq!(result.exit_code, 0);
         let calls = ssh.calls();
-        assert_eq!(calls[0][6], "git rev-parse --abbrev-ref HEAD");
-        assert_eq!(calls[1][6], "git pull origin -- 'main'");
+        assert_eq!(calls[0][9], "git rev-parse --abbrev-ref HEAD");
+        assert_eq!(calls[1][9], "git pull origin -- 'main'");
         let data = result.result.unwrap();
         assert_eq!(data["branch"], "main");
         assert_eq!(data["steps"][0]["step"], "resolve_branch");
@@ -264,6 +264,9 @@ mod tests {
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=10",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-a",
                 "--",
                 "myhost",
                 command
@@ -307,6 +310,24 @@ mod tests {
                 expected
             );
             assert!(stderr.contains(message), "{stderr:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_deploy_uses_strict_ssh_options() {
+        let ssh = FakeSsh::new([output(0, "main\n"), output(0, ""), output(0, "")]);
+        let result = invoke(&ssh, call("deploy", &["myhost"]), &mut |_, _| {}).await;
+        assert_eq!(result.exit_code, 0);
+        for argv in ssh.calls() {
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["-o", "StrictHostKeyChecking=yes"]),
+                "missing StrictHostKeyChecking=yes: {argv:?}"
+            );
+            assert!(
+                argv.iter().any(|arg| arg == "-a"),
+                "missing -a: {argv:?}"
+            );
         }
     }
 }
