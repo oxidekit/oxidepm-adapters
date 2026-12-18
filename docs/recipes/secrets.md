@@ -9,7 +9,7 @@ OxidePM runs on Linux (x86_64 and aarch64). Full details live in the
 `secrets` is policy, not a wall while agents run as the same user. It gives a
 person human-only approvals, an audit trail, secret delivery on standard input
 to one confined ELF command (Mode A), literal `<redacted>` output scrubbing,
-and approval-gated rotation for state-local envfiles. With OxidePM 0.6.0-rc.1 or
+and approval-gated rotation for state-local envfiles. With OxidePM 0.6.0 or
 newer it also resolves an app's `[apps.secret_env]` references when a person
 starts or restarts the app (Mode B); see
 [Spawn-time secret injection](../../secrets/docs/SECRETS.md#spawn-time-secret-injection).

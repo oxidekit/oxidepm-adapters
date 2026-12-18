@@ -326,8 +326,8 @@ not measured`. Setting `max_load` in the spec then makes the comparison
   engine programs and a stand-in game, by the unreal scenarios of the container
   suite and by the examples on this page, and `integration-tested` in the
   workspace tests.
-- Against a real Unreal engine and a real package: `owner-seen` (real Unreal
-  engine and package) still to do. The BuildCookRun skip flags in the flag
+- Against a real Unreal engine and a real package: not yet verified against a
+  real Unreal engine and package. The BuildCookRun skip flags in the flag
   table have only been checked with the stand-ins and still need verification
   against a real engine, and engine programs that write outside the project
   fail under the write limit.

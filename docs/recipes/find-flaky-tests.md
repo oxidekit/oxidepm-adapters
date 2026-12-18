@@ -147,7 +147,8 @@ adapter state directory. History keeps 200 scans.
 - The excuse list (`known add`, `known list`) and the `excused` verdict: run
   by the examples on this page against the container suite's fixtures on
   x86_64, and `integration-tested` in the workspace tests.
-- With a real project's test command: `owner-seen` still to do.
+- With a real project's test command: not yet verified with a real project's
+  test command.
 - aarch64: not proven. The container run stops at the sandbox launcher under
   the emulation that was tried.
 

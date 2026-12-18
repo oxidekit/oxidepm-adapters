@@ -274,7 +274,7 @@ For a different scope, use a new campaign name.
 - These examples: run against the container suite's fixtures on x86_64. The
   cron app config is only checked with `--dry-run`. Stepping from cron has
   fixture coverage but has not been run against a long soak. A long soak under
-  cron is `owner-seen` still to do.
+  cron is not yet verified.
 - aarch64: not proven. The container run stops at the sandbox launcher under
   the emulation that was tried.
 

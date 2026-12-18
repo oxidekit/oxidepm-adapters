@@ -346,10 +346,10 @@ documented as a known failure with a reason and an expiry date in a
   `container-tested` on x86_64 by the container suite and by the examples on
   this page, and `integration-tested` in the workspace tests.
 - The smoke matrix library: `container-tested` on x86_64 with the fake backend
-  only. A real container engine backend is `owner-seen` still to do.
+  only. A real container engine backend is not yet verified.
 - Proof level of a proof run: `bot-proven`. A `player-seen` record needs a
   person and is not exercised by the suite.
-- On a real release: `owner-seen` still to do.
+- On a real release: not yet verified on a real release.
 - aarch64: not proven. The container run stops at the sandbox launcher under
   the emulation that was tried.
 

@@ -136,9 +136,9 @@ that stops a previous program:
   restart and the path checks: `integration-tested` against a fake device. The
   result reports `integration-tested (fake device)`. They are not
   container-tested.
-- On a real device: `owner-seen` (real Batocera device) still to do. The proof
-  level `owner-seen` is reached only after the owner has run it on the device
-  and finished the check list above.
+- On a real device: not yet verified on a real Batocera device. Real-device
+  verification requires running it on the device and completing the check list
+  above.
 - aarch64: not proven. The container run stops at the sandbox launcher under
   the emulation that was tried.
 

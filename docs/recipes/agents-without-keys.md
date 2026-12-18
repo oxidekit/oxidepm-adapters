@@ -372,7 +372,7 @@ adapter:
 The blocks above do not exercise these two features. Both still need a person
 at a terminal.
 
-**Secrets in an app's environment (Mode B).** With OxidePM 0.6.0-rc.1 or newer,
+**Secrets in an app's environment (Mode B).** With OxidePM 0.6.0 or newer,
 an app can name secrets under `[apps.secret_env]`, and `secrets` resolves them
 when a person starts or restarts it. Request access with
 `oxidepm secrets request NAME --purpose TEXT --app APP` and approve it with

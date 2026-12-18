@@ -3,7 +3,7 @@
 The `deploy` and `diff` verbs of the `deploy` adapter are replaced by
 `oxidepm runs-remote deploy` and `oxidepm runs-remote diff`. The old verbs still
 work in this release and print a migration notice, and they are removed in
-0.6.0. OxidePM is Linux only.
+0.7.0. OxidePM is Linux only.
 
 This page uses the `runs-remote` adapter (see the
 [runs-remote README](../../runs-remote/README.md)) with OxidePM 0.5.0-rc.3 or
@@ -21,14 +21,14 @@ that removes the alias.
 
 ```sh
 # example: deploy-migration
-# expect: exit 0, text removed in 0.6.0
+# expect: exit 0, text removed in 0.7.0
 oxidepm --dry-run deploy app.example --cwd /srv/app --branch main
 ```
 
 ```text
-deploy and diff are replaced by `oxidepm runs-remote deploy` and `oxidepm runs-remote diff`; this alias is removed in 0.6.0
-["-o","BatchMode=yes","-o","ConnectTimeout=10","--","app.example","cd '/srv/app' && git pull origin -- 'main'"]
-["-o","BatchMode=yes","-o","ConnectTimeout=10","--","app.example","'oxidepm' restart 'all'"]
+deploy and diff are replaced by `oxidepm runs-remote deploy` and `oxidepm runs-remote diff`; this alias is removed in 0.7.0
+["-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=yes","-a","--","app.example","cd '/srv/app' && git pull origin -- 'main'"]
+["-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=yes","-a","--","app.example","'oxidepm' restart 'all'"]
 ```
 
 ## What changes
@@ -40,7 +40,7 @@ deploy and diff are replaced by `oxidepm runs-remote deploy` and `oxidepm runs-r
 | Record | None. | An append-only deploy record with the previous commit and the outcome. |
 | Changed target | — | A changed host, option or remote commit needs a new approval. |
 | Several deploys | — | Approved deploys run one at a time, so their records stay in order. |
-| SSH options | Batch mode and a ten-second connect timeout. | The same, plus strict host-key checking and no agent forwarding. |
+| SSH options | Batch mode, a ten-second connect timeout, strict host-key checking and no agent forwarding. | The same strict SSH options. |
 | Diff | Reads recent commits, the working tree status and the diff stat. | The same reads, with `GIT_OPTIONAL_LOCKS=0`, still without an approval. |
 
 The options are the same: `--cwd`, `--branch`, `--restart TARGET`, `--post CMD`
@@ -104,7 +104,7 @@ oxidepm runs-remote diff app.example --cwd /srv/app --count 5
 2. Replace each `oxidepm deploy HOST ...` in a script or a cron job with the
    plan, request, approve and apply sequence, and have a person approve at a
    terminal. An approval cannot be given from a pipe or by an agent.
-3. Keep the old verbs only until you upgrade to 0.6.0, which removes them.
+3. Keep the old verbs only until you upgrade to 0.7.0, which removes them.
 
 See [Publish docs](publish-docs.md) and
 [Deploy to a Batocera device](deploy-to-a-batocera-device.md) for the other
@@ -116,6 +116,6 @@ approved remote actions.
   record: `container-tested` on x86_64 against a stand-in SSH client (the
   remote-deploy and deploy-alias scenarios of the container suite, and the
   examples above), and `integration-tested` in the workspace tests.
-- Against a real deploy host: `owner-seen` (real deploy host) still to do.
+- Against a real deploy host: not yet verified on a real deploy host.
 - aarch64: not proven. The container run stops at the sandbox launcher under
   the emulation that was tried.

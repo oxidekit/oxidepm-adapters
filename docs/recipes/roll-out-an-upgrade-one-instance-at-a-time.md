@@ -321,8 +321,7 @@ restart the app. The
   scenario of the container suite and the examples on this page), and
   `integration-tested` in the workspace tests.
 - Resume of an interrupted rollout: `integration-tested` only.
-- On a real service: `owner-seen` still to do. The upgrade has not been run on
-  a production service.
+- On a real service: not yet verified on a production service.
 - aarch64: not proven. The container run stops at the sandbox launcher under
   the emulation that was tried.
 

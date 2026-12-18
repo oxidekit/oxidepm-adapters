@@ -221,7 +221,7 @@ folders before you retry.
 - Apply, with the transfer, the swap, the live checks and the rollback:
   `integration-tested` against a fake host and a local web server. It is not
   container-tested and has not been run against a live site or a real host.
-  `owner-seen` (real docs-publish host) still to do.
+  Not yet verified on a real docs-publish host.
 - aarch64: not proven. The container run stops at the sandbox launcher under
   the emulation that was tried.
 
