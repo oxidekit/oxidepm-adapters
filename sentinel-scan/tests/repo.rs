@@ -332,7 +332,8 @@ fn a_busy_reflog_reports_its_gap_while_another_repository_reports_pushes() {
     let healthy_push = found
         .iter()
         .find(|item| {
-            item.key.kind == "repo_push" && item.key.subject == Subject::Host("healthy/origin".into())
+            item.key.kind == "repo_push"
+                && item.key.subject == Subject::Host("healthy/origin".into())
         })
         .expect("healthy push item");
     assert_eq!(healthy_push.sample.value.numeric(), Some(1));
@@ -553,7 +554,11 @@ fn legacy_dot_syntax_remote_sections_are_detected() {
         .append(true)
         .open(&config_path)
         .unwrap();
-    writeln!(config, "[remote.Evil]\n\turl = https://example.invalid/evil").unwrap();
+    writeln!(
+        config,
+        "[remote.Evil]\n\turl = https://example.invalid/evil"
+    )
+    .unwrap();
     drop(config);
 
     scanner.scan(2000).unwrap();

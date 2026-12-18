@@ -347,9 +347,18 @@ mod tests {
         let with_key = state(Ok(Arc::new(vec![app()])), Some(KEY));
         let valid = format!("Bearer {KEY}");
         for headers in [
-            vec![("authorization", valid.as_str()), ("authorization", valid.as_str())],
-            vec![("authorization", valid.as_str()), ("authorization", "Bearer wrong")],
-            vec![("authorization", "Bearer wrong"), ("authorization", valid.as_str())],
+            vec![
+                ("authorization", valid.as_str()),
+                ("authorization", valid.as_str()),
+            ],
+            vec![
+                ("authorization", valid.as_str()),
+                ("authorization", "Bearer wrong"),
+            ],
+            vec![
+                ("authorization", "Bearer wrong"),
+                ("authorization", valid.as_str()),
+            ],
         ] {
             let response = handle(&with_key, get("/metrics", &headers)).await;
             assert_eq!(response.status(), 401, "{headers:?}");

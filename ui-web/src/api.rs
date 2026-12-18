@@ -534,9 +534,7 @@ async fn guard_layer(State(sh): State<Arc<Shared>>, mut request: Request, next: 
                 );
                 h.insert(
                     "access-control-allow-headers",
-                    HeaderValue::from_static(
-                        "x-api-key, content-type, x-oxd-confirm, x-oxd-actor",
-                    ),
+                    HeaderValue::from_static("x-api-key, content-type, x-oxd-confirm, x-oxd-actor"),
                 );
                 h.insert("access-control-max-age", HeaderValue::from_static("600"));
                 response
@@ -1186,11 +1184,7 @@ mod tests {
             self.call_with(request, RequestOptions::default()).await
         }
 
-        async fn call_with(
-            &self,
-            request: Value,
-            options: RequestOptions,
-        ) -> Result<Value, Fail> {
+        async fn call_with(&self, request: Value, options: RequestOptions) -> Result<Value, Fail> {
             self.seen.lock().unwrap().push(request);
             self.end_users.lock().unwrap().push(options.end_user);
             let mut answers = self.answers.lock().unwrap();
@@ -1879,7 +1873,9 @@ mod tests {
             Ok(json!({ "type": "restarted", "count": 1, "items": [] })),
             Ok(json!({ "type": "saved", "count": 1, "path": "/tmp/dump" })),
             Ok(json!({ "type": "resurrected", "started": 1, "imported": 0, "failed": [] })),
-            Ok(json!({ "type": "started", "id": 1, "name": "x", "status": "running", "child_ids": [] })),
+            Ok(
+                json!({ "type": "started", "id": 1, "name": "x", "status": "running", "child_ids": [] }),
+            ),
             Ok(json!({ "type": "deleted", "count": 1, "items": [] })),
         ]);
         let router = app_router_controls(fake.clone(), HostLevel::Admin, true);

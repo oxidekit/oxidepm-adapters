@@ -57,7 +57,14 @@ impl DirectoryWatches {
         overflow: Arc<AtomicBool>,
         overflow_wake: Arc<Notify>,
     ) -> Result<Self, String> {
-        Self::new_with_limit(cwd, options, send, overflow, overflow_wake, MAX_WATCHED_DIRS)
+        Self::new_with_limit(
+            cwd,
+            options,
+            send,
+            overflow,
+            overflow_wake,
+            MAX_WATCHED_DIRS,
+        )
     }
 
     fn new_with_limit(

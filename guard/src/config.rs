@@ -1093,14 +1093,9 @@ fn owner_home_dirs_from(
     oxidepm_env: Option<PathBuf>,
 ) -> Result<Vec<PathBuf>, ConfigError> {
     let mut homes = Vec::new();
-    for candidate in [
-        passwd,
-        env_home,
-        extra.map(Path::to_path_buf),
-        oxidepm_env,
-    ]
-    .into_iter()
-    .flatten()
+    for candidate in [passwd, env_home, extra.map(Path::to_path_buf), oxidepm_env]
+        .into_iter()
+        .flatten()
     {
         if valid_path(&candidate) && candidate.parent().is_some() && !homes.contains(&candidate) {
             homes.push(candidate);

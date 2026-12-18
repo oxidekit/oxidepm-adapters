@@ -90,7 +90,10 @@ fn a_background_retry_has_room_for_both_attempts_within_the_deadline() {
     assert!(wait_for(24, || store.find(id).unwrap().is_some()));
     assert_eq!(server.connections(), 2);
     let counters = serde_json::to_value(Stats::load(&state)).unwrap();
-    assert!(counters["background_errors"].as_object().unwrap().is_empty());
+    assert!(counters["background_errors"]
+        .as_object()
+        .unwrap()
+        .is_empty());
     let usage = Budget::open(&state, BudgetConfig::default()).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -104,7 +107,11 @@ fn queued_items_reuse_existing_spend_guards_and_dry_run_never_queues() {
     let env = setup(Some(&config(&server, false, 1)));
     let state = env.adapter_state_dir("explainer");
     refused(item(&env, 1, &[]), 1, "explanations are off");
-    assert!(BundleStore::open(&state).unwrap().list().unwrap().is_empty());
+    assert!(BundleStore::open(&state)
+        .unwrap()
+        .list()
+        .unwrap()
+        .is_empty());
     assert_eq!(server.connections(), 0);
 
     write_config(&env, &config(&server, true, 1));

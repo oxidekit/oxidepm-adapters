@@ -557,7 +557,12 @@ mod tests {
 
         let http = client(Duration::from_secs(5));
         let alert = Alert::own("test", "hello");
-        for bad in ["123:abc/../../other", "123:abc?x=1", "123:abc#frag", "123 abc"] {
+        for bad in [
+            "123:abc/../../other",
+            "123:abc?x=1",
+            "123:abc#frag",
+            "123 abc",
+        ] {
             let channel = Channel::Telegram {
                 token: Some(bad.to_string()),
                 chat_id: "1".to_string(),

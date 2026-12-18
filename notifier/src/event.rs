@@ -421,7 +421,13 @@ mod tests {
         ] {
             assert!(valid_event(kind), "rejected valid event {kind}");
         }
-        for bad in ["canary:", "canary_commit:", "leak:", "leak:BAD", "canary:../x"] {
+        for bad in [
+            "canary:",
+            "canary_commit:",
+            "leak:",
+            "leak:BAD",
+            "canary:../x",
+        ] {
             assert!(!valid_event(bad), "accepted invalid event {bad}");
         }
     }

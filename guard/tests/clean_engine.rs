@@ -821,13 +821,13 @@ fn protects_both_user_home_and_oxidepm_home_when_they_differ() {
     )
     .unwrap();
     states.save(&state_dir).unwrap();
-    let report = Cleaner::with_homes(&state_dir, homes).execute(
-        &ox_only_plan,
-        &Protection::default(),
-        &(),
-    );
+    let report =
+        Cleaner::with_homes(&state_dir, homes).execute(&ox_only_plan, &Protection::default(), &());
     assert!(
-        report.refused.as_deref().is_some_and(|r| r.contains("protected")),
+        report
+            .refused
+            .as_deref()
+            .is_some_and(|r| r.contains("protected")),
         "{report:?}"
     );
     assert!(user_home.join("file").exists());

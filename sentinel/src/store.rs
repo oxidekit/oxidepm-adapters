@@ -732,7 +732,12 @@ fn save(dir: &Path, checkpoint: &Checkpoint) -> io::Result<()> {
 fn open_private_append(path: &Path) -> io::Result<File> {
     let file = match rustix::fs::open(
         path,
-        OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     ) {
         Ok(fd) => File::from(fd),

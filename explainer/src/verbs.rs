@@ -547,9 +547,7 @@ fn sentinel_ids(items: &[SentinelItem]) -> Vec<String> {
 
 fn bundle_add(state: &Path, input: &str, dry_run: bool) -> Result<Reply, Refusal> {
     if input.len() > MAX_BUILD_ARGS {
-        return Err(Refusal::usage(
-            "bundle add accepts at most 100 KiB of JSON",
-        ));
+        return Err(Refusal::usage("bundle add accepts at most 100 KiB of JSON"));
     }
     let bundle = parse(input, "expected evidence bundle JSON")?;
     save_bundle(state, &bundle, dry_run, Vec::new())
@@ -1134,7 +1132,12 @@ mod tests {
         }])
         .to_string();
         for extra in [&[][..], &["--async"][..]] {
-            let mut argv = vec!["item".into(), "disk:1".into(), "--items".into(), items.clone()];
+            let mut argv = vec![
+                "item".into(),
+                "disk:1".into(),
+                "--items".into(),
+                items.clone(),
+            ];
             argv.extend(extra.iter().map(|s| (*s).to_owned()));
             let result = prepare(dir.path(), Config::default(), &argv, "human", false);
             assert!(
@@ -1142,6 +1145,10 @@ mod tests {
                 "extra={extra:?}"
             );
         }
-        assert!(BundleStore::open(dir.path()).unwrap().list().unwrap().is_empty());
+        assert!(BundleStore::open(dir.path())
+            .unwrap()
+            .list()
+            .unwrap()
+            .is_empty());
     }
 }
