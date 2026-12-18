@@ -188,7 +188,11 @@ impl Plan {
             .iter()
             .map(|item| {
                 json!({
-                    "app": item.app, "target": item.target, "old_sha256": item.old_sha256,
+                    "app": item.app,
+                    "app_id": item.id,
+                    "gate": item.gate,
+                    "target": item.target,
+                    "old_sha256": item.old_sha256,
                 })
             })
             .collect();
@@ -338,5 +342,121 @@ pub(crate) fn reply_error(response: &Value) -> io::Error {
     match (response["code"].as_str(), response["message"].as_str()) {
         (Some(code), Some(message)) => io::Error::other(format!("{code}: {message}")),
         _ => io::Error::other("unexpected daemon response"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::spec::Instance as SpecInstance;
+
+    struct FakeHost {
+        id: u32,
+        health_check: bool,
+    }
+
+    impl HostCall for FakeHost {
+        fn request(&self, body: Value) -> io::Result<Value> {
+            match body["type"].as_str() {
+                Some("status_snapshot") => Ok(json!({
+                    "type": "status_snapshot",
+                    "apps": [{
+                        "id": self.id,
+                        "name": "worker",
+                        "state": "running",
+                        "restarts": 0,
+                        "pid": 1234,
+                        "health": {
+                            "healthy": true,
+                            "last_check_at": if self.health_check { json!("2026-12-18T00:00:00Z") } else { Value::Null },
+                        }
+                    }]
+                })),
+                Some("status") => Ok(json!({
+                    "type": "status",
+                    "apps": [{
+                        "spec": {
+                            "id": self.id,
+                            "name": "worker",
+                            "protected": false,
+                            "instances": 1,
+                            "instance_id": null,
+                            "adapters": { "runs-upgrade": {} },
+                            "health_check": if self.health_check { json!({"interval_secs": 1}) } else { Value::Null },
+                        }
+                    }]
+                })),
+                other => Err(io::Error::other(format!("unexpected host call {other:?}"))),
+            }
+        }
+    }
+
+    fn make_spec(new_sha256: String) -> Spec {
+        Spec {
+            name: "release".into(),
+            new_sha256,
+            gate_secs: 25,
+            stable_secs: 1,
+            instances: vec![SpecInstance {
+                app: "worker".into(),
+                target: "bin/worker".into(),
+                artifact: "dist/worker".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn rolling_approval_binds_app_id_and_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("bin")).unwrap();
+        fs::create_dir_all(dir.path().join("dist")).unwrap();
+        fs::write(dir.path().join("bin/worker"), b"old").unwrap();
+        fs::write(dir.path().join("dist/worker"), b"new").unwrap();
+        let project = Project::open(dir.path()).unwrap();
+        let artifact = project.path("dist/worker", true).unwrap();
+        let new_sha = sha256(&mut project.entry(&artifact).unwrap().open().unwrap()).unwrap();
+
+        let base = Plan::build(
+            &project,
+            make_spec(new_sha.clone()),
+            &FakeHost {
+                id: 7,
+                health_check: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(base.approval.fields["instances"][0]["app_id"], 7);
+        assert_eq!(base.approval.fields["instances"][0]["gate"], "health");
+
+        let different_id = Plan::build(
+            &project,
+            make_spec(new_sha.clone()),
+            &FakeHost {
+                id: 8,
+                health_check: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert_ne!(base.approval.digest(), different_id.approval.digest());
+
+        let different_gate = Plan::build(
+            &project,
+            make_spec(new_sha),
+            &FakeHost {
+                id: 7,
+                health_check: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            different_gate.approval.fields["instances"][0]["gate"],
+            "process-only"
+        );
+        assert_ne!(base.approval.digest(), different_gate.approval.digest());
     }
 }

@@ -43,7 +43,10 @@ pub(crate) fn build(host: &dyn HostCall, state: &Path, name: &str) -> io::Result
                                 .reason
                                 .or_else(|| Some("the recorded file operation failed".into())),
                         )
-                    } else if item.skipped && sha == Some(&rollout.new_sha256) {
+                    } else if phase == Phase::Skipped
+                        && item.skipped
+                        && sha == Some(&rollout.new_sha256)
+                    {
                         ("skipped", None)
                     } else if phase == Phase::RolledBack && sha == Some(&item.old_sha256) {
                         counts.rolled_back += 1;
@@ -177,4 +180,75 @@ pub(crate) fn print(report: &Value, emit: &mut Emit<'_>) {
         report["journal"].as_str().unwrap_or_default()
     ));
     emit(OutputStream::Stdout, &lines.join("\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::journal::Rollout;
+    use crate::plan::{GateMode, Instance};
+    use crate::project::sha256;
+
+    struct EmptyHost;
+
+    impl HostCall for EmptyHost {
+        fn request(&self, _body: Value) -> io::Result<Value> {
+            Ok(json!({"type": "status_snapshot", "apps": []}))
+        }
+    }
+
+    #[test]
+    fn status_reports_incomplete_when_skipped_instance_is_unstarted() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("worker"), b"already-new").unwrap();
+        let project = Project::open(root.path()).unwrap();
+        let target = project.path("worker", false).unwrap();
+        let new_sha = sha256(&mut project.entry(&target).unwrap().open().unwrap()).unwrap();
+        let rollout = Rollout {
+            root: project.root().to_path_buf(),
+            new_sha256: new_sha.clone(),
+            instances: vec![Instance {
+                app: "worker".into(),
+                target: target.clone(),
+                artifact: project.root().join("artifact"),
+                old_sha256: new_sha.clone(),
+                skipped: true,
+                gate: GateMode::ProcessOnly,
+                id: 1,
+            }],
+        };
+
+        let mut journal = Journal::open(state.path(), "release").unwrap();
+        journal
+            .append(json!({
+                "run_id": "run-1",
+                "step": "started",
+                "rollout": rollout,
+            }))
+            .unwrap();
+
+        let (code, report) = build(&EmptyHost, state.path(), "release").unwrap();
+        assert_eq!(code, 1, "{report}");
+        assert_ne!(report["summary"], "ALL UPGRADED", "{report}");
+        assert_eq!(report["instances"][0]["state"], "untouched", "{report}");
+
+        journal
+            .append(json!({
+                "run_id": "run-1",
+                "instance": 0,
+                "app": "worker",
+                "target": target,
+                "step": "skipped",
+                "old_sha256": new_sha,
+            }))
+            .unwrap();
+
+        let (code, report) = build(&EmptyHost, state.path(), "release").unwrap();
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["summary"], "ALL UPGRADED", "{report}");
+        assert_eq!(report["instances"][0]["state"], "skipped", "{report}");
+    }
 }
