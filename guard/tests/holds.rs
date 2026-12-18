@@ -3,7 +3,7 @@ use std::io;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use oxidepm_time::{Date, SignedDuration, Timestamp};
 use oxidepm_adapter_guard::{floors::Snapshot, holds::HoldRule, state::State};
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_core::fsutil::write_atomic;
@@ -19,7 +19,10 @@ fn hold() -> HoldRule {
             class: "human".into(),
             label: "cli".into(),
         },
-        expires_at: Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap(),
+        expires_at: Date::from_ymd(2030, 1, 1)
+            .unwrap()
+            .at_midnight_utc()
+            .unwrap(),
     }
 }
 
@@ -31,7 +34,7 @@ fn refuses_expiry_at_or_before_creation() {
     let before = fs::read(&file).unwrap();
     let hold = hold();
 
-    for now in [hold.expires_at, hold.expires_at + TimeDelta::seconds(1)] {
+    for now in [hold.expires_at, hold.expires_at + SignedDuration::from_secs(1)] {
         let error = state.add_hold(dir.path(), hold.clone(), now).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("expiry must be in the future"));
@@ -44,7 +47,7 @@ fn holds_survive_reopening_and_resource_updates() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = State::open(dir.path()).unwrap();
     let hold = hold();
-    let now = hold.expires_at - TimeDelta::seconds(1);
+    let now = hold.expires_at - SignedDuration::from_secs(1);
     state.add_hold(dir.path(), hold.clone(), now).unwrap();
 
     let mut state = State::open(dir.path()).unwrap();
@@ -63,14 +66,14 @@ fn keeps_only_the_latest_expiries() {
     let mut state = State::open(dir.path()).unwrap();
     let hold = hold();
     let first_expiry = hold.expires_at;
-    let now = first_expiry - TimeDelta::seconds(1);
+    let now = first_expiry - SignedDuration::from_secs(1);
     for sec in (0..70).rev() {
         let mut rule = hold.clone();
-        rule.expires_at += TimeDelta::seconds(sec);
+        rule.expires_at += SignedDuration::from_secs(sec);
         state.add_hold(dir.path(), rule, now).unwrap();
     }
     state
-        .expire_holds(dir.path(), first_expiry + TimeDelta::seconds(69))
+        .expire_holds(dir.path(), first_expiry + SignedDuration::from_secs(69))
         .unwrap();
 
     let file = dir.path().join("state.json");
@@ -81,11 +84,11 @@ fn keeps_only_the_latest_expiries() {
     assert_eq!(expired.len(), 64);
     assert_eq!(
         expired[0]["expires_at"],
-        json!(first_expiry + TimeDelta::seconds(6))
+        json!(first_expiry + SignedDuration::from_secs(6))
     );
     assert_eq!(
         expired[63]["expires_at"],
-        json!(first_expiry + TimeDelta::seconds(69))
+        json!(first_expiry + SignedDuration::from_secs(69))
     );
 }
 
@@ -96,7 +99,7 @@ fn failed_hold_write_leaves_previous_state() {
     let file = dir.path().join("state.json");
     let before = fs::read(&file).unwrap();
     let hold = hold();
-    let now = hold.expires_at - TimeDelta::seconds(1);
+    let now = hold.expires_at - SignedDuration::from_secs(1);
 
     assert!(state.add_hold(&file, hold, now).is_err());
     assert!(state.active_holds(now).next().is_none());
@@ -108,9 +111,9 @@ fn records_expiry_when_guard_starts() {
     let mut env = Env::bare(&[]);
     let state_file = env.adapter_state_dir("guard").join("state.json");
     let mut active = hold();
-    active.expires_at = Utc::now() + TimeDelta::hours(1);
+    active.expires_at = Timestamp::now() + SignedDuration::from_hours(1);
     let mut expired = hold();
-    expired.expires_at = Utc::now() - TimeDelta::hours(1);
+    expired.expires_at = Timestamp::now() - SignedDuration::from_hours(1);
     let state = json!({
         "schema_version": 2,
         "snapshot": { "state": "ok", "metrics": {} },
@@ -159,9 +162,9 @@ fn applies_saved_rules_to_registered_apps() {
     let mut state = State::open(&state_dir).unwrap();
     let mut rule = hold();
     rule.tag = "build".into();
-    rule.expires_at = Utc::now() + TimeDelta::days(2);
+    rule.expires_at = Timestamp::now() + SignedDuration::from_hours(2 * 24);
     state
-        .add_hold(&state_dir, rule.clone(), Utc::now())
+        .add_hold(&state_dir, rule.clone(), Timestamp::now())
         .unwrap();
     let info = env.adapter_info();
     let fingerprint = info["fingerprint"].as_str().unwrap();
@@ -171,15 +174,15 @@ fn applies_saved_rules_to_registered_apps() {
     assert!(wait_for(5, || app_status(&env, id)["hold_reason"] == rule.reason));
     let app = app_status(&env, id);
     assert_eq!(app["pid"], pid, "{app}");
-    let until: chrono::DateTime<Utc> = serde_json::from_value(app["hold_until"].clone()).unwrap();
-    assert!(until > Utc::now() + TimeDelta::hours(23));
-    assert!(until <= Utc::now() + TimeDelta::hours(24));
+    let until: Timestamp = serde_json::from_value(app["hold_until"].clone()).unwrap();
+    assert!(until > Timestamp::now() + SignedDuration::from_hours(23));
+    assert!(until <= Timestamp::now() + SignedDuration::from_hours(24));
 }
 
 #[test]
 fn hold_commands_report_rules_and_the_daemon_actor() {
     let env = guard_env("");
-    let expires = (Utc::now() + TimeDelta::hours(1)).to_rfc3339();
+    let expires = (Timestamp::now() + SignedDuration::from_hours(1)).rfc3339_plus00();
     let bad = env.cli(&[
         "guard",
         "hold",
@@ -244,7 +247,7 @@ fn tagged_start_waits_until_lift_and_untagged_start_runs() {
         &env,
         "agent:x",
         "Maintenance",
-        Utc::now() + TimeDelta::hours(1),
+        Timestamp::now() + SignedDuration::from_hours(1),
     );
     wait_for_hold(&env, worker, "Maintenance");
 
@@ -279,7 +282,7 @@ fn waiting_start_runs_when_the_rule_expires() {
     let id = start_app(&env, "worker", &["build"]);
     stop_app(&env, "worker");
     let deadline = Instant::now() + Duration::from_secs(5);
-    let expires = Utc::now() + TimeDelta::seconds(4);
+    let expires = Timestamp::now() + SignedDuration::from_secs(4);
     add_rule(&env, "build", "Maintenance", expires);
     wait_for_hold(&env, id, "Maintenance");
     assert_eq!(start_app(&env, "worker", &["build"]), id);
@@ -304,7 +307,7 @@ fn reports_and_leaves_human_holds_alone() {
         &env,
         "build",
         "Maintenance",
-        Utc::now() + TimeDelta::hours(1),
+        Timestamp::now() + SignedDuration::from_hours(1),
     );
     wait_for_hold(&env, replaced, "Maintenance");
     set_human_hold(&env, replaced);
@@ -337,7 +340,7 @@ fn restores_rules_and_holds_new_apps_after_a_restart() {
         &env,
         "build",
         "Maintenance",
-        Utc::now() + TimeDelta::hours(1),
+        Timestamp::now() + SignedDuration::from_hours(1),
     );
     wait_for_hold(&env, worker, "Maintenance");
 
@@ -364,9 +367,9 @@ fn restores_rules_and_holds_new_apps_after_a_restart() {
 #[test]
 fn refuses_hold_changes_from_an_ai_actor() {
     let env = guard_env("");
-    let expires = Utc::now() + TimeDelta::hours(1);
+    let expires = Timestamp::now() + SignedDuration::from_hours(1);
     add_rule(&env, "build", "Maintenance", expires);
-    let expires = expires.to_rfc3339();
+    let expires = expires.rfc3339_plus00();
     for args in [
         vec![
             "guard",
@@ -411,7 +414,7 @@ fn dry_run_leaves_rule_state_and_app_holds_unchanged() {
     let state_file = env.adapter_state_dir("guard").join("state.json");
     assert!(wait_for(5, || state_file.exists()));
     let before = fs::read(&state_file).unwrap();
-    let expires = Utc::now() + TimeDelta::hours(1);
+    let expires = Timestamp::now() + SignedDuration::from_hours(1);
     let preview = guard_result(
         &env,
         &[
@@ -423,7 +426,7 @@ fn dry_run_leaves_rule_state_and_app_holds_unchanged() {
             "--reason",
             "Maintenance",
             "--until",
-            &expires.to_rfc3339(),
+            &expires.rfc3339_plus00(),
         ],
     );
     assert_eq!(preview["dry_run"], true, "{preview}");
@@ -458,7 +461,7 @@ fn guard_env(extra_config: &str) -> Env {
     env
 }
 
-fn add_rule(env: &Env, tag: &str, reason: &str, expires: DateTime<Utc>) {
+fn add_rule(env: &Env, tag: &str, reason: &str, expires: Timestamp) {
     guard_result(
         env,
         &[
@@ -469,7 +472,7 @@ fn add_rule(env: &Env, tag: &str, reason: &str, expires: DateTime<Utc>) {
             "--reason",
             reason,
             "--until",
-            &expires.to_rfc3339(),
+            &expires.rfc3339_plus00(),
         ],
     );
 }

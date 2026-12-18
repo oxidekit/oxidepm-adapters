@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use rustix::fs::{
     open, openat, openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat,
 };
@@ -82,7 +82,7 @@ pub struct LaneScan {
     extents: HashSet<u64>,
     protection: Arc<Protection>,
     protected_hits: Vec<String>,
-    newest_modified: Option<DateTime<Utc>>,
+    newest_modified: Option<Timestamp>,
 }
 
 impl LaneScan {
@@ -364,7 +364,7 @@ impl LaneScan {
             _ => "other",
         };
         Figure {
-            scanned_at: Utc::now(),
+            scanned_at: Timestamp::now(),
             reach,
             accuracy: if exact {
                 Accuracy::Exact
@@ -388,8 +388,8 @@ impl LaneScan {
     }
 }
 
-fn modified(stat: &Stat) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(stat.st_mtime, stat.st_mtime_nsec as u32)
+fn modified(stat: &Stat) -> Option<Timestamp> {
+    Timestamp::from_unix(stat.st_mtime, stat.st_mtime_nsec as u32)
 }
 
 fn open_root(path: &Path) -> Result<Root, String> {

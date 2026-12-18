@@ -4,11 +4,11 @@ use std::io::Read;
 use std::os::fd::AsFd;
 use std::path::Path;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use rustix::fs::{open, openat, Dir, FileType, Mode, OFlags};
 
 const MAX_BYTES: usize = 64 * 1024;
-const MAX_AGE: TimeDelta = TimeDelta::minutes(15);
+const MAX_AGE: SignedDuration = SignedDuration::from_mins(15);
 
 pub const UNAVAILABLE: &str = "\
 Btrfs helper output is not available.
@@ -16,7 +16,7 @@ Generate the rule with oxidepm guard space --sudoers --user NAME.
 See Optional sudo rule in the Guard README, then run guard-btrfs-chunks outside Guard.
 ";
 
-pub fn read(state: &Path, now: DateTime<Utc>, mut show: impl FnMut(String, String)) {
+pub fn read(state: &Path, now: Timestamp, mut show: impl FnMut(String, String)) {
     let Ok(directory) = open(
         state.join("chunks"),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -53,7 +53,7 @@ pub fn read(state: &Path, now: DateTime<Utc>, mut show: impl FnMut(String, Strin
     }
 }
 
-fn read_one(directory: impl AsFd, name: &str, now: DateTime<Utc>) -> Option<String> {
+fn read_one(directory: impl AsFd, name: &str, now: Timestamp) -> Option<String> {
     let fd = openat(
         directory,
         name,
@@ -70,9 +70,9 @@ fn read_one(directory: impl AsFd, name: &str, now: DateTime<Utc>) -> Option<Stri
     let text = String::from_utf8_lossy(&bytes);
     let (header, _) = text.split_once('\n')?;
     let (generated, _) = header.strip_prefix("generated=")?.split_once(" command=")?;
-    let time = DateTime::parse_from_rfc3339(generated).ok()?;
-    let age = now.signed_duration_since(time);
-    if age < TimeDelta::zero() || age > MAX_AGE {
+    let time = Timestamp::parse_rfc3339(generated).ok()?;
+    let age = now.duration_since(time);
+    if age < SignedDuration::ZERO || age > MAX_AGE {
         return None;
     }
     let mut clean: String = text
@@ -96,8 +96,8 @@ mod tests {
         ));
     }
 
-    fn try_at(secs: i64, nanos: u32) -> Option<DateTime<Utc>> {
-        DateTime::from_timestamp(secs, nanos)
+    fn try_at(secs: i64, nanos: u32) -> Option<Timestamp> {
+        Timestamp::from_unix(secs, nanos)
     }
 
     #[test]
@@ -108,7 +108,7 @@ mod tests {
         let file = chunks.join("root.txt");
         let fixed_now = try_at(1_796_906_096, 0).unwrap();
 
-        let accepts_at = |text: &str, now: DateTime<Utc>| -> bool {
+        let accepts_at = |text: &str, now: Timestamp| -> bool {
             fs::write(&file, format!("generated={text} command=btrfs\nok\n")).unwrap();
             let mut seen = false;
             read(dir.path(), now, |_, _| seen = true);

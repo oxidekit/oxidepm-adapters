@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use admission::{Admission, HoldStatus, Store};
 use async_trait::async_trait;
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use cleanup::Cleanup;
 use gate_service::{GateService, Machine};
 use oxidepm_adapter_guard::approvals::ApprovalLink;
@@ -81,7 +81,7 @@ impl Monitor {
         let dir = self.store.dir.clone();
         let config = self.forecast;
         let Ok(mut series) =
-            task::spawn_blocking(move || Series::load(&dir, config, Utc::now().timestamp())).await
+            task::spawn_blocking(move || Series::load(&dir, config, Timestamp::now().unix_seconds())).await
         else {
             return;
         };
@@ -112,7 +112,7 @@ impl Monitor {
                         Vec::new()
                     }
                 };
-                if let Err(error) = series.save_if_due(&self.store.dir, Utc::now().timestamp()) {
+                if let Err(error) = series.save_if_due(&self.store.dir, Timestamp::now().unix_seconds()) {
                     eprintln!("guard: could not save series.json: {error}");
                 }
                 (self, series, notes)
@@ -148,7 +148,7 @@ impl Monitor {
         }
         let _ = task::spawn_blocking(move || {
             let _permit = permit;
-            if let Err(error) = series.flush(&self.store.dir, Utc::now().timestamp()) {
+            if let Err(error) = series.flush(&self.store.dir, Timestamp::now().unix_seconds()) {
                 eprintln!("guard: could not save series.json: {error}");
             }
         })
@@ -171,10 +171,10 @@ impl Monitor {
             Ok(false) => {}
             Err(error) => eprintln!("guard: {error}"),
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         if self.status.borrow().sampled_at.is_none() {
             for (mount, free_bytes) in self.evaluator.fresh_disk_readings() {
-                series.record_mount(mount, now.timestamp(), free_bytes);
+                series.record_mount(mount, now.unix_seconds(), free_bytes);
             }
         }
         let saved = self.store.state.lock().unwrap().save_sample(
@@ -185,7 +185,7 @@ impl Monitor {
         );
         self.publish(
             series,
-            now.timestamp(),
+            now.unix_seconds(),
             Some(Instant::now()),
             self.evaluator.fresh_disk_readings(),
             space,
@@ -198,7 +198,7 @@ impl Monitor {
 
     fn record_mounts(&self, series: &mut Series) {
         let readings: Vec<_> = self.sampler.disk_readings().collect();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().unix_seconds();
         for &(mount, free_bytes) in &readings {
             series.record_mount(mount, now, free_bytes);
         }
@@ -395,7 +395,7 @@ async fn main() {
                                 {
                                     let _ = scan_sender.send(LaneSample {
                                         lane: lane.to_owned(),
-                                        at: figure.scanned_at.timestamp(),
+                                        at: figure.scanned_at.unix_seconds(),
                                         allocated_bytes: figure.allocated_bytes,
                                     });
                                 }

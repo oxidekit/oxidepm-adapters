@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +34,7 @@ pub enum Reach {
 /// The result of one completed pass over a lane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Figure {
-    pub scanned_at: DateTime<Utc>,
+    pub scanned_at: Timestamp,
     pub reach: Reach,
     pub accuracy: Accuracy,
     /// Sum of file sizes, each inode once.
@@ -56,7 +56,7 @@ pub struct Figure {
     #[serde(default)]
     pub protected_hits: Vec<String>,
     #[serde(default)]
-    pub newest_modified: Option<DateTime<Utc>>,
+    pub newest_modified: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

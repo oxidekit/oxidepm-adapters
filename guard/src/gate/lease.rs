@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 
 use crate::config::MAX_GATE_LEASE_SECONDS;
 
@@ -14,18 +14,18 @@ pub(super) fn validate_duration(seconds: i64) -> Result<(), GateError> {
     }
 }
 
-pub(super) fn deadline(now: DateTime<Utc>, seconds: i64) -> DateTime<Utc> {
-    now.checked_add_signed(TimeDelta::seconds(seconds))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+pub(super) fn deadline(now: Timestamp, seconds: i64) -> Timestamp {
+    now.checked_add(SignedDuration::from_secs(seconds))
+        .unwrap_or(Timestamp::MAX)
 }
 
-pub(super) fn expired(ticket: &Ticket, now: DateTime<Utc>) -> bool {
+pub(super) fn expired(ticket: &Ticket, now: Timestamp) -> bool {
     ticket
         .lease_expires_at
         .is_some_and(|expires| expires <= now)
 }
 
-pub(super) fn renew(ticket: &mut Ticket, seconds: i64, now: DateTime<Utc>) -> DateTime<Utc> {
+pub(super) fn renew(ticket: &mut Ticket, seconds: i64, now: Timestamp) -> Timestamp {
     let granted = ticket.granted_at.expect("running ticket has a grant time");
     let current = ticket
         .lease_expires_at

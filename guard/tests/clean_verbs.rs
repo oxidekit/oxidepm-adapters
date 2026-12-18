@@ -326,11 +326,11 @@ fn a_person_approves_one_cleanup_of_exactly_the_planned_paths() {
         .unwrap()
         .starts_with(&format!("cleanup {plan}: 2 lanes, ")));
     assert!(row["purpose"].as_str().unwrap().contains("first"));
-    let created: chrono::DateTime<chrono::Utc> =
+    let created: oxidepm_time::Timestamp =
         row["created_at"].as_str().unwrap().parse().unwrap();
-    let expires: chrono::DateTime<chrono::Utc> =
+    let expires: oxidepm_time::Timestamp =
         row["expires_at"].as_str().unwrap().parse().unwrap();
-    assert_eq!((expires - created).num_seconds(), 600);
+    assert_eq!((expires - created).as_secs(), 600);
     refused(fixture.apply(&plan, &approval), "E_GUARD_APPROVAL_PENDING");
     fixture.files_remain();
     fixture.approve(&approval);

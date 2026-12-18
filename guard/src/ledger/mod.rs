@@ -22,7 +22,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use serde::{Serialize, Serializer};
 
 use crate::config::LedgerConfig;
@@ -112,8 +112,7 @@ impl Ledger {
             let figure = cache.lanes.get(name).map(|cached| cached.figure.clone());
             let due = match &figure {
                 Some(figure) if same_protection => {
-                    let age = (Utc::now() - figure.scanned_at)
-                        .to_std()
+                    let age = Duration::try_from(Timestamp::now() - figure.scanned_at)
                         .unwrap_or(Duration::ZERO);
                     now + rescan.saturating_sub(age)
                 }

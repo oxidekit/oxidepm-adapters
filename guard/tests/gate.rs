@@ -4,7 +4,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env, Run};
 use serde_json::{json, Value};
 
@@ -95,8 +95,8 @@ fn grants_a_free_slot_and_publishes_only_public_fields() {
     );
     let id = ticket(&grant, 0);
     assert_eq!(field(&grant.stdout, "state"), "granted");
-    let lease: DateTime<Utc> = field(&grant.stdout, "lease_expires").parse().unwrap();
-    assert!(lease > Utc::now());
+    let lease: Timestamp = field(&grant.stdout, "lease_expires").parse().unwrap();
+    assert!(lease > Timestamp::now());
     let line = status_text(&env);
     assert_eq!(field(&line, "state"), "running");
     assert_eq!(field(&line, "pool"), "build");
@@ -163,7 +163,7 @@ fn shares_slots_between_projects() {
 #[test]
 fn honours_a_tag_hold_and_promotes_after_lift() {
     let env = guard_env(ONE_POOL);
-    let expires = (Utc::now() + TimeDelta::hours(1)).to_rfc3339();
+    let expires = (Timestamp::now() + SignedDuration::from_hours(1)).rfc3339_plus00();
     let added = env.cli(&[
         "guard",
         "hold",
@@ -205,11 +205,11 @@ fn renew_extends_a_lease_and_cancel_removes_a_waiter() {
     let env = guard_env(ONE_POOL);
     let granted = acquire(&env, "alpha", &["--lease", "10"]);
     let id = ticket(&granted, 0);
-    let original: DateTime<Utc> = field(&granted.stdout, "lease_expires").parse().unwrap();
+    let original: Timestamp = field(&granted.stdout, "lease_expires").parse().unwrap();
     let renewed = gate(&env, &["renew", id, "--lease", "40"]);
     assert_eq!(renewed.code, 0, "{}", renewed.all());
-    let later: DateTime<Utc> = field(&renewed.stdout, "lease_expires").parse().unwrap();
-    assert!(later >= original + TimeDelta::seconds(30));
+    let later: Timestamp = field(&renewed.stdout, "lease_expires").parse().unwrap();
+    assert!(later >= original + SignedDuration::from_secs(30));
 
     let queued = acquire(&env, "beta", &[]);
     let queued = ticket(&queued, 10);
@@ -312,7 +312,7 @@ fn restores_queue_order_and_live_deadline_after_restart() {
     assert_eq!(restored["queue"][0]["ticket"], second);
     assert_eq!(restored["queue"][1]["ticket"], third);
     assert_eq!(restored["running"][0]["ticket"], active_id);
-    let lease: DateTime<Utc> = field(&active.stdout, "lease_expires").parse().unwrap();
+    let lease: Timestamp = field(&active.stdout, "lease_expires").parse().unwrap();
     assert_eq!(restored["running"][0]["lease_expires"], json!(lease));
 }
 

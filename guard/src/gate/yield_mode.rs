@@ -4,7 +4,7 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_core::{fsutil::write_atomic, validate::check_tag};
 use serde::{Deserialize, Serialize};
@@ -13,16 +13,16 @@ use super::Gate;
 
 const STATE_FILE: &str = "yield.json";
 const SCHEMA_VERSION: u32 = 1;
-const DEFAULT_DURATION: TimeDelta = TimeDelta::hours(4);
-const MAX_DURATION: TimeDelta = TimeDelta::hours(24);
-const NO_TICKET_TIMEOUT: TimeDelta = TimeDelta::minutes(10);
+const DEFAULT_DURATION: SignedDuration = SignedDuration::from_hours(4);
+const MAX_DURATION: SignedDuration = SignedDuration::from_hours(24);
+const NO_TICKET_TIMEOUT: SignedDuration = SignedDuration::from_mins(10);
 pub const DONE_GRACE_SECONDS: u32 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Until {
     Done { grace_seconds: u32 },
-    At(DateTime<Utc>),
+    At(Timestamp),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +30,7 @@ pub struct Yield {
     pub project: String,
     pub slots: u32,
     pub until: Until,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub owner: ActorView,
 }
 
@@ -39,14 +39,14 @@ impl Yield {
         project: String,
         slots: u32,
         until: Option<Until>,
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
         owner: ActorView,
     ) -> Result<Self, String> {
         let until = until.unwrap_or_else(|| {
             Until::At(
                 started_at
-                    .checked_add_signed(DEFAULT_DURATION)
-                    .unwrap_or(DateTime::<Utc>::MAX_UTC),
+                    .checked_add(DEFAULT_DURATION)
+                    .unwrap_or(Timestamp::MAX),
             )
         });
         let rule = Self {
@@ -79,7 +79,7 @@ impl Yield {
         }
     }
 
-    fn end_reason(&self, gate: &Gate, now: DateTime<Utc>) -> Option<&'static str> {
+    fn end_reason(&self, gate: &Gate, now: Timestamp) -> Option<&'static str> {
         match self.until {
             Until::At(until) => (now >= until).then_some("the deadline passed"),
             Until::Done { grace_seconds } => {
@@ -102,7 +102,7 @@ impl Yield {
                         .max(last_deadline)
                         .filter(|&when| when >= self.started_at);
                     if let Some(when) = idle_since {
-                        if now - when >= TimeDelta::seconds(i64::from(grace_seconds)) {
+                        if now - when >= SignedDuration::from_secs(i64::from(grace_seconds)) {
                             return Some("the project finished its tickets");
                         }
                     } else if now - self.started_at >= NO_TICKET_TIMEOUT {
@@ -206,7 +206,7 @@ impl Yields {
         before - self.0.len()
     }
 
-    pub fn expire(&mut self, gate: &Gate, now: DateTime<Utc>) -> Vec<(String, &'static str)> {
+    pub fn expire(&mut self, gate: &Gate, now: Timestamp) -> Vec<(String, &'static str)> {
         let mut ended = Vec::new();
         self.0.retain(|rule| {
             if let Some(reason) = rule.end_reason(gate, now) {
@@ -285,8 +285,8 @@ mod tests {
     use crate::config::Config;
     use crate::gate::{Env, JobLog, Request};
 
-    fn time(seconds: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_900_000_000 + seconds, 0).unwrap()
+    fn time(seconds: i64) -> Timestamp {
+        Timestamp::from_unix(1_900_000_000 + seconds, 0).unwrap()
     }
 
     fn rule(project: &str, slots: u32, until: Until) -> Yield {

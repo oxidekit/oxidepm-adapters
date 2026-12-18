@@ -16,7 +16,7 @@ pub use yield_mode::{ProjectCaps, Until, Yield, Yields, DONE_GRACE_SECONDS};
 use std::collections::BTreeMap;
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use rustix::io::retry_on_intr;
 use rustix::rand::{getrandom, GetRandomFlags};
 use serde::{Deserialize, Serialize};
@@ -35,11 +35,11 @@ pub struct Ticket {
     pub lane: Option<String>,
     pub label: String,
     pub log_path: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub state: TicketState,
-    pub granted_at: Option<DateTime<Utc>>,
-    pub lease_expires_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub granted_at: Option<Timestamp>,
+    pub lease_expires_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
     pub exit_code: Option<i32>,
     pub outcome: Option<Outcome>,
     /// Per-ticket lease override, persisted while the ticket waits.
@@ -51,7 +51,7 @@ pub struct Ticket {
     #[serde(default = "first_attempt")]
     pub attempt: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_before: Option<DateTime<Utc>>,
+    pub not_before: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

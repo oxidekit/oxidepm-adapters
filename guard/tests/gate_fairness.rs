@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::slice::from_ref;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::gate::{Change, Env, Gate, Outcome, ProjectCaps, Request, TicketState};
 
-fn now(seconds: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(1_900_000_000 + seconds, 0).unwrap()
+fn now(seconds: i64) -> Timestamp {
+    Timestamp::from_unix(1_900_000_000 + seconds, 0).unwrap()
 }
 
 fn config(settings: &str) -> Config {
@@ -63,7 +63,7 @@ fn simulate(settings: &str) -> i64 {
         gate.submit(request("b", 1), now(0), &env).unwrap();
     }
 
-    let mut running: Vec<(DateTime<Utc>, String, String)> = Vec::new();
+    let mut running: Vec<(Timestamp, String, String)> = Vec::new();
     let mut finished = BTreeMap::from([("a".to_owned(), 0), ("b".to_owned(), 0)]);
     let mut minority_waits = Vec::new();
     let mut finish_times = BTreeMap::new();
@@ -86,7 +86,7 @@ fn simulate(settings: &str) -> i64 {
                 panic!("a completed job should have released its lease");
             };
             if ticket.project == "c" {
-                minority_waits.push((time - ticket.created_at).num_seconds());
+                minority_waits.push((time - ticket.created_at).as_secs());
             }
             running.push((now(second + 60), ticket.id, ticket.project));
         }
@@ -95,7 +95,7 @@ fn simulate(settings: &str) -> i64 {
 
     assert_eq!(finished["a"], 20);
     assert_eq!(finished["b"], 20);
-    assert!((finish_times["a"] - finish_times["b"]).num_seconds().abs() <= 60);
+    assert!((finish_times["a"] - finish_times["b"]).as_secs().abs() <= 60);
     assert!(running.is_empty());
     assert!(gate.snapshot().queued.is_empty());
     assert_eq!(minority_waits.len(), 3);

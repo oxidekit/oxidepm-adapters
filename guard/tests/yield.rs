@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env, Run};
 use serde_json::{json, Value};
 
@@ -214,9 +214,9 @@ fn restart_keeps_a_live_yield_and_drops_an_elapsed_one() {
         0o600
     );
     let before = list(&env);
-    let started: DateTime<Utc> = before[0]["started_at"].as_str().unwrap().parse().unwrap();
-    let until: DateTime<Utc> = before[0]["until"]["at"].as_str().unwrap().parse().unwrap();
-    assert_eq!(until - started, TimeDelta::hours(4));
+    let started: Timestamp = before[0]["started_at"].as_str().unwrap().parse().unwrap();
+    let until: Timestamp = before[0]["until"]["at"].as_str().unwrap().parse().unwrap();
+    assert_eq!(until - started, SignedDuration::from_hours(4));
     assert!(wait_for(5, || public(&env)["yields"][0]["project"] == "priority"));
     assert!(public(&env)["yields"][0].get("owner").is_none());
     let status = result(env.cli(&["--json", "guard", "status"]), 0);
@@ -256,12 +256,12 @@ fn restart_ends_a_done_yield_after_the_idle_grace() {
     let mut gate: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert!(gate["yield_idle_since"]["priority"].is_string());
     assert_eq!(gate["pending_history"], Value::Null);
-    let now = Utc::now();
-    gate["yield_idle_since"]["priority"] = json!(now - TimeDelta::minutes(2));
+    let now = Timestamp::now();
+    gate["yield_idle_since"]["priority"] = json!(now - SignedDuration::from_mins(2));
     fs::write(file, serde_json::to_vec(&gate).unwrap()).unwrap();
     let file = state_path(&env, "yield.json");
     let mut yields: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    yields["yields"][0]["started_at"] = json!(now - TimeDelta::minutes(3));
+    yields["yields"][0]["started_at"] = json!(now - SignedDuration::from_mins(3));
     fs::write(file, serde_json::to_vec(&yields).unwrap()).unwrap();
 
     enable(&env);

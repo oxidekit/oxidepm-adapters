@@ -261,7 +261,7 @@ const LANE_FLOOR: &str = "
 fn a_ticket_waits_for_the_mount_to_exit_hysteresis() {
     use std::time::{Duration, Instant};
 
-    use chrono::DateTime;
+    use oxidepm_time::Timestamp;
     use oxidepm_adapter_guard::config::Config;
     use oxidepm_adapter_guard::floors::{Evaluator, GuardLevel, Snapshot};
     use oxidepm_adapter_guard::gate::{Env, Gate, ProjectCaps, Request};
@@ -288,7 +288,7 @@ fn a_ticket_waits_for_the_mount_to_exit_hysteresis() {
             hold_reason: &|_| None,
             lane_hold_reason: &lane_hold_reason,
         };
-        let now = DateTime::from_timestamp(1_900_000_000 + second as i64, 0).unwrap();
+        let now = Timestamp::from_unix(1_900_000_000 + second as i64, 0).unwrap();
         let id = submitted.get_or_insert_with(|| {
             gate.submit(
                 Request {
@@ -444,7 +444,7 @@ fn hard_floor_is_published_and_audited_and_the_series_flushes() {
 fn hard_floor_notes_are_spaced_per_mount_across_restart() {
     use std::time::{Duration, Instant};
 
-    use chrono::{DateTime, TimeDelta};
+    use oxidepm_time::{SignedDuration, Timestamp};
     use oxidepm_adapter_guard::config::Config;
     use oxidepm_adapter_guard::floors::Evaluator;
     use oxidepm_adapter_guard::state::State;
@@ -452,7 +452,7 @@ fn hard_floor_notes_are_spaced_per_mount_across_restart() {
     let config = Config::parse(LANE_FLOOR).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let start = Instant::now();
-    let wall = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+    let wall = Timestamp::from_unix(1_900_000_000, 0).unwrap();
     let mut state = State::read(dir.path()).unwrap();
     let mut evaluator = Evaluator::new(&config, state.snapshot(), &At(start)).unwrap();
     let mut sample = |second, free| {
@@ -462,7 +462,7 @@ fn hard_floor_notes_are_spaced_per_mount_across_restart() {
                 dir.path(),
                 evaluator.snapshot(),
                 crossings,
-                wall + TimeDelta::seconds(second as i64),
+                wall + SignedDuration::from_secs(second as i64),
             )
             .unwrap()
     };
@@ -492,7 +492,7 @@ fn hard_floor_notes_are_spaced_per_mount_across_restart() {
                 dir.path(),
                 evaluator.snapshot(),
                 crossings,
-                wall + TimeDelta::seconds(second as i64),
+                wall + SignedDuration::from_secs(second as i64),
             )
             .unwrap()
     };

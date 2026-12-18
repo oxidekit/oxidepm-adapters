@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 
 use crate::config::GateConfig;
 
@@ -8,19 +8,19 @@ use super::{ProjectCaps, QueuedTicket};
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Priority {
-    Reserved(DateTime<Utc>, u64),
+    Reserved(Timestamp, u64),
     Ordinary(i128, u64),
 }
 
 pub(super) fn next(
     queued: &[QueuedTicket],
-    now: DateTime<Utc>,
+    now: Timestamp,
     config: &GateConfig,
     free: &BTreeMap<String, u64>,
     project_weight: &BTreeMap<String, u64>,
     project_caps: &ProjectCaps<'_>,
 ) -> Option<usize> {
-    let starvation = TimeDelta::seconds(config.starvation_seconds);
+    let starvation = SignedDuration::from_secs(config.starvation_seconds);
     let eligible = queued
         .iter()
         .enumerate()
@@ -59,7 +59,7 @@ pub(super) fn next(
                         .get(&ticket.project)
                         .copied()
                         .unwrap_or_default();
-                    let waited = (now - ticket.created_at).num_seconds().max(0);
+                    let waited = (now - ticket.created_at).as_secs().max(0);
                     let score = i128::from(weight) * i128::from(config.aging_seconds_per_slot)
                         - i128::from(waited);
                     Priority::Ordinary(score, ticket.seq)

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::{messages::ActorView, text::has_control};
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,7 @@ pub struct HoldRule {
     pub tag: String,
     pub reason: String,
     pub owner: ActorView,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 impl HoldRule {
@@ -22,7 +22,7 @@ impl HoldRule {
         self.owner.class == "system" && self.owner.label.starts_with("usage:")
     }
 
-    pub fn validate(&self, now: DateTime<Utc>) -> io::Result<()> {
+    pub fn validate(&self, now: Timestamp) -> io::Result<()> {
         if self.expires_at <= now {
             return Err(invalid("hold expiry must be in the future"));
         }
@@ -60,7 +60,7 @@ impl Holds {
         self.active.is_empty() && self.expired.is_empty() && self.apps.is_empty()
     }
 
-    pub(crate) fn expire(&mut self, now: DateTime<Utc>) {
+    pub(crate) fn expire(&mut self, now: Timestamp) {
         let mut expired: Vec<_> = self
             .active
             .extract_if(.., |hold| hold.expires_at <= now)
@@ -77,7 +77,7 @@ pub struct AppHold {
     pub name: String,
     pub tag: String,
     pub reason: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 #[cfg(test)]
@@ -92,12 +92,12 @@ mod tests {
         ));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn parts(time: DateTime<Utc>) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+    fn parts(time: Timestamp) -> (i64, u32) {
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     #[test]

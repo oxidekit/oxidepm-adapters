@@ -5,9 +5,9 @@ use std::fs::OpenOptions;
 use std::io::{self, BufReader, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_core::approval::{payload_digest, valid_id};
 use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
@@ -25,14 +25,14 @@ const MAX_STATE_BYTES: u64 = 128 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct OverrideTime {
-    pub wall: DateTime<Utc>,
+    pub wall: Timestamp,
     pub monotonic: Instant,
 }
 
 impl OverrideTime {
     pub fn now() -> Self {
         Self {
-            wall: Utc::now(),
+            wall: Timestamp::now(),
             monotonic: Instant::now(),
         }
     }
@@ -41,11 +41,11 @@ impl OverrideTime {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct OverrideRequest {
     minutes: u32,
-    requested_at: DateTime<Utc>,
+    requested_at: Timestamp,
 }
 
 impl OverrideRequest {
-    pub fn new(minutes: u32, requested_at: DateTime<Utc>) -> Result<Self, &'static str> {
+    pub fn new(minutes: u32, requested_at: Timestamp) -> Result<Self, &'static str> {
         if !Self::valid_minutes(minutes) {
             return Err("Override minutes must be between 1 and 60.");
         }
@@ -64,7 +64,7 @@ impl OverrideRequest {
         struct Payload {
             kind: &'static str,
             minutes: u32,
-            requested_at: DateTime<Utc>,
+            requested_at: Timestamp,
         }
 
         let payload = serde_json::to_string(&Payload {
@@ -85,7 +85,7 @@ impl OverrideRequest {
 pub struct PendingOverride {
     #[serde(flatten)]
     pub request: OverrideRequest,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     #[serde(default)]
     pub decision_seen: bool,
 }
@@ -94,13 +94,13 @@ pub struct PendingOverride {
 pub struct ActiveOverride {
     pub approval_id: String,
     minutes: u32,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
 }
 
 impl ActiveOverride {
-    pub fn expires_at(&self) -> DateTime<Utc> {
+    pub fn expires_at(&self) -> Timestamp {
         self.started_at
-            .checked_add_signed(TimeDelta::minutes(i64::from(self.minutes)))
+            .checked_add(SignedDuration::from_mins(i64::from(self.minutes)))
             .unwrap_or(self.started_at)
     }
 }
@@ -177,7 +177,7 @@ impl Overrides {
             if now.wall < active.started_at {
                 return None;
             }
-            let remaining = (active.expires_at() - now.wall).to_std().ok()?;
+            let remaining = Duration::try_from(active.expires_at() - now.wall).ok()?;
             now.monotonic.checked_add(remaining)
         });
         Ok(Self {
@@ -221,8 +221,7 @@ impl Overrides {
         };
         self.persisted.pending.remove(&active.approval_id);
         self.deadline = now.monotonic.checked_add(
-            TimeDelta::minutes(i64::from(active.minutes))
-                .to_std()
+            Duration::try_from(SignedDuration::from_mins(i64::from(active.minutes)))
                 .expect("valid override minutes"),
         );
         self.persisted.active = Some(active.clone());
@@ -304,11 +303,11 @@ mod tests {
         state.save(dir.path()).unwrap();
 
         let before = OverrideTime {
-            wall: now.wall + TimeDelta::seconds(59),
+            wall: now.wall + SignedDuration::from_secs(59),
             monotonic: now.monotonic + Duration::from_secs(59),
         };
         let until = OverrideTime {
-            wall: now.wall + TimeDelta::minutes(1),
+            wall: now.wall + SignedDuration::from_mins(1),
             monotonic: now.monotonic + Duration::from_secs(60),
         };
         assert!(state.active(before).is_some());
@@ -381,7 +380,7 @@ mod tests {
         assert!(!during.frozen);
         assert_eq!(during.slots["build"], 1);
         let deadline = OverrideTime {
-            wall: now.wall + TimeDelta::minutes(1),
+            wall: now.wall + SignedDuration::from_mins(1),
             monotonic: now.monotonic + Duration::from_secs(60),
         };
         let ended = state.gate_env(env(), &status, deadline);

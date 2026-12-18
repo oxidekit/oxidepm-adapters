@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_guard::holds::{AppHold, HoldRule};
 use oxidepm_adapter_guard::state::State;
 use oxidepm_adapter_sdk::Host;
@@ -19,8 +19,8 @@ use crate::{explain, Guard};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const RATE_LIMIT_DELAY: Duration = Duration::from_secs(12);
-const LEASE_LIMIT: TimeDelta = TimeDelta::hours(24);
-const RENEW_BEFORE: TimeDelta = TimeDelta::hours(1);
+const LEASE_LIMIT: SignedDuration = SignedDuration::from_hours(24);
+const RENEW_BEFORE: SignedDuration = SignedDuration::from_hours(1);
 const OTHER_OWNER: &str = "active hold belongs to another actor";
 
 #[derive(Clone)]
@@ -48,7 +48,7 @@ struct AppStatus {
     id: u32,
     name: String,
     hold_reason: Option<String>,
-    hold_until: Option<DateTime<Utc>>,
+    hold_until: Option<Timestamp>,
     wait_reason: Option<String>,
 }
 
@@ -191,7 +191,7 @@ impl Admission {
     }
 
     async fn sync(&self, view: &mut HoldStatus) -> Result<(), String> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let tracked = {
             let mut state = self.store.state.lock().unwrap();
             state
@@ -276,7 +276,7 @@ impl Admission {
         rule: Option<&HoldRule>,
         view: &mut HoldStatus,
     ) -> Result<(), String> {
-        let Some(rule) = rule.filter(|rule| rule.expires_at > Utc::now()) else {
+        let Some(rule) = rule.filter(|rule| rule.expires_at > Timestamp::now()) else {
             if previous.is_none() {
                 return Ok(());
             }
@@ -293,7 +293,7 @@ impl Admission {
             view.hold_issues.insert(app.id, app.issue(OTHER_OWNER));
             return Ok(());
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         if previous.is_some_and(|hold| app.shows(hold) && lease_covers(hold, rule, now)) {
             return Ok(());
         }
@@ -433,7 +433,7 @@ impl Guard {
             .find(|hold| app.shows(hold))
             .cloned();
         drop(tracked);
-        let rules = self.store.active_holds(Utc::now());
+        let rules = self.store.active_holds(Timestamp::now());
         if let Some(hold) = guard_hold {
             // An applied hold can outlive a lifted rule until the next admission sync.
             let applied = rules
@@ -506,7 +506,7 @@ impl Guard {
     }
 }
 
-fn lease_covers(hold: &AppHold, rule: &HoldRule, now: DateTime<Utc>) -> bool {
+fn lease_covers(hold: &AppHold, rule: &HoldRule, now: Timestamp) -> bool {
     hold.tag == rule.tag
         && hold.reason == rule.reason
         && (hold.expires_at == rule.expires_at
@@ -520,7 +520,7 @@ mod tests {
 
     #[test]
     fn renews_a_lease_that_ends_before_the_rule() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut rule = HoldRule {
             tag: "build".into(),
             reason: "Maintenance".into(),
@@ -528,7 +528,7 @@ mod tests {
                 class: "human".into(),
                 label: "cli".into(),
             },
-            expires_at: now + TimeDelta::days(2),
+            expires_at: now + SignedDuration::from_hours(2 * 24),
         };
         let hold = AppHold {
             name: "worker".into(),

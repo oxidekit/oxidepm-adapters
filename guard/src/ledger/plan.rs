@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use rustix::fs::{
     fchmod, flock, fstat, fsync, mkdirat, open, openat2, renameat_with, statat, statx, unlinkat,
     AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, Stat,
@@ -133,7 +133,7 @@ impl CleanConfig {
 #[serde(deny_unknown_fields)]
 pub struct Plan {
     pub plan_id: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub policy: CleanConfig,
     pub items: Vec<PlanItem>,
     pub total_expected_bytes: u64,
@@ -178,7 +178,7 @@ impl Plan {
         ledger: &LedgerConfig,
         protection: &Protection,
         owner_home: &Path,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Self, ConfigError> {
         let policy = CleanConfig::for_ledger(ledger, owner_home)?;
         let mut plan = Self {

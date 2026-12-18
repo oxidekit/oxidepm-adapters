@@ -1,7 +1,7 @@
 use std::fs;
 use std::process::Command;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_core::{AppSpec, Runtime};
 use oxidepm_runtime_testkit::{core_bins, wait_for, Adapter, Env};
@@ -71,12 +71,12 @@ const SETTINGS: &str = r#"
 #[test]
 fn records_one_batch_with_receive_times_and_publishes_the_usage_view() {
     let env = guard_env();
-    let before = Utc::now();
+    let before = Timestamp::now();
     let result = guard(
         &env,
         &["guard", "usage", "set", "writers=97.1", "checks=12.3"],
     );
-    let after = Utc::now();
+    let after = Timestamp::now();
     let usage = &result["usage"];
     assert_eq!(usage["meters"]["writers"]["level"], "critical");
     assert_eq!(
@@ -87,9 +87,9 @@ fn records_one_batch_with_receive_times_and_publishes_the_usage_view() {
         5
     );
     assert_eq!(usage["meters"]["checks"]["fired_levels"], json!([]));
-    let received: DateTime<Utc> =
+    let received: Timestamp =
         serde_json::from_value(usage["meters"]["writers"]["received_at"].clone()).unwrap();
-    assert!((before..=after).contains(&received), "{received}");
+    assert!((before..=after).contains(&received), "{received:?}");
     assert_eq!(usage["meters"]["checks"]["received_at"], json!(received));
     assert_eq!(usage["meters"]["writers"]["percent"], json!(97.1));
     assert_eq!(usage["meters"]["checks"]["percent"], json!(12.3));
@@ -211,7 +211,7 @@ fn releases_a_waiting_app_and_leaves_a_rule_from_a_person_in_place() {
     assert!(app_status(&env, id)["hold_reason"].is_null());
 
     set_writers(&env, "95.5");
-    let expires = (Utc::now() + TimeDelta::hours(2)).to_rfc3339();
+    let expires = (Timestamp::now() + SignedDuration::from_hours(2)).rfc3339_plus00();
     let manual = guard(
         &env,
         &[
@@ -261,7 +261,7 @@ fn restart_keeps_crossings_and_clears_a_meter_that_went_stale_offline() {
     disable();
     let path = env.adapter_state_dir("guard").join("usage.json");
     let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    saved["meters"]["writers"]["received_at"] = json!(Utc::now() - TimeDelta::minutes(31));
+    saved["meters"]["writers"]["received_at"] = json!(Timestamp::now() - SignedDuration::from_mins(31));
     fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
     assert_eq!(app_status(&env, id)["hold_reason"], reason);
     enable();

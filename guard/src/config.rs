@@ -116,8 +116,8 @@ impl UsageConfig {
         Ok(())
     }
 
-    pub(crate) fn stale_after(&self) -> chrono::TimeDelta {
-        chrono::TimeDelta::minutes(i64::from(self.stale_after_minutes))
+    pub(crate) fn stale_after(&self) -> oxidepm_time::SignedDuration {
+        oxidepm_time::SignedDuration::from_mins(i64::from(self.stale_after_minutes))
     }
 
     pub(crate) fn stop_writers(&self) -> Option<(Percent, &str)> {

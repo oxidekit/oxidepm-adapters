@@ -4,7 +4,7 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +13,7 @@ use crate::holds::{AppHold, HoldRule, Holds};
 
 const STATE_FILE: &str = "state.json";
 const SCHEMA_VERSION: u64 = 2;
-const DISK_NOTE_INTERVAL: TimeDelta = TimeDelta::seconds(30);
+const DISK_NOTE_INTERVAL: SignedDuration = SignedDuration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -22,7 +22,7 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Holds::is_empty")]
     holds: Holds,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    disk_notes: BTreeMap<String, DateTime<Utc>>,
+    disk_notes: BTreeMap<String, Timestamp>,
 }
 
 impl State {
@@ -101,7 +101,7 @@ impl State {
         state_dir: &Path,
         snapshot: Snapshot,
         crossings: Vec<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> io::Result<Vec<String>> {
         if crossings.is_empty() {
             self.save(state_dir, snapshot)?;
@@ -127,7 +127,7 @@ impl State {
         &mut self,
         state_dir: &Path,
         mut hold: HoldRule,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> io::Result<()> {
         hold.validate(now)?;
         hold.reason = hold.reason.trim().to_owned();
@@ -136,14 +136,14 @@ impl State {
         self.commit(state_dir, next)
     }
 
-    pub fn active_holds(&self, now: DateTime<Utc>) -> impl Iterator<Item = &HoldRule> {
+    pub fn active_holds(&self, now: Timestamp) -> impl Iterator<Item = &HoldRule> {
         self.holds
             .active
             .iter()
             .filter(move |hold| hold.expires_at > now)
     }
 
-    pub fn expire_holds(&mut self, state_dir: &Path, now: DateTime<Utc>) -> io::Result<()> {
+    pub fn expire_holds(&mut self, state_dir: &Path, now: Timestamp) -> io::Result<()> {
         if self.holds.active.iter().any(|hold| hold.expires_at <= now) {
             let mut next = self.clone();
             next.holds.expire(now);
@@ -156,7 +156,7 @@ impl State {
         &mut self,
         state_dir: &Path,
         tag: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> io::Result<usize> {
         let mut next = self.clone();
         next.holds.expire(now);
@@ -174,7 +174,7 @@ impl State {
         &mut self,
         state_dir: &Path,
         desired: &[HoldRule],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> io::Result<bool> {
         for rule in desired {
             rule.validate(now)?;

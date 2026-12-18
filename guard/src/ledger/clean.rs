@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use rustix::fs::{fstat, fstatfs, statat, unlinkat, AtFlags, Dir, FileType, OFlags, Stat};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -426,7 +426,7 @@ impl<'a> Snapshot<'a> {
             protection,
             owner_home_id: self.owner_home_id,
             min_days,
-            now: Utc::now(),
+            now: Timestamp::now(),
         })
     }
 }
@@ -435,7 +435,7 @@ struct Rules {
     protection: Protection,
     owner_home_id: Option<FileId>,
     min_days: u32,
-    now: DateTime<Utc>,
+    now: Timestamp,
 }
 
 impl Rules {
@@ -448,8 +448,8 @@ impl Rules {
             return Err(Problem::Protected(path.to_owned()));
         }
         if self.min_days > 0 {
-            let modified = DateTime::from_timestamp(stat.st_mtime, stat.st_mtime_nsec as u32);
-            if modified.is_none_or(|time| (self.now - time).num_days() < i64::from(self.min_days)) {
+            let modified = Timestamp::from_unix(stat.st_mtime, stat.st_mtime_nsec as u32);
+            if modified.is_none_or(|time| (self.now - time).as_secs() / 86_400 < i64::from(self.min_days)) {
                 return Err(Problem::Recent(path.to_owned()));
             }
         }

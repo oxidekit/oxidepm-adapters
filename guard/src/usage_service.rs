@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_guard::config::UsageConfig;
 use oxidepm_adapter_guard::holds::HoldRule;
 use oxidepm_adapter_guard::state::State;
@@ -52,12 +52,12 @@ fn read(dir: &Path) -> Result<UsageTracker, String> {
 }
 
 impl Store {
-    pub fn usage_status(&self, now: DateTime<Utc>) -> UsageStatus {
+    pub fn usage_status(&self, now: Timestamp) -> UsageStatus {
         let tracker = self.usage.tracker.lock().unwrap();
         tracker.status(&self.usage.settings, now)
     }
 
-    pub fn rules_and_usage(&self, now: DateTime<Utc>) -> (Vec<HoldRule>, UsageStatus) {
+    pub fn rules_and_usage(&self, now: Timestamp) -> (Vec<HoldRule>, UsageStatus) {
         let tracker = self.usage.tracker.lock().unwrap();
         (
             self.effective_holds(&tracker, now),
@@ -65,12 +65,12 @@ impl Store {
         )
     }
 
-    pub fn active_holds(&self, now: DateTime<Utc>) -> Vec<HoldRule> {
+    pub fn active_holds(&self, now: Timestamp) -> Vec<HoldRule> {
         let tracker = self.usage.tracker.lock().unwrap();
         self.effective_holds(&tracker, now)
     }
 
-    fn effective_holds(&self, tracker: &UsageTracker, now: DateTime<Utc>) -> Vec<HoldRule> {
+    fn effective_holds(&self, tracker: &UsageTracker, now: Timestamp) -> Vec<HoldRule> {
         let desired = tracker.hold_rules(&self.usage.settings, now);
         // Filter stale rules while their removal is waiting to reach disk.
         self.state
@@ -84,7 +84,7 @@ impl Store {
 
     pub fn refresh_usage(&self) -> Result<bool, String> {
         let mut tracker = self.usage.tracker.lock().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut next = tracker.clone();
         next.advance(&self.usage.settings, &BTreeMap::new(), now)?;
         let changed = self.save_usage(&mut tracker, next)?;
@@ -99,7 +99,7 @@ impl Store {
         dry_run: bool,
     ) -> Result<UsageChange, String> {
         let mut tracker = self.usage.tracker.lock().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut next = tracker.clone();
         let events = next.advance(&self.usage.settings, &readings, now)?;
         let holds = next.hold_rules(&self.usage.settings, now);
@@ -153,7 +153,7 @@ impl Store {
         &self,
         state: &mut State,
         holds: &[HoldRule],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<bool, String> {
         state
             .sync_usage_holds(&self.dir, holds, now)

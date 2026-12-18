@@ -217,11 +217,11 @@ fn a_person_approves_one_use_at_throttled_capacity() {
     assert_eq!(row["subject"], SUBJECT);
     assert_eq!(row["purpose"], REASON);
     assert_eq!(row["subject_sha256"], payload_digest(&canonical));
-    let created: chrono::DateTime<chrono::Utc> =
+    let created: oxidepm_time::Timestamp =
         row["created_at"].as_str().unwrap().parse().unwrap();
-    let expires: chrono::DateTime<chrono::Utc> =
+    let expires: oxidepm_time::Timestamp =
         row["expires_at"].as_str().unwrap().parse().unwrap();
-    assert_eq!((expires - created).num_seconds(), 600);
+    assert_eq!((expires - created).as_secs(), 600);
     assert!(wait_for(5, || fixture.notes() == 1));
     refused(fixture.apply(&id), "E_GUARD_APPROVAL_PENDING");
     assert_eq!(fixture.state(), pending);

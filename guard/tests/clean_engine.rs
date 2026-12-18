@@ -3,7 +3,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_guard::config::{Config, LedgerConfig};
 use oxidepm_adapter_guard::ledger::clean::{CleanReport, Cleaner, Hooks, Outcome};
 use oxidepm_adapter_guard::ledger::lane_states::{LaneRecord, LaneState, LaneStates};
@@ -22,7 +22,7 @@ struct Fixture {
     policy: CleanConfig,
     report: Report,
     states: LaneStates,
-    now: chrono::DateTime<Utc>,
+    now: Timestamp,
 }
 
 impl Fixture {
@@ -46,7 +46,7 @@ impl Fixture {
             state_dir,
             report: Report::default(),
             states: LaneStates::default(),
-            now: Utc::now(),
+            now: Timestamp::now(),
         }
     }
 
@@ -69,7 +69,7 @@ impl Fixture {
         self.plan_at(self.now)
     }
 
-    fn plan_at(&self, now: chrono::DateTime<Utc>) -> Plan {
+    fn plan_at(&self, now: Timestamp) -> Plan {
         Plan::build(
             &self.report,
             &self.states,
@@ -213,7 +213,7 @@ fn digest_depends_on_the_plan_content() {
     let mut fixture = Fixture::new();
     fixture.lane("build");
     let first = fixture.plan();
-    let mut later = fixture.plan_at(fixture.now + TimeDelta::hours(1));
+    let mut later = fixture.plan_at(fixture.now + SignedDuration::from_hours(1));
     assert_ne!(first.plan_id, later.plan_id);
     assert_ne!(first.created_at, later.created_at);
     assert_eq!(first.digest().len(), 64);
@@ -230,7 +230,7 @@ fn saved_plans_are_private_and_keep_the_five_newest() {
     assert!(fixture.state_dir.starts_with(fixture.temp.path()));
     let mut saved = Vec::new();
     for second in 0..7 {
-        let plan = fixture.plan_at(fixture.now + TimeDelta::seconds(second));
+        let plan = fixture.plan_at(fixture.now + SignedDuration::from_secs(second));
         plan.save(&fixture.state_dir).unwrap();
         let stored = fixture
             .state_dir

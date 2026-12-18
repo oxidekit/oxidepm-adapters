@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::{GuardLevel, Status};
 use oxidepm_adapter_guard::gate::override_mode::{OverrideTime, Overrides};
@@ -66,13 +66,13 @@ impl Scheduler {
         }
     }
 
-    fn active_yields(&self, now: DateTime<Utc>) -> Yields {
+    fn active_yields(&self, now: Timestamp) -> Yields {
         let mut yields = self.yields.clone();
         yields.expire(&self.gate, now);
         yields
     }
 
-    fn expire(&mut self, dir: &Path, now: DateTime<Utc>) -> Result<bool, String> {
+    fn expire(&mut self, dir: &Path, now: Timestamp) -> Result<bool, String> {
         let mut next = self.yields.clone();
         let ended = next.expire(&self.gate, now);
         self.commit_yields(dir, next, ended)
@@ -212,7 +212,7 @@ impl GateService {
             let dry_run = permit.is_none();
             let _permit = permit;
             let mut live = service.scheduler.lock().unwrap();
-            let now = Utc::now();
+            let now = Timestamp::now();
             let mut next = live.yields.clone();
             let ended = next.expire(&live.gate, now);
             let writing = !dry_run && !matches!(command, YieldCommand::List);

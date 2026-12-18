@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use serde::Serialize;
 
 use super::cache::{Accuracy, Reach};
@@ -25,12 +25,12 @@ impl<'a> ReclaimRow<'a> {
         lane: &'a LaneReport,
         state: Option<LaneState>,
         min_age_days: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         let figure = lane.figure.as_ref();
         let age_days = figure
             .and_then(|figure| figure.newest_modified)
-            .map(|modified| (now - modified).num_days().max(0));
+            .map(|modified| ((now - modified).as_secs() / 86_400).max(0));
         let protected_hits = figure.map_or(&[][..], |figure| figure.protected_hits.as_slice());
         let allocated_bytes = figure.map_or(0, |figure| figure.allocated_bytes);
         let own_bytes = figure.and_then(|figure| figure.own_bytes);
@@ -78,7 +78,7 @@ pub fn rows<'a>(
     report: &'a Report,
     states: &LaneStates,
     min_age_days: u32,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<ReclaimRow<'a>> {
     let mut rows: Vec<_> = report
         .lanes
@@ -108,7 +108,7 @@ impl Report {
         &'a self,
         states: &LaneStates,
         ledger: &crate::config::LedgerConfig,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<ReclaimRow<'a>> {
         rows(self, states, ledger.reclaim_age_days(), now)
     }

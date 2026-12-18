@@ -1,6 +1,6 @@
 use std::fs;
 
-use chrono::{Duration, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_runtime_testkit::{Adapter, Env};
 use serde_json::Value;
 
@@ -16,12 +16,12 @@ fn guard() -> Env {
 fn write_report(env: &Env, name: &str, age_minutes: i64, body: &str) {
     let directory = env.adapter_state_dir("guard").join("chunks");
     fs::create_dir_all(&directory).unwrap();
-    let time = Utc::now() - Duration::minutes(age_minutes);
+    let time = Timestamp::now() - SignedDuration::from_mins(age_minutes);
     fs::write(
         directory.join(name),
         format!(
             "generated={} command=/usr/bin/btrfs filesystem usage -b /mnt/build\n{body}",
-            time.to_rfc3339()
+            time.rfc3339_plus00()
         ),
     )
     .unwrap();

@@ -4,7 +4,7 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::text::has_control;
 use oxidepm_core::fsutil::write_atomic;
 use oxidepm_core::validate::check_tag;
@@ -31,7 +31,7 @@ pub struct Gate {
     queued: Vec<QueuedTicket>,
     running: Vec<Ticket>,
     pending_history: VecDeque<Ticket>,
-    yield_idle_since: BTreeMap<String, DateTime<Utc>>,
+    yield_idle_since: BTreeMap<String, Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -68,7 +68,7 @@ struct Persisted<T> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_history: Vec<T>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    yield_idle_since: BTreeMap<String, DateTime<Utc>>,
+    yield_idle_since: BTreeMap<String, Timestamp>,
 }
 
 impl Gate {
@@ -177,7 +177,7 @@ impl Gate {
     pub fn submit(
         &mut self,
         request: Request,
-        now: DateTime<Utc>,
+        now: Timestamp,
         env: &Env<'_>,
     ) -> Result<Submitted, GateError> {
         let ceiling = self.ceilings.get(&request.class).ok_or_else(|| {
@@ -249,7 +249,7 @@ impl Gate {
     }
 
     /// Reclaim expired leases, refresh queue reasons, and grant available slots.
-    pub fn tick(&mut self, now: DateTime<Utc>, env: &Env<'_>) -> Vec<Change> {
+    pub fn tick(&mut self, now: Timestamp, env: &Env<'_>) -> Vec<Change> {
         let mut changes: Vec<_> = self
             .running
             .extract_if(.., |ticket| lease::expired(ticket, now))
@@ -338,7 +338,7 @@ impl Gate {
         &mut self,
         id: &str,
         exit_code: Option<i32>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Change, GateError> {
         let index = self.live_lease(id, now)?;
         let outcome = match exit_code {
@@ -356,7 +356,7 @@ impl Gate {
         id: &str,
         exit_code: i32,
         next_log: Option<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<RetryRelease, GateError> {
         let index = self.live_lease(id, now)?;
         let current = &self.running[index];
@@ -397,8 +397,8 @@ impl Gate {
         }
         next.created_at = now;
         next.not_before = Some(
-            now.checked_add_signed(delay)
-                .unwrap_or(DateTime::<Utc>::MAX_UTC),
+            now.checked_add(delay)
+                .unwrap_or(Timestamp::MAX),
         );
         next.state = TicketState::Queued;
         next.granted_at = None;
@@ -423,15 +423,15 @@ impl Gate {
         &mut self,
         id: &str,
         extra_seconds: i64,
-        now: DateTime<Utc>,
-    ) -> Result<DateTime<Utc>, GateError> {
+        now: Timestamp,
+    ) -> Result<Timestamp, GateError> {
         let index = self.live_lease(id, now)?;
         lease::validate_duration(extra_seconds)?;
         Ok(lease::renew(&mut self.running[index], extra_seconds, now))
     }
 
     /// Remove a waiting ticket. A running ticket stays leased until release or expiry.
-    pub fn cancel(&mut self, id: &str, now: DateTime<Utc>) -> Result<Change, GateError> {
+    pub fn cancel(&mut self, id: &str, now: Timestamp) -> Result<Change, GateError> {
         if let Some(index) = self.queued.iter().position(|entry| entry.ticket.id == id) {
             let ticket = self.queued.remove(index).ticket;
             let change = ticket.finish(now, None, Outcome::Cancelled);
@@ -476,7 +476,7 @@ impl Gate {
         }
     }
 
-    pub(super) fn yield_idle_since(&self, project: &str) -> Option<DateTime<Utc>> {
+    pub(super) fn yield_idle_since(&self, project: &str) -> Option<Timestamp> {
         self.yield_idle_since.get(project).copied()
     }
 
@@ -493,7 +493,7 @@ impl Gate {
             .collect()
     }
 
-    fn live_lease(&self, id: &str, now: DateTime<Utc>) -> Result<usize, GateError> {
+    fn live_lease(&self, id: &str, now: Timestamp) -> Result<usize, GateError> {
         if let Some(index) = self.running.iter().position(|ticket| ticket.id == id) {
             if lease::expired(&self.running[index], now) {
                 return Err(GateError::state("ticket lease has expired"));
@@ -688,7 +688,7 @@ impl Ticket {
         Ok(())
     }
 
-    fn finish(mut self, now: DateTime<Utc>, exit_code: Option<i32>, outcome: Outcome) -> Change {
+    fn finish(mut self, now: Timestamp, exit_code: Option<i32>, outcome: Outcome) -> Change {
         self.state = TicketState::Done;
         self.not_before = None;
         self.finished_at = Some(now);
@@ -700,7 +700,7 @@ impl Ticket {
 
 fn queue_reason(
     ticket: &Ticket,
-    now: DateTime<Utc>,
+    now: Timestamp,
     ceilings: &BTreeMap<String, u32>,
     busy_mutexes: &BTreeSet<String>,
     env: &Env<'_>,

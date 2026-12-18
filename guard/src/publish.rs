@@ -10,7 +10,7 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::{Precision, SignedDuration, Timestamp};
 use oxidepm_core::fsutil::write_atomic;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +43,7 @@ pub struct PublicStatus {
     pub schema_version: u32,
     /// RFC 3339 UTC time of this snapshot.
     #[serde(with = "rfc3339")]
-    pub written_at: DateTime<Utc>,
+    pub written_at: Timestamp,
     /// Guard's sample interval. The file is rewritten at least this often.
     pub interval_seconds: u32,
     /// Older snapshots use three sample intervals when this field is absent.
@@ -77,7 +77,7 @@ pub struct PublicLane {
     pub allocated_bytes: Option<u64>,
     pub own_bytes: Option<u64>,
     pub accuracy: Option<Accuracy>,
-    pub scanned_at: Option<DateTime<Utc>>,
+    pub scanned_at: Option<Timestamp>,
     pub state: PublicLaneState,
 }
 
@@ -107,7 +107,7 @@ impl From<LaneState> for PublicLaneState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicOverride {
     #[serde(with = "rfc3339")]
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 /// Slot numbers of one pool. `limit` is the number `guard gate` prints.
@@ -124,7 +124,7 @@ pub struct PoolSlots {
 pub struct PublicHold {
     pub tag: String,
     #[serde(with = "rfc3339")]
-    pub expires: DateTime<Utc>,
+    pub expires: Timestamp,
 }
 
 /// An active yield, without the actor who started it.
@@ -135,13 +135,13 @@ pub struct PublicYield {
     #[serde(deserialize_with = "read_yield_end")]
     pub until: Until,
     #[serde(with = "rfc3339")]
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
 }
 
 fn read_yield_end<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Until, D::Error> {
     #[derive(Deserialize)]
     struct End {
-        at: Option<DateTime<Utc>>,
+        at: Option<Timestamp>,
         done: Option<Done>,
     }
 
@@ -189,11 +189,11 @@ pub struct PublicLease {
     pub class: String,
     pub weight: u32,
     #[serde(with = "rfc3339")]
-    pub lease_expires: DateTime<Utc>,
+    pub lease_expires: Timestamp,
 }
 
 impl PublicGate {
-    pub fn new(snapshot: Snapshot<'_>, now: DateTime<Utc>) -> Self {
+    pub fn new(snapshot: Snapshot<'_>, now: Timestamp) -> Self {
         Self {
             queue: snapshot
                 .queued
@@ -209,7 +209,7 @@ impl PublicGate {
                         .as_deref()
                         .unwrap_or("waiting_for_slots")
                         .into(),
-                    waited_seconds: (now - entry.ticket.created_at).num_seconds().max(0),
+                    waited_seconds: (now - entry.ticket.created_at).as_secs().max(0),
                 })
                 .collect(),
             running: snapshot
@@ -250,7 +250,7 @@ impl PublicGate {
                 entry.class,
                 entry
                     .lease_expires
-                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+                    .rfc3339(Precision::Auto)
             );
         }
         text
@@ -266,7 +266,7 @@ impl PublicStatus {
         status: &Status,
         holds: &[HoldRule],
         interval_seconds: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         let mut holds: Vec<_> = holds
             .iter()
@@ -462,7 +462,7 @@ pub enum Reading {
 
 /// Read the snapshot at `path`, judging its age against `now`.
 /// Stale, missing and invalid all mean the numbers are unknown.
-pub fn read(path: &Path, now: DateTime<Utc>) -> Reading {
+pub fn read(path: &Path, now: Timestamp) -> Reading {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Reading::Missing,
@@ -488,9 +488,9 @@ pub fn read(path: &Path, now: DateTime<Utc>) -> Reading {
         ));
     }
     let interval = Duration::from_secs(u64::from(status.interval_seconds.max(1)));
-    let age = match (now - status.written_at).to_std() {
+    let age = match Duration::try_from(now - status.written_at) {
         Ok(age) => age,
-        Err(_) if status.written_at - now <= chrono::TimeDelta::from_std(interval).unwrap() => {
+        Err(_) if status.written_at - now <= SignedDuration::try_from(interval).unwrap() => {
             Duration::ZERO
         }
         Err(_) => return Reading::Invalid("written in the future".into()),
@@ -506,25 +506,22 @@ pub fn read(path: &Path, now: DateTime<Utc>) -> Reading {
 }
 
 mod rfc3339 {
-    use chrono::{DateTime, SecondsFormat, Utc};
+    use oxidepm_time::{Precision, Timestamp};
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(time: &DateTime<Utc>, out: S) -> Result<S::Ok, S::Error> {
-        out.serialize_str(&time.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+    pub fn serialize<S: Serializer>(time: &Timestamp, out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_str(&time.rfc3339(Precision::Auto))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<DateTime<Utc>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Timestamp, D::Error> {
         let text = String::deserialize(input)?;
-        DateTime::parse_from_rfc3339(&text)
-            .map(|time| time.to_utc())
-            .map_err(serde::de::Error::custom)
+        Timestamp::parse_rfc3339(&text).map_err(serde::de::Error::custom)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -589,7 +586,7 @@ mod tests {
         assert!(publisher.publish(status(3), start + second * 12).unwrap());
         // The write time alone is not a change.
         let mut later = status(3);
-        later.written_at += TimeDelta::seconds(5);
+        later.written_at += SignedDuration::from_secs(5);
         assert!(status(3).same_content(&later));
     }
 
@@ -600,7 +597,7 @@ mod tests {
         let written = status(4);
         publisher.publish(written.clone(), Instant::now()).unwrap();
         let path = dir.path().join(FILE_NAME);
-        let at = |seconds| written.written_at + TimeDelta::seconds(seconds);
+        let at = |seconds| written.written_at + SignedDuration::from_secs(seconds);
         assert!(matches!(read(&path, at(30)), Reading::Fresh(_)));
         assert_eq!(
             read(&path, at(31)),
@@ -617,7 +614,7 @@ mod tests {
     fn a_missing_or_damaged_file_is_reported_not_raised() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert_eq!(read(&path, now), Reading::Missing);
         for bytes in [
             &b""[..],
@@ -657,12 +654,12 @@ mod tests {
         ));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn parts(time: DateTime<Utc>) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+    fn parts(time: Timestamp) -> (i64, u32) {
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_guard::approvals::{ApprovalError, ApprovalSubject};
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::ledger::clean::{CleanReport, Cleaner, Hooks, Outcome};
@@ -315,7 +315,7 @@ impl Guard {
                     &config.ledger,
                     &protection,
                     home,
-                    Utc::now(),
+                    Timestamp::now(),
                 )
                 .map_err(|error| error.to_string())?;
                 let digest = plan.digest();

@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_core::fsutil::write_atomic;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
@@ -115,7 +115,7 @@ pub struct UsageEvent {
     pub percent: Percent,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threshold: Option<Percent>,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 impl UsageEvent {
@@ -142,7 +142,7 @@ pub struct UsageStatus {
 pub struct MeterStatus {
     pub percent: Option<Percent>,
     pub age_seconds: Option<i64>,
-    pub received_at: Option<DateTime<Utc>>,
+    pub received_at: Option<Timestamp>,
     pub level: Level,
     pub stale: bool,
     pub fired_levels: BTreeSet<Threshold>,
@@ -157,7 +157,7 @@ pub struct UsageTracker {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Meter {
     percent: Percent,
-    received_at: DateTime<Utc>,
+    received_at: Timestamp,
     fired: BTreeSet<Threshold>,
     reset_window: Option<i64>,
     stale_reported: bool,
@@ -168,7 +168,7 @@ struct Meter {
 struct WriterLease {
     tag: String,
     threshold: Percent,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 
 impl UsageTracker {
@@ -206,7 +206,7 @@ impl UsageTracker {
         &mut self,
         settings: &BTreeMap<String, UsageConfig>,
         readings: &BTreeMap<String, Percent>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<UsageEvent>, String> {
         for label in readings.keys() {
             if !settings.contains_key(label) {
@@ -218,7 +218,7 @@ impl UsageTracker {
         for (label, config) in settings {
             let window = config
                 .reset_hour_utc
-                .map(|hour| (now.timestamp() - i64::from(hour) * 3600).div_euclid(86_400));
+                .map(|hour| (now.unix_seconds() - i64::from(hour) * 3600).div_euclid(86_400));
             if let Some(meter) = self.meters.get_mut(label) {
                 meter.tick(label, config, now, window, &mut events);
             }
@@ -243,7 +243,7 @@ impl UsageTracker {
     pub fn status(
         &self,
         settings: &BTreeMap<String, UsageConfig>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> UsageStatus {
         UsageStatus {
             meters: settings
@@ -271,7 +271,7 @@ impl UsageTracker {
                             percent: meter.map(|meter| meter.percent),
                             received_at: meter.map(|meter| meter.received_at),
                             age_seconds: meter
-                                .map(|meter| (now - meter.received_at).num_seconds().max(0)),
+                                .map(|meter| (now - meter.received_at).as_secs().max(0)),
                             level,
                             stale,
                             fired_levels,
@@ -286,7 +286,7 @@ impl UsageTracker {
     pub fn hold_rules(
         &self,
         settings: &BTreeMap<String, UsageConfig>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<HoldRule> {
         self.meters
             .iter()
@@ -307,11 +307,11 @@ impl UsageTracker {
 }
 
 impl Meter {
-    fn is_stale(&self, config: &UsageConfig, now: DateTime<Utc>) -> bool {
+    fn is_stale(&self, config: &UsageConfig, now: Timestamp) -> bool {
         self.stale_reported || now - self.received_at >= config.stale_after()
     }
 
-    fn lease(&self, config: &UsageConfig, now: DateTime<Utc>) -> Option<&WriterLease> {
+    fn lease(&self, config: &UsageConfig, now: Timestamp) -> Option<&WriterLease> {
         self.writers.as_ref().filter(|lease| {
             !self.is_stale(config, now)
                 && lease.expires_at > now
@@ -324,7 +324,7 @@ impl Meter {
         &mut self,
         label: &str,
         config: &UsageConfig,
-        now: DateTime<Utc>,
+        now: Timestamp,
         window: Option<i64>,
         events: &mut Vec<UsageEvent>,
     ) {
@@ -358,7 +358,7 @@ impl Meter {
         label: &str,
         config: &UsageConfig,
         percent: Percent,
-        now: DateTime<Utc>,
+        now: Timestamp,
         events: &mut Vec<UsageEvent>,
     ) {
         self.percent = percent;
@@ -380,7 +380,7 @@ impl Meter {
         if let Some((threshold, tag)) = config.stop_writers() {
             if percent >= threshold {
                 self.writers = now
-                    .checked_add_signed(config.stale_after() * 2)
+                    .checked_add(config.stale_after() * 2)
                     .map(|expires_at| WriterLease {
                         tag: tag.into(),
                         threshold,
@@ -397,13 +397,18 @@ impl Meter {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use chrono::{TimeDelta, TimeZone};
+    use oxidepm_time::{Date, SignedDuration};
 
     use super::*;
     use crate::config::Config;
 
-    fn at(hour: u32, minute: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2030, 1, 1, hour, minute, 0).unwrap()
+    fn at(hour: u32, minute: u32) -> Timestamp {
+        Date::from_ymd(2030, 1, 1)
+            .unwrap()
+            .at_midnight_utc()
+            .unwrap()
+            + SignedDuration::from_hours(i64::from(hour))
+            + SignedDuration::from_mins(i64::from(minute))
     }
 
     fn config(extra: &str) -> BTreeMap<String, UsageConfig> {
@@ -419,7 +424,7 @@ mod tests {
         tracker: &mut UsageTracker,
         config: &BTreeMap<String, UsageConfig>,
         value: &str,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Vec<(Level, Option<Percent>)> {
         tracker
             .advance(
@@ -436,7 +441,7 @@ mod tests {
     fn tick(
         tracker: &mut UsageTracker,
         config: &BTreeMap<String, UsageConfig>,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Vec<UsageEvent> {
         tracker.advance(config, &BTreeMap::new(), at).unwrap()
     }
@@ -564,19 +569,19 @@ mod tests {
         let mut tracker = UsageTracker::default();
         let start = at(1, 0);
         for round in 0..20 {
-            let now = start + TimeDelta::seconds(round);
+            let now = start + SignedDuration::from_secs(round);
             record(&mut tracker, &settings, "98", now);
             record(&mut tracker, &settings, "0", now);
         }
-        let status = tracker.status(&settings, start + TimeDelta::seconds(19));
+        let status = tracker.status(&settings, start + SignedDuration::from_secs(19));
         assert_eq!(status.events.len(), 64);
         assert_eq!(
             status.events.first().unwrap().at,
-            start + TimeDelta::seconds(7)
+            start + SignedDuration::from_secs(7)
         );
         assert_eq!(
             status.events.last().unwrap().at,
-            start + TimeDelta::seconds(19)
+            start + SignedDuration::from_secs(19)
         );
     }
 }

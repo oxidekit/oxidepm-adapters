@@ -4,7 +4,7 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_core::fsutil::write_atomic;
 use oxidepm_core::validate::check_tag;
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ impl LaneState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneRecord {
     pub state: LaneState,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -71,7 +71,7 @@ impl LaneStates {
 
 pub fn parse_updates(
     args: &[&str],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<BTreeMap<String, LaneRecord>, String> {
     let mut updates = BTreeMap::new();
     for arg in args {

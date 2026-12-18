@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use chrono::{TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::floors::{Evaluator, Snapshot};
 use oxidepm_adapter_guard::publish::{
@@ -49,7 +49,7 @@ fn status_path(env: &Env) -> PathBuf {
 fn wait_for_file(env: &Env) -> PublicStatus {
     let path = status_path(env);
     assert!(wait_for(20, || path.exists()), "no {FILE_NAME} appeared");
-    match read(&path, Utc::now()) {
+    match read(&path, Timestamp::now()) {
         Reading::Fresh(status) => status,
         other => panic!("{other:?}"),
     }
@@ -81,7 +81,7 @@ fn the_status_file_appears_after_the_first_sample_with_private_permissions() {
     // The first sample has already been taken: every metric is listed.
     assert_eq!(status.metrics.len(), 11);
     assert!(
-        (Utc::now() - status.written_at).abs() < TimeDelta::seconds(60),
+        (Timestamp::now() - status.written_at).abs() < SignedDuration::from_secs(60),
         "{status:?}"
     );
 }
@@ -148,7 +148,7 @@ fn it_changes_when_a_slot_is_taken_and_released() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(FILE_NAME);
     let mut publisher = Publisher::new(dir.path(), 10, Duration::from_secs(1));
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut limits = Vec::new();
     for (second, swap) in [
         (0, 50),
@@ -197,7 +197,7 @@ fn start_app(env: &Env, name: &str, tags: &[&str]) -> u32 {
 #[test]
 fn it_contains_no_hold_reason_or_app_name() {
     let env = guard_env("");
-    let expires = (Utc::now() + TimeDelta::hours(1)).to_rfc3339();
+    let expires = (Timestamp::now() + SignedDuration::from_hours(1)).rfc3339_plus00();
     cli_json(
         &env,
         &[
@@ -224,10 +224,10 @@ fn it_contains_no_hold_reason_or_app_name() {
     }));
     let path = status_path(&env);
     assert!(wait_for(10, || matches!(
-        read(&path, Utc::now()),
+        read(&path, Timestamp::now()),
         Reading::Fresh(status) if status.holds.len() == 1
     )));
-    let Reading::Fresh(status) = read(&path, Utc::now()) else {
+    let Reading::Fresh(status) = read(&path, Timestamp::now()) else {
         unreachable!()
     };
     assert_eq!(status.holds[0].tag, "build");
@@ -251,9 +251,9 @@ fn a_stale_file_is_reported_stale() {
     let env = guard_env(POOLS);
     let status = wait_for_file(&env);
     let path = status_path(&env);
-    let later = status.written_at + TimeDelta::seconds(120 * 3 + 1);
+    let later = status.written_at + SignedDuration::from_secs(120 * 3 + 1);
     assert!(matches!(read(&path, later), Reading::Stale { age } if age > Duration::from_secs(360)));
-    let soon = status.written_at + TimeDelta::seconds(120 * 3);
+    let soon = status.written_at + SignedDuration::from_secs(120 * 3);
     assert!(matches!(read(&path, soon), Reading::Fresh(_)));
 }
 
@@ -261,7 +261,7 @@ fn a_stale_file_is_reported_stale() {
 fn a_missing_or_malformed_file_is_reported_without_panicking() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(FILE_NAME);
-    let now = Utc::now();
+    let now = Timestamp::now();
     assert_eq!(read(&path, now), Reading::Missing);
     fs::write(&path, b"{\"schema_version\":1,\"slots\":").unwrap();
     assert!(matches!(read(&path, now), Reading::Invalid(_)));

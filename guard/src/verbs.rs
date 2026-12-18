@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use oxidepm_time::{Precision, Timestamp};
 use oxidepm_adapter_guard::approvals::ApprovalError;
 use oxidepm_adapter_guard::config::{valid_path, Config};
 use oxidepm_adapter_guard::gate::override_mode::{
@@ -83,7 +83,7 @@ pub(crate) async fn dispatch(guard: &Guard, call: InvokeParams, out: Output) -> 
                 text.extend(guard.active_holds().iter().map(rule_line));
                 let holds = guard.holds.borrow();
                 for hold in holds.app_holds.values() {
-                    text.push_str(&format!("app {} held for tag {} until {}: {}\n", hold.name, hold.tag, hold.expires_at.to_rfc3339(), hold.reason));
+                    text.push_str(&format!("app {} held for tag {} until {}: {}\n", hold.name, hold.tag, hold.expires_at.rfc3339_plus00(), hold.reason));
                 }
                 for issue in holds.hold_issues.values() {
                     text.push_str(&format!("app {}: {}\n", issue.name, issue.message));
@@ -320,7 +320,7 @@ impl Guard {
             let mut reports = serde_json::Map::new();
             let mut remaining = Limits::PROTOCOL_1.max_line - 1024;
             let mut omitted = 0;
-            chunks::read(&state, Utc::now(), |name, report| {
+            chunks::read(&state, Timestamp::now(), |name, report| {
                 let heading = format!("Helper output: {name}\n");
                 if heading.len() + report.len() <= Limits::PROTOCOL_1.invoke_output_frame {
                     progress.stdout(format!("{heading}{report}"));
@@ -395,7 +395,7 @@ impl Guard {
                     text = format!(
                         "approval={} expires_at={}\n",
                         active.approval_id,
-                        expires.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+                        expires.rfc3339(Precision::Auto)
                     );
                 }
                 if args.contains(&"--json") {
@@ -408,7 +408,7 @@ impl Guard {
                 let minutes = minutes
                     .parse()
                     .map_err(|_| "Override minutes must be between 1 and 60.")?;
-                let request = OverrideRequest::new(minutes, Utc::now())?;
+                let request = OverrideRequest::new(minutes, Timestamp::now())?;
                 if sanitize_text(reason).trim().is_empty() {
                     return Err("A freeze override needs a reason.".into());
                 }
@@ -433,7 +433,8 @@ impl Guard {
                             approval.id,
                             PendingOverride {
                                 request,
-                                expires_at: approval.expires_at,
+                                expires_at: Timestamp::try_from(approval.expires_at)
+                                    .unwrap_or(Timestamp::MAX),
                                 decision_seen: false,
                             },
                             now,
@@ -462,7 +463,7 @@ impl Guard {
                 Ok((
                     format!(
                         "Applied freeze override {id} until {}.\n",
-                        expires.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+                        expires.rfc3339(Precision::Auto)
                     ),
                     json!({"approval":id,"expires_at":expires}),
                 ))
@@ -635,7 +636,7 @@ impl Guard {
             ["--leftovers"] | ["--leftovers", "--json"] | ["--json", "--leftovers"] => {
                 let states = LaneStates::load(&self.store.dir).map_err(lane_state_error)?;
                 let report = self.ledger.borrow();
-                let rows = leftovers::rows(&report, &states, self.reclaim_min_age_days, Utc::now());
+                let rows = leftovers::rows(&report, &states, self.reclaim_min_age_days, Timestamp::now());
                 let result = json!({"rows": rows});
                 let text = if args.contains(&"--json") {
                     format!("{result}\n")
@@ -702,7 +703,7 @@ impl Guard {
                         format!(
                             "{name} {} {}\n",
                             record.state.as_str(),
-                            record.updated_at.to_rfc3339()
+                            record.updated_at.rfc3339_plus00()
                         )
                     })
                     .collect()
@@ -712,7 +713,7 @@ impl Guard {
         if args.is_empty() {
             return Err(LEDGER_USAGE.into());
         }
-        let updates = parse_updates(args, Utc::now())?;
+        let updates = parse_updates(args, Timestamp::now())?;
         if !dry_run {
             let _permit = self.wait_for_writer().await?;
             let mut states = LaneStates::load(&self.store.dir).map_err(lane_state_error)?;
@@ -728,7 +729,7 @@ impl Guard {
     }
 
     fn active_holds(&self) -> Vec<HoldRule> {
-        self.store.active_holds(Utc::now())
+        self.store.active_holds(Timestamp::now())
     }
 
     async fn usage_command(
@@ -739,7 +740,7 @@ impl Guard {
     ) -> Result<(String, Value), String> {
         match args {
             ["show"] | ["show", "--json"] => {
-                let usage = self.store.usage_status(Utc::now());
+                let usage = self.store.usage_status(Timestamp::now());
                 let result = json!({ "usage": usage });
                 let text = if args == ["show", "--json"] {
                     format!("{result}\n")
@@ -844,7 +845,7 @@ impl Guard {
         if actor.class != "human" {
             return Err("only a person may add or lift Guard hold rules".into());
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         match args {
             ["add", tag, "--reason", reason, "--until", expires]
             | ["add", tag, "--until", expires, "--reason", reason] => {
@@ -866,7 +867,7 @@ impl Guard {
                         .state
                         .lock()
                         .unwrap()
-                        .add_hold(&self.store.dir, rule.clone(), Utc::now())
+                        .add_hold(&self.store.dir, rule.clone(), Timestamp::now())
                         .map_err(|error| error.to_string())?;
                     self.wake.notify_one();
                     self.gate.wake.notify_one();
@@ -890,7 +891,7 @@ impl Guard {
                         .state
                         .lock()
                         .unwrap()
-                        .lift_holds(&self.store.dir, tag, Utc::now())
+                        .lift_holds(&self.store.dir, tag, Timestamp::now())
                         .map_err(|error| error.to_string())?;
                     self.wake.notify_one();
                     self.gate.wake.notify_one();
@@ -963,9 +964,8 @@ impl YieldCommand {
                         grace_seconds: DONE_GRACE_SECONDS,
                     },
                     value => Until::At(
-                        DateTime::parse_from_rfc3339(value)
-                            .map_err(|_| "--until requires done or an RFC3339 timestamp")?
-                            .to_utc(),
+                        Timestamp::parse_rfc3339(value)
+                            .map_err(|_| "--until requires done or an RFC3339 timestamp")?,
                     ),
                 };
                 (*project, *slots, Some(until))
@@ -991,7 +991,7 @@ impl YieldCommand {
     pub fn apply(
         self,
         yields: &mut Yields,
-        now: DateTime<Utc>,
+        now: Timestamp,
         dry_run: bool,
     ) -> Result<GateReply, String> {
         let (text, mut result) = match self {
@@ -1042,7 +1042,7 @@ impl YieldCommand {
 fn yield_line(rule: &Yield) -> String {
     let until = match rule.until {
         Until::Done { grace_seconds } => format!("done ({grace_seconds} seconds idle)"),
-        Until::At(until) => until.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+        Until::At(until) => until.rfc3339(Precision::Auto),
     };
     format!(
         "yield for {} with {} slot(s) per other project until {}\n",
@@ -1102,7 +1102,7 @@ impl GateCommand {
     pub fn apply(
         self,
         gate: &mut Gate,
-        now: DateTime<Utc>,
+        now: Timestamp,
         env: &Env<'_>,
         dry_run: bool,
     ) -> Result<GateReply, String> {
@@ -1122,7 +1122,7 @@ impl GateCommand {
                         let expires = ticket
                             .lease_expires_at
                             .expect("running ticket has a deadline");
-                        let expires = expires.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+                        let expires = expires.rfc3339(Precision::Auto);
                         (
                             0,
                             format!("ticket={id} state=granted lease_expires={expires}\n"),
@@ -1184,7 +1184,7 @@ impl GateCommand {
                 let expires = gate
                     .renew(&id, seconds, now)
                     .map_err(|error| error.to_string())?;
-                let expires = expires.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+                let expires = expires.rfc3339(Precision::Auto);
                 (
                     0,
                     format!("ticket={id} lease_expires={expires}\n"),
@@ -1384,7 +1384,7 @@ fn ledger_text(report: &LedgerReport) -> String {
                 text.push_str(&format!(
                     "{name}: {split} ({accuracy}), {} files, scanned {}{scanning}\n",
                     figure.files,
-                    figure.scanned_at.to_rfc3339()
+                    figure.scanned_at.rfc3339_plus00()
                 ));
                 for note in &figure.notes {
                     text.push_str(&format!("  note: {note}\n"));
@@ -1399,17 +1399,16 @@ fn rule_line(rule: &HoldRule) -> String {
     format!(
         "hold for tag {} until {} by {}:{}: {}\n",
         rule.tag,
-        rule.expires_at.to_rfc3339(),
+        rule.expires_at.rfc3339_plus00(),
         rule.owner.class,
         rule.owner.label,
         rule.reason
     )
 }
 
-fn parse_hold_expiry(expires: &str) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(expires)
+fn parse_hold_expiry(expires: &str) -> Result<Timestamp, String> {
+    Timestamp::parse_rfc3339(expires)
         .map_err(|_| "hold expiry must be an RFC 3339 timestamp".to_string())
-        .map(|time| time.to_utc())
 }
 
 #[cfg(test)]
@@ -1425,12 +1424,12 @@ mod tests {
         ));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn parts(time: DateTime<Utc>) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+    fn parts(time: Timestamp) -> (i64, u32) {
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     #[test]

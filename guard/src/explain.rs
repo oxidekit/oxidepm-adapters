@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use oxidepm_time::{Precision, Timestamp};
 use oxidepm_adapter_guard::gate::{Snapshot, Ticket};
 use oxidepm_adapter_guard::holds::HoldRule;
 
 use crate::gate_service::ticket_hold;
 
-pub(crate) fn timestamp(time: DateTime<Utc>) -> String {
-    time.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+pub(crate) fn timestamp(time: Timestamp) -> String {
+    time.rfc3339(Precision::Auto)
 }
 
 pub(crate) fn rule(rule: &HoldRule) -> String {
@@ -138,8 +138,8 @@ mod tests {
     use super::*;
     use oxidepm_adapter_proto::messages::ActorView;
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
     #[test]

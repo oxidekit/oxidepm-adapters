@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use oxidepm_time::{SignedDuration, Timestamp};
 use oxidepm_adapter_guard::gate::override_mode::{OverrideRequest, OverrideTime, Overrides};
 use oxidepm_adapter_guard::publish::{read, PublicStatus, Reading, FILE_NAME};
 use oxidepm_runtime_testkit::{wait_for, Adapter, Env, Run};
@@ -53,7 +53,7 @@ fn validate(root: &Value, schema: &Value, value: &Value, path: &str) -> Result<(
         }
     }
     if let Some(text) = value.as_str() {
-        if schema["format"] == "date-time" && DateTime::parse_from_rfc3339(text).is_err() {
+        if schema["format"] == "date-time" && Timestamp::parse_rfc3339(text).is_err() {
             return Err(format!("{path} is missing an RFC 3339 timestamp"));
         }
     }
@@ -302,15 +302,15 @@ fn reader_uses_the_published_age_and_accepts_older_snapshots() {
     let mut value: Value = serde_json::from_str(GOLDEN).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(FILE_NAME);
-    let written: DateTime<Utc> = value["written_at"].as_str().unwrap().parse().unwrap();
+    let written: Timestamp = value["written_at"].as_str().unwrap().parse().unwrap();
     value["max_age_seconds"] = json!(4);
     fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
     assert!(matches!(
-        read(&path, written + TimeDelta::seconds(4)),
+        read(&path, written + SignedDuration::from_secs(4)),
         Reading::Fresh(_)
     ));
     assert_eq!(
-        read(&path, written + TimeDelta::seconds(5)),
+        read(&path, written + SignedDuration::from_secs(5)),
         Reading::Stale {
             age: Duration::from_secs(5)
         }
@@ -329,11 +329,11 @@ fn reader_uses_the_published_age_and_accepts_older_snapshots() {
     check_snapshot(&value);
     fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
     assert!(matches!(
-        read(&path, written + TimeDelta::seconds(30)),
+        read(&path, written + SignedDuration::from_secs(30)),
         Reading::Fresh(_)
     ));
     assert_eq!(
-        read(&path, written + TimeDelta::seconds(31)),
+        read(&path, written + SignedDuration::from_secs(31)),
         Reading::Stale {
             age: Duration::from_secs(31)
         }

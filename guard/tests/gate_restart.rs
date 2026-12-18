@@ -3,15 +3,15 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_guard::config::Config;
 use oxidepm_adapter_guard::gate::{
     Change, Env, Gate, JobLog, Outcome, ProjectCaps, Request, Ticket,
 };
 use serde_json::{json, Value};
 
-fn now(seconds: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(1_900_000_000 + seconds, 0).unwrap()
+fn now(seconds: i64) -> Timestamp {
+    Timestamp::from_unix(1_900_000_000 + seconds, 0).unwrap()
 }
 
 fn config() -> Config {

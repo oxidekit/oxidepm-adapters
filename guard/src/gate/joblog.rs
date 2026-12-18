@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use serde::Serialize;
 
 use super::{Outcome, Ticket, TicketState};
@@ -23,9 +23,9 @@ struct Record<'a> {
     label: &'a str,
     weight: u32,
     tags: &'a [String],
-    queued_at: DateTime<Utc>,
-    granted_at: Option<DateTime<Utc>>,
-    finished_at: DateTime<Utc>,
+    queued_at: Timestamp,
+    granted_at: Option<Timestamp>,
+    finished_at: Timestamp,
     queue_wait_ms: i64,
     wall_ms: i64,
     exit_code: Option<i32>,
@@ -74,8 +74,9 @@ impl JobLog {
             queued_at: ticket.created_at,
             granted_at: ticket.granted_at,
             finished_at,
-            queue_wait_ms: (started - ticket.created_at).num_milliseconds().max(0),
-            wall_ms: (finished_at - started).num_milliseconds().max(0),
+            queue_wait_ms: i64::try_from((started - ticket.created_at).as_millis().max(0))
+                .unwrap_or(i64::MAX),
+            wall_ms: i64::try_from((finished_at - started).as_millis().max(0)).unwrap_or(i64::MAX),
             exit_code: ticket.exit_code,
             outcome,
             log_path: ticket.log_path.as_deref(),
