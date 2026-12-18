@@ -12,6 +12,7 @@ rust-version = "1.94"
 # the protocol and the shared helpers come from the core repository, by path for now
 oxidepm-adapter-proto = { path = "../oxidepm/crates/oxidepm-adapter-proto", features = ["tokio"] }
 oxidepm-core = { path = "../oxidepm/crates/oxidepm-core" }
+oxidepm-time = { path = "../oxidepm/crates/oxidepm-time", features = ["chrono-compat"] }
 
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "net"] }
 async-trait = "0.1"
