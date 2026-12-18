@@ -173,10 +173,7 @@ mod tests {
                     .any(|pair| pair == ["-o", "StrictHostKeyChecking=yes"]),
                 "missing StrictHostKeyChecking=yes: {argv:?}"
             );
-            assert!(
-                argv.iter().any(|arg| arg == "-a"),
-                "missing -a: {argv:?}"
-            );
+            assert!(argv.iter().any(|arg| arg == "-a"), "missing -a: {argv:?}");
         }
     }
 }

@@ -434,7 +434,11 @@ fn npm_does_not_receive_ssh_auth_sock() {
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let bare = fixture.path().join("source.git");
     git(
         &src,

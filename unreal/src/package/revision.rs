@@ -30,7 +30,12 @@ impl StatusRepo {
         let work_tree = git_path(dir, &["rev-parse", "--show-toplevel"])?;
         let objects = git_path(
             dir,
-            &["rev-parse", "--path-format=absolute", "--git-path", "objects"],
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ],
         )?;
         let index = git_path(
             dir,
@@ -72,18 +77,14 @@ impl StatusRepo {
             Ok(file) => {
                 let meta = file.metadata().map_err(io_err)?;
                 if !meta.is_file() || meta.len() > MAX_EXCLUDE_BYTES {
-                    return Err(Refused(
-                        "Git exclude file exceeds the status limits".into(),
-                    ));
+                    return Err(Refused("Git exclude file exceeds the status limits".into()));
                 }
                 let mut bytes = Vec::new();
                 file.take(MAX_EXCLUDE_BYTES + 1)
                     .read_to_end(&mut bytes)
                     .map_err(io_err)?;
                 if bytes.len() as u64 > MAX_EXCLUDE_BYTES {
-                    return Err(Refused(
-                        "Git exclude file exceeds the status limits".into(),
-                    ));
+                    return Err(Refused("Git exclude file exceeds the status limits".into()));
                 }
                 fs::create_dir(repo.dir.join("info")).map_err(io_err)?;
                 fs::write(repo.dir.join("info/exclude"), bytes).map_err(io_err)?;
@@ -213,7 +214,11 @@ pub fn timestamp(dir: &Path) -> Result<Option<(String, i64)>, Refused> {
     let Some(commit) = head(dir)? else {
         return Ok(None);
     };
-    let log = git(dir, &["log", "-1", "--no-show-signature", "--format=%ct"], None)?;
+    let log = git(
+        dir,
+        &["log", "-1", "--no-show-signature", "--format=%ct"],
+        None,
+    )?;
     if !log.status.success() {
         return Err(git_error("read the Git commit time", &log));
     }
@@ -386,7 +391,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_repo(dir.path());
         std::fs::write(dir.path().join("Sample.uproject"), "{}").unwrap();
-        std::fs::write(dir.path().join(".gitattributes"), "*.uproject filter=custom\n").unwrap();
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            "*.uproject filter=custom\n",
+        )
+        .unwrap();
         let out = Command::new("/usr/bin/git")
             .current_dir(dir.path())
             .args(["add", "Sample.uproject", ".gitattributes"])

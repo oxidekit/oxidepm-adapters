@@ -682,7 +682,10 @@ fn readonly_subcommands_do_not_run_swap_recovery() {
     for flag in ["--help", "-h"] {
         let run = fixture.env.cli(&["--json", "unreal-package", flag]);
         assert_eq!(run.code, 0, "{flag}: {}", run.all());
-        assert!(journal.exists(), "{flag} must not recover or delete journal");
+        assert!(
+            journal.exists(),
+            "{flag} must not recover or delete journal"
+        );
         assert_eq!(
             fs::read(fixture.target()).unwrap(),
             LOW,
@@ -691,15 +694,25 @@ fn readonly_subcommands_do_not_run_swap_recovery() {
     }
 
     // status must not run swap::recover either.
-    let status = fixture.env.cli(&["--json", "unreal-package", "status", "pkg-1-000001"]);
+    let status = fixture
+        .env
+        .cli(&["--json", "unreal-package", "status", "pkg-1-000001"]);
     assert_eq!(status.code, 2, "{}", status.all());
-    assert!(journal.exists(), "status must not recover or delete journal");
+    assert!(
+        journal.exists(),
+        "status must not recover or delete journal"
+    );
     assert_eq!(fs::read(fixture.target()).unwrap(), LOW);
 
     // validate and verify on a missing/minimal dir must not run swap::recover either.
     for verb in ["validate", "verify"] {
-        let _ = fixture.env.cli(&["--json", "unreal-package", verb, "missing-archive"]);
-        assert!(journal.exists(), "{verb} must not recover or delete journal");
+        let _ = fixture
+            .env
+            .cli(&["--json", "unreal-package", verb, "missing-archive"]);
+        assert!(
+            journal.exists(),
+            "{verb} must not recover or delete journal"
+        );
         assert_eq!(fs::read(fixture.target()).unwrap(), LOW);
     }
 

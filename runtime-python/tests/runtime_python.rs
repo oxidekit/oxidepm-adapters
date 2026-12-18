@@ -237,7 +237,11 @@ fn a_local_os_module_does_not_run_during_the_probe() {
         "probe must not import os.py from the app directory"
     );
     assert_eq!(
-        Path::new(std::fs::read_to_string(dir.join("prefix.txt")).unwrap().trim()),
+        Path::new(
+            std::fs::read_to_string(dir.join("prefix.txt"))
+                .unwrap()
+                .trim()
+        ),
         dir.join("venv")
     );
 }

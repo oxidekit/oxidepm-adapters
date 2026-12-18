@@ -687,17 +687,21 @@ fn rejects_root_remote_base_and_shallow_remote_dir() {
     for (remote_base, remote_dir) in [("/", "/site"), ("/", "/docs/site")] {
         let rig = Rig::new();
         rig.edit_spec(|text| {
-            text.replace("remote_base = \"/docs\"", &format!("remote_base = \"{remote_base}\""))
-                .replace("remote_dir = \"/docs/site\"", &format!("remote_dir = \"{remote_dir}\""))
+            text.replace(
+                "remote_base = \"/docs\"",
+                &format!("remote_base = \"{remote_base}\""),
+            )
+            .replace(
+                "remote_dir = \"/docs/site\"",
+                &format!("remote_dir = \"{remote_dir}\""),
+            )
         });
         let (reply, _) = rig.run(&[]);
         assert_eq!(reply.exit_code, 1, "{remote_base} {remote_dir}: {reply:?}");
-        assert!(
-            reply.result.unwrap()["error"]
-                .as_str()
-                .unwrap()
-                .contains("at least two levels below /")
-        );
+        assert!(reply.result.unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("at least two levels below /"));
     }
 }
 
@@ -752,7 +756,8 @@ fn allows_summary_paths_under_symlinked_state_ancestor() {
     assert_eq!(reply.exit_code, 1, "{reply:?}");
     let err = reply.result.unwrap()["error"].as_str().unwrap().to_owned();
     assert!(
-        err.contains("outside the base directory") || err.contains("symbolic links are not allowed"),
+        err.contains("outside the base directory")
+            || err.contains("symbolic links are not allowed"),
         "{err}"
     );
 }

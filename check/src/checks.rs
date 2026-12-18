@@ -315,7 +315,10 @@ fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
 fn create_env_from_template(template: &Path, dest: &Path) -> io::Result<()> {
     let bytes = read_regular_nofollow(template)?;
     if reject_symlink_or_nonregular(dest)? {
-        return Err(io::Error::new(ErrorKind::AlreadyExists, ".env already exists"));
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            ".env already exists",
+        ));
     }
     let mut file = OpenOptions::new()
         .write(true)
@@ -422,8 +425,11 @@ fn check_env_files(dir: &Path, fix: bool, results: &mut Vec<CheckResult>) {
                     }
                 } else {
                     results.push(
-                        CheckResult::new(Warn, format!(".env missing (template found: {template})"))
-                            .hint("Use --fix to create .env from template"),
+                        CheckResult::new(
+                            Warn,
+                            format!(".env missing (template found: {template})"),
+                        )
+                        .hint("Use --fix to create .env from template"),
                     );
                 }
             } else {
@@ -695,7 +701,10 @@ mod tests {
             results.iter().any(|r| r.status == CheckStatus::Error),
             "{results:?}"
         );
-        assert_eq!(fs::read_to_string(&outside_existing).unwrap(), "ORIGINAL=1\n");
+        assert_eq!(
+            fs::read_to_string(&outside_existing).unwrap(),
+            "ORIGINAL=1\n"
+        );
 
         // 2. Dangling .env symlink must be refused on --fix and not create outside target.
         let dir = TempDir::new().unwrap();
@@ -707,7 +716,10 @@ mod tests {
             results.iter().any(|r| r.status == CheckStatus::Error),
             "{results:?}"
         );
-        assert!(!outside_missing.exists(), "dangling symlink target was created");
+        assert!(
+            !outside_missing.exists(),
+            "dangling symlink target was created"
+        );
 
         // 3. Symlinked .env.example and .env.template must be refused.
         for template in [".env.example", ".env.template"] {
@@ -757,7 +769,10 @@ mod tests {
             results.iter().any(|r| r.status == CheckStatus::Error),
             "{results:?}"
         );
-        assert_eq!(fs::read_to_string(&outside_existing).unwrap(), "ORIGINAL=1\n");
+        assert_eq!(
+            fs::read_to_string(&outside_existing).unwrap(),
+            "ORIGINAL=1\n"
+        );
 
         // Dangling symlink
         let dir = TempDir::new().unwrap();
@@ -768,7 +783,10 @@ mod tests {
             results.iter().any(|r| r.status == CheckStatus::Error),
             "{results:?}"
         );
-        assert!(!outside_missing.exists(), "dangling symlink target was created");
+        assert!(
+            !outside_missing.exists(),
+            "dangling symlink target was created"
+        );
 
         // Normal file written atomically with mode 0600
         let dir = TempDir::new().unwrap();

@@ -568,8 +568,7 @@ fn unreadable_protected_directory_fails_the_row() {
     fs::set_permissions(&evidence, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(result.data["status"], "failed", "{}", result.text);
     assert_eq!(
-        result.data["rows"][0]["summary"]["code"],
-        "protected_path_changed",
+        result.data["rows"][0]["summary"]["code"], "protected_path_changed",
         "{}",
         result.text
     );
