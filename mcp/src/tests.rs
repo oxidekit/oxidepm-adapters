@@ -1540,3 +1540,145 @@ fn audit_tail_since_reads_with_the_strict_rfc3339_profile() {
 
     timestamp_cases::check_timestamp_acceptance(timestamp_cases::Profile::Strict, accepts);
 }
+
+#[tokio::test]
+async fn adapter_propose_validates_source_tokens_and_emits_sha256_for_urls_and_paths() {
+    let daemon = FakeDaemon::new();
+    let mut server = initialized_server(daemon).await;
+
+    for bad_source in [
+        "--enable",
+        "-x",
+        "other-adapter",
+        "http://example.com/watch.tar.gz",
+        "file:///tmp/watch.tar.gz",
+        "https://",
+        "https:///path",
+    ] {
+        let resp = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "oxidepm_adapter_propose",
+                        "arguments": {
+                            "action": "import",
+                            "name": "watch",
+                            "source": bad_source,
+                            "purpose": "Test source validation"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp["error"]["code"], ERR_INVALID_PARAMS,
+            "source={bad_source:?} resp={resp}"
+        );
+    }
+
+    for (source, expected_cmd) in [
+        ("bundled", "oxidepm adapter import --bundled watch"),
+        ("watch", "oxidepm adapter import watch"),
+        (
+            "https://example.com/releases/download/v1/watch-bundle",
+            "oxidepm adapter import --sha256 <expected-sha256> -- https://example.com/releases/download/v1/watch-bundle",
+        ),
+        (
+            "/srv/adapters/watch.tar.gz",
+            "oxidepm adapter import --sha256 <expected-sha256> -- /srv/adapters/watch.tar.gz",
+        ),
+        (
+            "./watch.tar.gz",
+            "oxidepm adapter import --sha256 <expected-sha256> -- ./watch.tar.gz",
+        ),
+    ] {
+        let (prop, err) = call_tool(
+            &mut server,
+            "oxidepm_adapter_propose",
+            json!({
+                "action": "import",
+                "name": "watch",
+                "source": source,
+                "purpose": "Install watch adapter"
+            }),
+        )
+        .await;
+        assert!(!err, "source={source:?} prop={prop}");
+        assert!(
+            prop["human_steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == expected_cmd),
+            "source={source:?} expected={expected_cmd:?} steps={:?}",
+            prop["human_steps"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn doctor_marks_unhealthy_when_audit_verify_errors_or_audit_lost_nonzero() {
+    // Case A: audit.verify fails with an RPC error
+    let daemon_err = FakeDaemon::new();
+    daemon_err.override_handler(|req| {
+        if req["type"] == "audit.verify" {
+            Some(Err(DaemonError::new(
+                Some("E_INTERNAL"),
+                "audit file unreadable",
+            )))
+        } else {
+            None
+        }
+    });
+    let mut server_err = initialized_server(daemon_err).await;
+    let (doc_err, is_err) = call_tool(&mut server_err, "oxidepm_doctor", json!({})).await;
+    assert!(!is_err);
+    assert_eq!(doc_err["healthy"], false, "{doc_err}");
+    let summary_err = doc_err["summary"].as_str().unwrap();
+    assert!(!summary_err.contains("audit ok"), "{summary_err}");
+    assert!(
+        summary_err.contains("audit verification failed"),
+        "{summary_err}"
+    );
+
+    // Case B: daemon status reports audit == "ok" but audit_lost > 0
+    let daemon_lost = FakeDaemon::new();
+    daemon_lost.override_handler(|req| {
+        if req["type"] == "daemon_status" {
+            Some(Ok(json!({
+                "type": "daemon_status",
+                "audit": "ok",
+                "audit_lost": 3,
+                "agent_socket": true,
+                "sandbox": {
+                    "cgroup_delegated": true,
+                    "landlock_abi": 8,
+                    "landlock_unix_connect": true,
+                    "launcher": true,
+                    "no_new_privs": true,
+                    "ptrace_scope": 1,
+                    "seccomp": true,
+                    "summary": "Landlock ABI 8, seccomp"
+                },
+                "warnings": []
+            })))
+        } else {
+            None
+        }
+    });
+    let mut server_lost = initialized_server(daemon_lost).await;
+    let (doc_lost, is_err) = call_tool(&mut server_lost, "oxidepm_doctor", json!({})).await;
+    assert!(!is_err);
+    assert_eq!(doc_lost["healthy"], false, "{doc_lost}");
+    let summary_lost = doc_lost["summary"].as_str().unwrap();
+    assert!(!summary_lost.contains("audit ok"), "{summary_lost}");
+    assert!(
+        summary_lost.contains("audit event(s) lost"),
+        "{summary_lost}"
+    );
+}

@@ -540,11 +540,12 @@ pub fn is_valid_adapter_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-/// Validate a source string (catalog name, `"bundled"`, or archive path) so it never contains
-/// control characters or shell metacharacters.
+/// Validate a source string (catalog name, `"bundled"`, local archive path, or `https://` URL)
+/// so it never starts with `-` or contains control characters or shell metacharacters.
 pub fn is_safe_source_token(source: &str) -> bool {
     !source.is_empty()
         && source.len() <= 256
+        && !source.starts_with('-')
         && !source.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()

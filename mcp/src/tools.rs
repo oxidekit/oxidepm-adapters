@@ -934,6 +934,7 @@ pub async fn fetch_doctor(daemon: &dyn Daemon) -> Result<Value, FetchError> {
         .is_some_and(|arr| arr.iter().any(|f| f.as_str() == Some("audit-read")));
 
     let mut audit_chain_broken = false;
+    let mut audit_verify_failed = false;
     let audit_verification = if supports_audit_read {
         let mut main_summary = Value::Null;
         let mut security_summary = Value::Null;
@@ -978,6 +979,7 @@ pub async fn fetch_doctor(daemon: &dyn Daemon) -> Result<Value, FetchError> {
                     });
                 }
                 Err(err) => {
+                    audit_verify_failed = true;
                     add_rec(format!(
                         "Could not verify audit chain via daemon ({}); run: {cmd}",
                         err.code
@@ -1024,7 +1026,9 @@ pub async fn fetch_doctor(daemon: &dyn Daemon) -> Result<Value, FetchError> {
         .count();
 
     let healthy = audit_status == "ok"
+        && audit_lost == 0
         && !audit_chain_broken
+        && !audit_verify_failed
         && apps_problem_count == 0
         && adapters_failed == 0
         && orphan_count == 0;
@@ -1043,12 +1047,21 @@ pub async fn fetch_doctor(daemon: &dyn Daemon) -> Result<Value, FetchError> {
             adapters_warned
         )
     } else {
+        let mut audit_notes = String::new();
+        if audit_lost > 0 {
+            audit_notes.push_str(&format!(", {audit_lost} audit event(s) lost"));
+        }
+        if audit_chain_broken {
+            audit_notes.push_str(", audit chain broken");
+        }
+        if audit_verify_failed {
+            audit_notes.push_str(", audit verification failed");
+        }
         format!(
-            "Attention needed: {} unhealthy/errored/backoff app(s), {} failed adapter audit(s), {} orphan survivor job(s), audit={audit_status}{}.",
+            "Attention needed: {} unhealthy/errored/backoff app(s), {} failed adapter audit(s), {} orphan survivor job(s), audit={audit_status}{audit_notes}.",
             apps_problem_count,
             adapters_failed,
             orphan_count,
-            if audit_chain_broken { ", audit chain broken" } else { "" }
         )
     };
 
@@ -1417,6 +1430,20 @@ async fn tool_adapter_check(daemon: &dyn Daemon, args: &Map<String, Value>) -> T
     }))
 }
 
+fn is_https_source(src: &str) -> bool {
+    src.strip_prefix("https://")
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+}
+
+fn is_local_path_source(src: &str) -> bool {
+    !src.contains("://")
+        && (src.starts_with('/')
+            || src.starts_with("./")
+            || src.starts_with("../")
+            || src.contains('/')
+            || src.ends_with(".tar.gz"))
+}
+
 async fn tool_adapter_propose(daemon: &dyn Daemon, args: &Map<String, Value>) -> ToolOutcome {
     if let Err(msg) = ensure_known_keys(
         args,
@@ -1459,7 +1486,13 @@ async fn tool_adapter_propose(daemon: &dyn Daemon, args: &Map<String, Value>) ->
             }
             if !is_safe_source_token(s) {
                 return ToolOutcome::InvalidParams(
-                    "source contains control characters, whitespace, or shell metacharacters"
+                    "source must not start with '-' or contain control characters, whitespace, or shell metacharacters"
+                        .into(),
+                );
+            }
+            if s != "bundled" && s != name && !is_https_source(s) && !is_local_path_source(s) {
+                return ToolOutcome::InvalidParams(
+                    "source must be 'bundled', the adapter name, a local archive path, or an https:// URL"
                         .into(),
                 );
             }
@@ -1513,15 +1546,8 @@ async fn tool_adapter_propose(daemon: &dyn Daemon, args: &Map<String, Value>) ->
             }
             match source {
                 None | Some("bundled") => format!("oxidepm adapter import --bundled {name}"),
-                Some(src)
-                    if src.starts_with('/')
-                        || src.starts_with("./")
-                        || src.starts_with("../")
-                        || src.ends_with(".tar.gz") =>
-                {
-                    format!("oxidepm adapter import {src} --sha256 <expected-sha256>")
-                }
-                Some(src) => format!("oxidepm adapter import {src}"),
+                Some(src) if src == name => format!("oxidepm adapter import {name}"),
+                Some(src) => format!("oxidepm adapter import --sha256 <expected-sha256> -- {src}"),
             }
         }
         "enable" => {
