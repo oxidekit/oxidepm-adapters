@@ -2405,7 +2405,6 @@ name = "oxidepm-adapter-sentinel-scan"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "chrono",
  "flate2",
  "gix-diff",
  "gix-error",
