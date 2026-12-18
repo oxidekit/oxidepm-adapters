@@ -111,7 +111,7 @@ fn execute_inner(
             if *command == "head" {
                 inspect::head(ctx)
             } else {
-                inspect::show_or_remove(ctx, *command == "remove")
+                inspect::show_or_remove(ctx, actor, *command == "remove")
             }
         }
         ["verify", rest @ ..] => {
@@ -279,13 +279,13 @@ impl<'a> Arguments<'a> {
 }
 
 #[derive(Default)]
-struct ResultPage {
-    items: Vec<Value>,
+pub(crate) struct ResultPage {
+    pub(crate) items: Vec<Value>,
     bytes: usize,
 }
 
 impl ResultPage {
-    fn push(&mut self, item: Value) -> bool {
+    pub(crate) fn push(&mut self, item: Value) -> bool {
         let bytes = item.to_string().len() + 1;
         if self.bytes + bytes > RESULT_ITEMS_BYTES {
             return false;

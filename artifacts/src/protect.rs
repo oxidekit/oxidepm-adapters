@@ -9,13 +9,14 @@ use oxidepm_adapter_sdk::Host;
 use serde_json::{json, Value};
 
 use crate::approvals::{valid_id, RemovalApprovals};
+use crate::manifest::ResultPage;
 use crate::resolve::{real_path, resolve, Resolved};
-use crate::rules::{check_owner, valid_rule_id, Compiled, Rule};
+use crate::rules::{check_owner, has_wildcard, valid_rule_id, Compiled, Rule};
 use crate::store::{Entries, List, Store};
 
 pub const HELP: &str = "Usage: oxidepm artifacts protect COMMAND [ARGUMENTS]\n\
     add PATTERN --reason TEXT [--owner NAME]\n\
-    list\n\
+    list [--after ID]\n\
     check [--] PATH...\n\
     export\n\
     verify\n\
@@ -50,6 +51,7 @@ pub fn execute(state: &Path, host: &Host, call: &InvokeParams) -> io::Result<Rep
         [] | ["help" | "-h" | "--help"] | ["protect"] => Ok(Reply::ok(HELP.into(), json!({"usage": HELP}))),
         ["protect", "add", rest @ ..] => add(&store, actor, call.dry_run, rest),
         ["protect", "list"] => list(&store),
+        ["protect", "list", "--after", after] => list_after(&store, Some(after)),
         ["protect", "check", rest @ ..] => check(&store, Path::new(&call.cwd), rest),
         ["protect", "export"] => export(&store),
         ["protect", "verify"] => verify(&store),
@@ -108,20 +110,46 @@ pub fn add(store: &Store, actor: &ActorView, dry_run: bool, args: &[&str]) -> io
 }
 
 pub fn list(store: &Store) -> io::Result<Reply> {
+    list_after(store, None)
+}
+
+pub fn list_after(store: &Store, after: Option<&str>) -> io::Result<Reply> {
+    if let Some(id) = after {
+        if !valid_rule_id(id) {
+            return Err(usage("not a rule id"));
+        }
+    }
     let list = store.read()?;
+    let mut page = ResultPage::default();
     let mut text = String::new();
-    for rule in list.rules.values() {
+    let mut last = None;
+    let mut next_after = None;
+    for rule in list
+        .rules
+        .values()
+        .filter(|rule| after.is_none_or(|cursor| rule.id.as_str() > cursor))
+    {
+        if !page.push(serde_json::to_value(rule)?) {
+            next_after = last;
+            break;
+        }
         let _ = writeln!(
             text,
             "{}  {}  {}  {}",
             rule.id, rule.pattern, rule.owner, rule.reason
         );
+        last = Some(rule.id.as_str());
     }
-    if text.is_empty() {
+    if page.items.is_empty() {
         text.push_str("No protected paths.\n");
     }
-    let rules: Vec<_> = list.rules.values().collect();
-    Ok(Reply::ok(text, json!({"rules": rules})))
+    if let Some(cursor) = next_after {
+        let _ = writeln!(text, "More rules. Continue with --after {cursor}.");
+    }
+    Ok(Reply::ok(
+        text,
+        json!({"rules": page.items, "next_after": next_after}),
+    ))
 }
 
 /// Judge paths against the list. Exit code 3 means at least one path is protected.
@@ -182,8 +210,22 @@ pub fn check(store: &Store, cwd: &Path, args: &[&str]) -> io::Result<Reply> {
 pub fn export(store: &Store) -> io::Result<Reply> {
     let list = store.read()?;
     let text = list.render()?;
-    let rules: Vec<_> = list.rules.values().collect();
-    Ok(Reply::ok(text, json!({"rules": rules})))
+    let mut page = ResultPage::default();
+    let mut truncated = false;
+    for rule in list.rules.values() {
+        if !page.push(serde_json::to_value(rule)?) {
+            truncated = true;
+            break;
+        }
+    }
+    Ok(Reply::ok(
+        text,
+        json!({
+            "rules": page.items,
+            "truncated": truncated,
+            "total_rules": list.rules.len(),
+        }),
+    ))
 }
 
 pub fn verify(store: &Store) -> io::Result<Reply> {
@@ -276,10 +318,12 @@ impl<'a> Judge<'a> {
     pub(crate) fn new(list: &'a List) -> io::Result<Self> {
         let mut rules = Vec::new();
         for rule in list.rules.values() {
-            let alias = (!rule.is_glob())
-                .then(|| real_path(Path::new(&rule.pattern)))
-                .filter(|(real, _)| real.as_path() != Path::new(&rule.pattern))
-                .map(|(real, _)| Compiled::literal(&real));
+            let alias = if !rule.is_glob() {
+                let (real, _) = real_path(Path::new(&rule.pattern));
+                (real.as_path() != Path::new(&rule.pattern)).then(|| Compiled::literal(&real))
+            } else {
+                glob_alias(&rule.pattern)?
+            };
             rules.push(Prepared {
                 rule,
                 compiled: Compiled::new(rule)?,
@@ -311,6 +355,25 @@ impl<'a> Judge<'a> {
             })
         })
     }
+}
+
+fn glob_alias(pattern: &str) -> io::Result<Option<Compiled>> {
+    let parts: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
+    let Some(first_glob) = parts.iter().position(|part| has_wildcard(part)) else {
+        return Ok(None);
+    };
+    if first_glob == 0 {
+        return Ok(None);
+    }
+    let static_prefix = format!("/{}", parts[..first_glob].join("/"));
+    let (real_prefix, _) = real_path(Path::new(&static_prefix));
+    if real_prefix.as_path() == Path::new(&static_prefix) {
+        return Ok(None);
+    }
+    Ok(Some(Compiled::prefixed_glob(
+        &real_prefix,
+        &parts[first_glob..],
+    )?))
 }
 
 pub(crate) fn require_human(actor: &ActorView, what: &str) -> io::Result<()> {

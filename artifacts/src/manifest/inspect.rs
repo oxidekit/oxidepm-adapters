@@ -4,12 +4,14 @@ use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use oxidepm_adapter_ledger::journal::hash;
+use oxidepm_adapter_proto::messages::ActorView;
 use serde_json::json;
 
+use super::plan;
 use super::rows::{root_relative, token, Kind, Row};
 use super::store::{Manifest, Op};
 use super::{CommandContext, ResultPage};
-use crate::protect::{usage, Reply};
+use crate::protect::{require_human, usage, Reply};
 
 pub(super) fn list(ctx: CommandContext<'_>) -> io::Result<Reply> {
     let args = &ctx.args;
@@ -58,7 +60,11 @@ pub(super) fn list(ctx: CommandContext<'_>) -> io::Result<Reply> {
     ))
 }
 
-pub(super) fn show_or_remove(ctx: CommandContext<'_>, remove: bool) -> io::Result<Reply> {
+pub(super) fn show_or_remove(
+    ctx: CommandContext<'_>,
+    actor: &ActorView,
+    remove: bool,
+) -> io::Result<Reply> {
     let [path] = ctx.args.paths.as_slice() else {
         return Err(usage("give exactly one path"));
     };
@@ -74,6 +80,9 @@ pub(super) fn show_or_remove(ctx: CommandContext<'_>, remove: bool) -> io::Resul
             format!("{}\n", serde_json::to_string_pretty(row)?),
             json!({"root": ctx.name, "row": row}),
         ));
+    }
+    if plan::protected_row(row) {
+        require_human(actor, "remove a protected or human-verified artifact")?;
     }
 
     let data = json!({"root": ctx.name, "row": row, "dry_run": ctx.dry_run});

@@ -17,7 +17,7 @@ use super::rows::{normalize_path, token, valid_hash, ProofClass, Row};
 use super::store::Manifest;
 use super::{CommandContext, RESULT_ITEMS_BYTES};
 use crate::protect::{usage, Judge, Reply};
-use crate::resolve::resolve;
+use crate::resolve::{resolve, Resolved};
 use crate::store::{now_ms, Store};
 
 pub(super) const QUARANTINE: &str = ".oxidepm-quarantine";
@@ -161,7 +161,8 @@ pub(super) fn create(ctx: CommandContext<'_>, state: &Path, save: bool) -> io::R
             continue;
         }
         if let Some(entry) = inspect(&root, row, now)? {
-            if judge.find(&resolve(&ctx.root, &row.path)?).is_none() {
+            let resolved = resolve(&ctx.root, &row.path)?;
+            if check_unprotected(&judge, &resolved)? {
                 entries.push(entry);
             }
         }
@@ -238,6 +239,15 @@ pub(super) fn local_root(path: &Path) -> io::Result<File> {
         return Err(usage("artifact quarantine needs a local filesystem"));
     }
     Ok(root)
+}
+
+pub(super) fn check_unprotected(judge: &Judge<'_>, resolved: &Resolved) -> io::Result<bool> {
+    if !resolved.complete {
+        return Err(usage(
+            "cannot verify protected paths for an incompletely resolved artifact",
+        ));
+    }
+    Ok(judge.find(resolved).is_none())
 }
 
 pub(super) fn protected_row(row: &Row) -> bool {
@@ -383,5 +393,24 @@ mod tests {
         assert!(plan.check_age(DAY - 1).is_err());
         assert!(plan.check_age(8 * DAY).is_ok());
         assert!(plan.check_age(8 * DAY + 1).is_err());
+    }
+
+    #[test]
+    fn incomplete_path_resolution_fails_closed_for_prune() {
+        let empty = crate::store::List::default();
+        let judge = Judge::new(&empty).unwrap();
+        let incomplete = Resolved {
+            lexical: "/data/link/file".into(),
+            real: "/data/link/file".into(),
+            complete: false,
+        };
+        assert!(check_unprotected(&judge, &incomplete).is_err());
+
+        let complete = Resolved {
+            lexical: "/data/file".into(),
+            real: "/data/file".into(),
+            complete: true,
+        };
+        assert!(check_unprotected(&judge, &complete).unwrap());
     }
 }

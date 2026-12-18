@@ -767,3 +767,88 @@ fn the_file_size_limit_leaves_the_existing_manifest_intact() {
         0
     );
 }
+
+#[test]
+fn ai_cannot_remove_protected_or_human_verified_rows_or_downgrade_proof_class() {
+    let fx = Fixture::new();
+    fx.bind();
+    for name in ["prot", "owner", "player", "machine"] {
+        fs::write(fx.root.join(name), b"v1").unwrap();
+    }
+    fx.run(&["add", "--root", "project", "--protected", "prot"])
+        .unwrap();
+    fx.run(&["add", "--root", "project", "--proof", "owner-seen", "owner"])
+        .unwrap();
+    fx.run(&[
+        "add",
+        "--root",
+        "project",
+        "--proof",
+        "player-seen",
+        "player",
+    ])
+    .unwrap();
+    fx.run(&["add", "--root", "project", "--proof", "unit", "machine"])
+        .unwrap();
+
+    // AI actor must not remove protected, owner-seen, or player-seen rows (live or dry-run).
+    for name in ["prot", "owner", "player"] {
+        for dry_run in [true, false] {
+            let err = fx
+                .invoke(
+                    &fx.root,
+                    "ai",
+                    dry_run,
+                    &["remove", "--root", "project", name],
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "remove {name} dry_run={dry_run}: {err}"
+            );
+        }
+    }
+
+    // AI actor must not downgrade owner-seen or player-seen rows via add --update.
+    for name in ["owner", "player"] {
+        fs::write(fx.root.join(name), b"v2").unwrap();
+        let err = fx
+            .invoke(
+                &fx.root,
+                "ai",
+                false,
+                &["add", "--root", "project", "--update", name],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "add --update {name}: {err}"
+        );
+    }
+
+    // AI can still remove an unprotected machine-checked row.
+    fx.invoke(
+        &fx.root,
+        "ai",
+        false,
+        &["remove", "--root", "project", "machine"],
+    )
+    .unwrap();
+
+    // Human can still update and remove protected / human-verified rows.
+    fx.run(&[
+        "add",
+        "--root",
+        "project",
+        "--update",
+        "--proof",
+        "owner-seen",
+        "owner",
+    ])
+    .unwrap();
+    fx.run(&["remove", "--root", "project", "prot"]).unwrap();
+    fx.run(&["remove", "--root", "project", "owner"]).unwrap();
+    fx.run(&["remove", "--root", "project", "player"]).unwrap();
+}

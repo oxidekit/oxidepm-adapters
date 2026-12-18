@@ -6,9 +6,9 @@ use std::path::Path;
 use oxidepm_adapter_ledger::check_id;
 use oxidepm_adapter_ledger::journal::hash;
 use oxidepm_adapter_proto::messages::ActorView;
-use serde_json::{json, Value};
+use serde_json::json;
 
-use crate::manifest::{hash_file, required_entries_match, Arguments};
+use crate::manifest::{hash_file, required_entries_match, Arguments, ResultPage};
 use crate::protect::{require_human, usage, Reply};
 use crate::store::now_ms;
 
@@ -206,24 +206,25 @@ fn history(state: &Path, args: &[&str]) -> io::Result<Reply> {
             .parse::<u64>()
             .map_err(|_| usage("--after must be a sequence number"))
     })?;
-    let mut records: Vec<Value> = Vec::new();
+    let mut page = ResultPage::default();
     let mut next_after = None;
     let mut last_shown = None;
     History::open(state, false, None, |record| {
         let entry = &record.entry;
-        if entry.sequence > after && suite.is_none_or(|suite| entry.suite.as_deref() == Some(suite))
+        if entry.sequence > after
+            && suite.is_none_or(|suite| entry.suite.as_deref() == Some(suite))
+            && next_after.is_none()
         {
-            if records.len() < PAGE_SIZE {
-                records.push(serde_json::to_value(record)?);
+            if page.items.len() < PAGE_SIZE && page.push(serde_json::to_value(record)?) {
                 last_shown = Some(entry.sequence);
-            } else if next_after.is_none() {
+            } else {
                 next_after = last_shown;
             }
         }
         Ok(())
     })?;
     let mut text = String::new();
-    for record in &records {
+    for record in &page.items {
         text.push_str(&record.to_string());
         text.push('\n');
     }
@@ -232,7 +233,7 @@ fn history(state: &Path, args: &[&str]) -> io::Result<Reply> {
     }
     Ok(Reply::ok(
         text,
-        json!({"records": records, "next_after": next_after}),
+        json!({"records": page.items, "next_after": next_after}),
     ))
 }
 

@@ -78,6 +78,13 @@ pub(super) fn execute(ctx: CommandContext<'_>, actor: &ActorView) -> io::Result<
         let op = match current.get(&row.path) {
             Some(previous) if previous.sha256 == row.sha256 => None,
             Some(previous) if args.flag("--update") => {
+                if matches!(
+                    previous.proof_class,
+                    ProofClass::PlayerSeen | ProofClass::OwnerSeen
+                ) && row.proof_class != previous.proof_class
+                {
+                    require_human(actor, "change a human proof class")?;
+                }
                 row.created = previous.created;
                 row.protected |= previous.protected;
                 Some(Op::Update)

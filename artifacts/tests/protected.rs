@@ -529,3 +529,71 @@ fn random_rules_and_paths_never_panic_and_never_match_outside_the_rule() {
     assert!(checked > 4000, "{checked}");
     assert!(matched > 100 && matched < checked, "{matched} of {checked}");
 }
+
+#[test]
+fn glob_rule_covers_symlink_target_alias() {
+    let fx = fixture();
+    let real_dir = fx.root.join("real/builds");
+    fs::create_dir_all(&real_dir).unwrap();
+    let pak = real_dir.join("game.pak");
+    fs::write(&pak, b"pak-data").unwrap();
+    let nested = real_dir.join("deep/sub");
+    fs::create_dir_all(&nested).unwrap();
+    let deep_file = nested.join("final.pak");
+    fs::write(&deep_file, b"deep-data").unwrap();
+
+    let alias = fx.root.join("alias");
+    symlink(fx.root.join("real"), &alias).unwrap();
+
+    add(&fx.store, &format!("{}/builds/*.pak", alias.display())).unwrap();
+    assert!(
+        is_protected(&fx.store, &fx.root, pak.to_str().unwrap()),
+        "real target of symlinked glob rule must be protected"
+    );
+
+    add(
+        &fx.store,
+        &format!("{}/builds/**/final.pak", alias.display()),
+    )
+    .unwrap();
+    assert!(
+        is_protected(&fx.store, &fx.root, deep_file.to_str().unwrap()),
+        "recursive glob rule through symlink alias must protect real target"
+    );
+}
+
+#[test]
+fn protect_list_and_export_stay_within_protocol_frame_budget() {
+    let fx = fixture();
+    let long_seg = "a".repeat(220);
+    let reason = "r".repeat(220);
+    for i in 0..300 {
+        let pattern = format!("/{long_seg}/{long_seg}/{long_seg}/rule-{i:04}");
+        protect::add(&fx.store, &human(), false, &[&pattern, "--reason", &reason]).unwrap();
+    }
+
+    let listed = protect::list(&fx.store).unwrap();
+    let listed_bytes = serde_json::to_vec(&listed.data).unwrap().len();
+    assert!(
+        listed_bytes <= 200 * 1024,
+        "protect list JSON exceeded frame budget: {listed_bytes}"
+    );
+    let next = listed.data["next_after"]
+        .as_str()
+        .expect("protect list must paginate when rules exceed frame budget");
+    let second = protect::list_after(&fx.store, Some(next)).unwrap();
+    let total_seen = listed.data["rules"].as_array().unwrap().len()
+        + second.data["rules"].as_array().unwrap().len();
+    assert_eq!(total_seen, 300);
+    assert!(second.data["next_after"].is_null());
+
+    let exported = protect::export(&fx.store).unwrap();
+    let exported_bytes = serde_json::to_vec(&exported.data).unwrap().len();
+    assert!(
+        exported_bytes <= 200 * 1024,
+        "protect export JSON exceeded frame budget: {exported_bytes}"
+    );
+    assert_eq!(exported.data["truncated"], true);
+    assert_eq!(exported.data["total_rules"], 300);
+    assert!(exported.text.contains("rule-0299"));
+}

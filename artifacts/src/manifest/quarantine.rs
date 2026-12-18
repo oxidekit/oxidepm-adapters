@@ -114,12 +114,13 @@ fn apply_plan(
     let (_protection_lock, protections) = Store::open(state).locked_list(!dry_run)?;
     let judge = Judge::new(&protections)?;
     for entry in &plan.entries {
+        let resolved = resolve(root_path, &entry.path)?;
         if manifest
             .snapshot
             .rows
             .get(&entry.path)
             .is_some_and(plan::protected_row)
-            || judge.find(&resolve(root_path, &entry.path)?).is_some()
+            || !plan::check_unprotected(&judge, &resolved)?
         {
             return Err(usage("the prune plan contains a protected artifact"));
         }

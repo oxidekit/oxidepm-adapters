@@ -46,11 +46,7 @@ impl Service for ArtifactsService {
         };
         match reply {
             Ok(reply) => {
-                if manifest_call {
-                    write_manifest_text(&out, &reply.text);
-                } else {
-                    out.stdout(reply.text);
-                }
+                write_manifest_text(&out, &reply.text);
                 InvokeResult {
                     exit_code: reply.exit_code,
                     result: Some(reply.data),
@@ -80,6 +76,19 @@ fn write_manifest_text(out: &Output, text: &str) {
     const FRAME_TEXT: usize = 32 * 1024;
     let mut frame = String::new();
     for line in text.split_inclusive('\n') {
+        if line.len() > FRAME_TEXT {
+            if !frame.is_empty() {
+                out.stdout(std::mem::take(&mut frame));
+            }
+            let mut rest = line;
+            while !rest.is_empty() {
+                let cut = rest.floor_char_boundary(FRAME_TEXT);
+                let (chunk, tail) = rest.split_at(cut);
+                out.stdout(chunk);
+                rest = tail;
+            }
+            continue;
+        }
         if frame.len() + line.len() > FRAME_TEXT && !frame.is_empty() {
             out.stdout(std::mem::take(&mut frame));
         }

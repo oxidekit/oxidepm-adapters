@@ -119,7 +119,7 @@ pub fn check_owner(owner: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn has_wildcard(pattern: &str) -> bool {
+pub(crate) fn has_wildcard(pattern: &str) -> bool {
     pattern.contains(['*', '?'])
 }
 
@@ -209,6 +209,7 @@ pub fn lexical(path: &Path) -> PathBuf {
 enum Kind {
     Components(Vec<Vec<u8>>),
     Glob(GlobMatcher),
+    PrefixedGlob { prefix: PathBuf, glob: GlobMatcher },
 }
 
 /// A rule prepared for matching.
@@ -246,6 +247,22 @@ impl Compiled {
         }
     }
 
+    /// A glob rule anchored at a resolved literal directory prefix, matching `tail_parts` beneath it.
+    pub fn prefixed_glob(prefix: &Path, tail_parts: &[&str]) -> io::Result<Self> {
+        let tail = format!("/{}", tail_parts.join("/"));
+        let glob = GlobBuilder::new(&tail)
+            .literal_separator(true)
+            .backslash_escape(false)
+            .build()
+            .map_err(|error| bad(format!("the glob is not valid: {error}")))?;
+        Ok(Self {
+            kind: Kind::PrefixedGlob {
+                prefix: lexical(prefix),
+                glob: glob.compile_matcher(),
+            },
+        })
+    }
+
     /// True when the path, or one of its parent directories, is what the rule names. Paths
     /// are compared by whole components, so `/a/b` does not cover `/a/bc`. The path is
     /// judged as given after removing `.` and `..` textually; a relative path never matches.
@@ -266,6 +283,16 @@ impl Compiled {
                 clean.components().skip(1).any(|component| {
                     prefix.push(component);
                     glob.is_match(&prefix)
+                })
+            }
+            Kind::PrefixedGlob { prefix, glob } => {
+                let Ok(rest) = clean.strip_prefix(prefix) else {
+                    return false;
+                };
+                let mut current = PathBuf::from("/");
+                rest.components().any(|component| {
+                    current.push(component);
+                    glob.is_match(&current)
                 })
             }
         }
