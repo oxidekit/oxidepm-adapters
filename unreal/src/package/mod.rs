@@ -977,26 +977,26 @@ fn dispatch(
     match call.argv.as_slice() {
         [verb, path] if verb == "compare" => {
             let deadline = start + Duration::from_secs(BUDGET_LIMIT_SECS);
-            return compare::invoke(&cwd, state_dir, path, call.dry_run, deadline, out, stop);
+            compare::invoke(&cwd, state_dir, path, call.dry_run, deadline, out, stop)
         }
         [verb, ..] if verb == "compare" => {
-            return Err(Refused("usage: unreal-package compare SPEC".into()));
+            Err(Refused("usage: unreal-package compare SPEC".into()))
         }
         [flag] if flag == "--help" || flag == "-h" => {
             out.stdout(USAGE);
-            return Ok(InvokeResult {
+            Ok(InvokeResult {
                 exit_code: 0,
                 result: Some(json!({ "usage": USAGE })),
-            });
+            })
         }
         [verb, archive, args @ ..] if matches!(verb.as_str(), "validate" | "verify") => {
             let limit = validate::Limit {
                 stop,
                 deadline: start + Duration::from_secs(BUDGET_LIMIT_SECS),
             };
-            return validate::invoke(&cwd, verb, archive, args, call.dry_run, limit, out);
+            validate::invoke(&cwd, verb, archive, args, call.dry_run, limit, out)
         }
-        [verb, id] if verb == "status" => return make_runner(0).status(id),
+        [verb, id] if verb == "status" => make_runner(0).status(id),
         [verb] if verb == "recover" => {
             let recovery = swap::recover(state_dir, &cwd, call.dry_run)
                 .map_err(io_error("scan swap journals"))?;
