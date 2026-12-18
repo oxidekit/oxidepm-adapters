@@ -72,7 +72,7 @@ fn proposal_payload(
     })
 }
 
-fn submit_request(env: &Env, handler: &str, subject: &str, payload: &str) -> Value {
+fn submit_request(env: &Env, handler: &str, subject: &str, purpose: &str, payload: &str) -> Value {
     agent_rpc(
         env,
         json!({
@@ -80,7 +80,7 @@ fn submit_request(env: &Env, handler: &str, subject: &str, payload: &str) -> Val
             "kind": "privilege.proposal",
             "handler": handler,
             "subject": subject,
-            "purpose": "Request a fixed privileged command",
+            "purpose": purpose,
             "payload": payload,
         }),
     )
@@ -96,7 +96,7 @@ fn file_proposal(
 ) -> String {
     let payload = proposal_payload(program, args, runas, reason, ttl_hours);
     let subject = format!("{program} as {runas}");
-    let response = submit_request(env, NAME, &subject, &payload.to_string());
+    let response = submit_request(env, NAME, &subject, reason, &payload.to_string());
     assert_eq!(response["type"], "approval", "{response}");
     response["approval"]["id"].as_str().unwrap().to_owned()
 }
@@ -127,9 +127,17 @@ fn agent_proposal_appears_in_inbox_and_previews_cleanly() {
         "Check\x1b\n\u{202e} status",
         24,
     );
+    let dirty_arg_id = file_proposal(
+        &env,
+        "/opt/fixture/report",
+        &["status\x1b\n\u{202e}"],
+        "root",
+        "Check dirty arg",
+        12,
+    );
 
     let listed = successful(invoke(&env, &[], &["inbox"]));
-    assert_eq!(listed["proposals"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["proposals"].as_array().unwrap().len(), 3);
     let entry = listed["proposals"]
         .as_array()
         .unwrap()
@@ -138,6 +146,9 @@ fn agent_proposal_appears_in_inbox_and_previews_cleanly() {
         .unwrap();
     assert_eq!(entry["state"], "pending");
     assert_eq!(entry["subject"], "/opt/fixture/report as root");
+    assert_eq!(entry["purpose"], "Read report status");
+    assert_eq!(entry["args"], json!(["status"]));
+    assert_eq!(entry["ttl_hours"], 24);
     assert_eq!(entry["requester"], "ai:demo");
     assert!(entry["expires_at"].is_string());
 
@@ -159,10 +170,20 @@ fn agent_proposal_appears_in_inbox_and_previews_cleanly() {
         assert!(preview["refusal"].is_null());
     }
 
-    let dirty_preview = successful(invoke(&env, &["--dry-run"], &["inbox", "show", &dirty_id]));
-    assert_eq!(dirty_preview["reason"], "Check status");
-    assert_eq!(dirty_preview["allowed"], false);
-    assert!(dirty_preview["refusal"].is_string());
+    // Control/bidi characters in payload reason cannot match the daemon-sanitized approval purpose.
+    refuses_adapter(
+        invoke(&env, &["--dry-run"], &["inbox", "show", &dirty_id]),
+        "invalid_proposal",
+    );
+
+    let dirty_arg_preview = successful(invoke(
+        &env,
+        &["--dry-run"],
+        &["inbox", "show", &dirty_arg_id],
+    ));
+    assert_eq!(dirty_arg_preview["args"], json!(["status"]));
+    assert_eq!(dirty_arg_preview["allowed"], false);
+    assert!(dirty_arg_preview["refusal"].is_string());
 
     assert!(!state_path.join("rules.json").exists());
 }
@@ -315,7 +336,13 @@ fn invalid_payload_subject_unknown_field_or_oversized_refused() {
     let state_path = env.adapter_state_dir(NAME);
 
     let oversized = " ".repeat(1025);
-    let oversized_resp = submit_request(&env, NAME, "/opt/fixture/report as root", &oversized);
+    let oversized_resp = submit_request(
+        &env,
+        NAME,
+        "/opt/fixture/report as root",
+        "Reason",
+        &oversized,
+    );
     assert_eq!(oversized_resp["type"], "error", "{oversized_resp}");
 
     let mut unknown = proposal_payload("/opt/fixture/report", &["status"], "root", "Reason", 24);
@@ -324,6 +351,7 @@ fn invalid_payload_subject_unknown_field_or_oversized_refused() {
         &env,
         NAME,
         "/opt/fixture/report as root",
+        "Reason",
         &unknown.to_string(),
     );
     let unknown_id = unknown_resp["approval"]["id"].as_str().unwrap().to_owned();
@@ -343,6 +371,7 @@ fn invalid_payload_subject_unknown_field_or_oversized_refused() {
         &env,
         NAME,
         "/opt/fixture/other as root",
+        "Reason",
         &valid_payload.to_string(),
     );
     let mismatched_id = mismatched_resp["approval"]["id"]
@@ -359,6 +388,28 @@ fn invalid_payload_subject_unknown_field_or_oversized_refused() {
         "invalid_proposal",
     );
     assert_eq!(approval_state(&env, &mismatched_id), "approved");
+
+    let wrong_purpose_resp = submit_request(
+        &env,
+        NAME,
+        "/opt/fixture/report as root",
+        "Different approval purpose",
+        &valid_payload.to_string(),
+    );
+    let wrong_purpose_id = wrong_purpose_resp["approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    refuses_adapter(
+        invoke(&env, &[], &["inbox", "show", &wrong_purpose_id]),
+        "invalid_proposal",
+    );
+    approve(&env, &wrong_purpose_id);
+    refuses_adapter(
+        invoke(&env, &[], &["accept", &wrong_purpose_id, "--tag", "ops"]),
+        "invalid_proposal",
+    );
+    assert_eq!(approval_state(&env, &wrong_purpose_id), "approved");
     assert!(!state_path.join("rules.json").exists());
 }
 
@@ -370,7 +421,7 @@ fn agent_cannot_invoke_inbox_or_accept_or_self_consume() {
 
     let payload = proposal_payload("/opt/fixture/report", &["status"], "root", "Reason", 24);
     let subject = "/opt/fixture/report as root";
-    let resp = submit_request(&env, NAME, subject, &payload.to_string());
+    let resp = submit_request(&env, NAME, subject, "Reason", &payload.to_string());
     let id = resp["approval"]["id"].as_str().unwrap().to_owned();
     let digest = resp["approval"]["subject_sha256"]
         .as_str()
@@ -443,7 +494,7 @@ fn proposals_for_other_handlers_or_main_socket_are_invisible() {
     let payload = proposal_payload("/opt/fixture/report", &["status"], "root", "Reason", 24);
     let subject = "/opt/fixture/report as root";
 
-    let other_resp = submit_request(&env, "other", subject, &payload.to_string());
+    let other_resp = submit_request(&env, "other", subject, "Reason", &payload.to_string());
     assert_eq!(other_resp["type"], "approval", "{other_resp}");
     let other_id = other_resp["approval"]["id"].as_str().unwrap().to_owned();
 

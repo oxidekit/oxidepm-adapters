@@ -91,7 +91,9 @@ impl AgentProposal {
             return Err(INVALID_PROPOSAL);
         }
         let proposal: Self = serde_json::from_str(payload).map_err(|_| INVALID_PROPOSAL)?;
-        if approval.subject != format!("{} as {}", proposal.program, proposal.runas) {
+        if approval.subject != format!("{} as {}", proposal.program, proposal.runas)
+            || approval.purpose != proposal.reason
+        {
             return Err(INVALID_PROPOSAL);
         }
         Ok((proposal, digest))
@@ -116,20 +118,32 @@ pub(crate) async fn list(host: &Host, offset: u32) -> Result<Value, Fault> {
         .approvals
         .into_iter()
         .filter(|approval| valid_id(&approval.id) && is_agent_proposal(approval))
-        .map(|approval| {
-            json!({
-                "id": clean_line(&approval.id, 64),
-                "state": approval.state,
-                "subject": clean_line(&approval.subject, 256),
-                "requester": clean_line(&approval.requester, 64),
-                "expires_at": approval.expires_at,
-            })
-        })
+        .map(|approval| summarize_proposal(&approval))
         .collect::<Vec<_>>();
     Ok(json!({
         "proposals": proposals,
         "next_offset": page.next_offset,
     }))
+}
+
+fn summarize_proposal(approval: &Approval) -> Value {
+    let parsed = AgentProposal::parse_bound(approval).ok().map(|(p, _)| p);
+    json!({
+        "id": clean_line(&approval.id, 64),
+        "state": approval.state,
+        "subject": clean_line(&approval.subject, 256),
+        "purpose": clean_line(&approval.purpose, 200),
+        "args": parsed.as_ref().map(|p| {
+            p.args
+                .iter()
+                .take(16)
+                .map(|arg| clean_line(arg, 200))
+                .collect::<Vec<_>>()
+        }),
+        "ttl_hours": parsed.as_ref().map(|p| p.ttl_hours),
+        "requester": clean_line(&approval.requester, 64),
+        "expires_at": approval.expires_at,
+    })
 }
 
 pub(crate) async fn show(
@@ -322,6 +336,7 @@ fn same_binding(first: &Approval, second: &Approval) -> bool {
         && first.requester_via == second.requester_via
         && first.subject == second.subject
         && first.subject_sha256 == second.subject_sha256
+        && first.purpose == second.purpose
         && first.payload == second.payload
         && first.decider == second.decider
 }
@@ -356,7 +371,7 @@ mod tests {
             kind: AGENT_KIND.into(),
             subject: "/opt/fixture/report as root".into(),
             subject_sha256: digest,
-            purpose: "Request fixed report command".into(),
+            purpose: "Check report status".into(),
             state: ApprovalState::Approved,
             created_at: now,
             expires_at: now + SignedDuration::from_mins(10),
@@ -406,6 +421,13 @@ mod tests {
         wrong_subject.subject = "/opt/fixture/other as root".into();
         assert_eq!(
             AgentProposal::from_approval(&wrong_subject).unwrap_err(),
+            INVALID_PROPOSAL
+        );
+
+        let mut wrong_purpose = sample_approval(Some(sample_payload()));
+        wrong_purpose.purpose = "Different approval purpose".into();
+        assert_eq!(
+            AgentProposal::from_approval(&wrong_purpose).unwrap_err(),
             INVALID_PROPOSAL
         );
 
@@ -483,9 +505,26 @@ mod tests {
             "ttl_hours": 24,
         })
         .to_string();
+        let mut bad_reason_approval = sample_approval(Some(bad_reason));
+        bad_reason_approval.purpose = "   ".into();
         assert_eq!(
-            AgentProposal::from_approval(&sample_approval(Some(bad_reason))).unwrap_err(),
+            AgentProposal::from_approval(&bad_reason_approval).unwrap_err(),
             INVALID_NOTE
         );
+    }
+
+    #[test]
+    fn inbox_summary_includes_args_and_ttl_hours() {
+        let valid = sample_approval(Some(sample_payload()));
+        let summary = summarize_proposal(&valid);
+        assert_eq!(summary["args"], json!(["status"]));
+        assert_eq!(summary["ttl_hours"], json!(24));
+        assert_eq!(summary["purpose"], json!("Check report status"));
+
+        let mut mismatched = sample_approval(Some(sample_payload()));
+        mismatched.purpose = "Unrelated purpose".into();
+        let summary = summarize_proposal(&mismatched);
+        assert!(summary["args"].is_null());
+        assert!(summary["ttl_hours"].is_null());
     }
 }

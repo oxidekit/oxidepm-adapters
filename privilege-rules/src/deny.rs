@@ -2,7 +2,7 @@ const FAMILIES: &[(&str, &[&str])] = &[
     (
         "editor",
         &[
-            "vi", "vim", "vimdiff", "nvim", "nano", "emacs", "ed", "ex", "view",
+            "vi", "vim", "vimdiff", "nvim", "nano", "emacs", "ed", "ex", "view", "sed",
         ],
     ),
     ("pager", &["less", "more", "most", "man", "pg"]),
@@ -10,7 +10,7 @@ const FAMILIES: &[(&str, &[&str])] = &[
         "interpreter",
         &[
             "sh", "bash", "dash", "zsh", "fish", "csh", "ksh", "python", "perl", "ruby", "node",
-            "lua", "php", "awk", "gawk", "tclsh", "nodejs",
+            "lua", "php", "awk", "gawk", "mawk", "nawk", "expect", "tclsh", "nodejs",
         ],
     ),
     (
@@ -24,7 +24,8 @@ const FAMILIES: &[(&str, &[&str])] = &[
         "command runner",
         &[
             "env", "xargs", "find", "timeout", "nice", "ionice", "stdbuf", "flock", "watch",
-            "script", "screen", "tmux", "busybox", "git", "make",
+            "script", "screen", "tmux", "busybox", "git", "make", "nohup", "setsid", "taskset",
+            "bwrap",
         ],
     ),
     (
@@ -49,6 +50,13 @@ const FAMILIES: &[(&str, &[&str])] = &[
             "mount",
             "umount",
             "systemctl",
+            "systemd-run",
+            "run0",
+            "pkexec",
+            "machinectl",
+            "busctl",
+            "setpriv",
+            "capsh",
             "journalctl",
             "su",
             "sudo",
@@ -136,6 +144,32 @@ mod tests {
             ),
         ] {
             assert_eq!(family(program), Some(expected));
+        }
+    }
+
+    #[test]
+    fn noexec_bypass_and_exec_wrapper_commands_are_denied() {
+        for name in [
+            "systemd-run",
+            "run0",
+            "pkexec",
+            "machinectl",
+            "busctl",
+            "setpriv",
+            "capsh",
+            "bwrap",
+            "mawk",
+            "nawk",
+            "sed",
+            "expect",
+            "nohup",
+            "setsid",
+            "taskset",
+        ] {
+            assert!(
+                family(&format!("/usr/bin/{name}")).is_some(),
+                "{name} must be denied"
+            );
         }
     }
 }
