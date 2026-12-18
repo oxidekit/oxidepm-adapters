@@ -2063,12 +2063,12 @@ name = "oxidepm-adapter-ledger"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "chrono",
  "libc",
  "oxidepm-adapter-proto",
  "oxidepm-adapter-sdk",
  "oxidepm-core",
  "oxidepm-runtime-testkit",
+ "oxidepm-time",
  "rustix",
  "serde",
  "serde_json",

@@ -281,12 +281,12 @@ fn record_stage(state: &Path, at: u64) -> String {
     #[derive(serde::Serialize)]
     struct Timestamp<'a> {
         journal_sha256: &'a str,
-        event_at: chrono::DateTime<chrono::Utc>,
+        event_at: oxidepm_time::Timestamp,
     }
     let digest = hash(&line);
     let timestamp = JournalRecord::new(Timestamp {
         journal_sha256: &digest,
-        event_at: chrono::DateTime::from_timestamp_millis(at as i64).unwrap(),
+        event_at: oxidepm_time::Timestamp::from_unix_millis(at as i64).unwrap(),
     })
     .unwrap();
     OpenOptions::new()

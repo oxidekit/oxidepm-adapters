@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use oxidepm_time::Timestamp;
 use oxidepm_adapter_proto::messages::ActorView;
 use oxidepm_core::approval::{sanitize_text, valid_id, Approval, ApprovalState};
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ pub struct ProposalSummary {
     pub state: ApprovalState,
     pub subject: String,
     pub requester: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Serialize)]
@@ -301,7 +301,7 @@ impl From<Approval> for ProposalSummary {
             state: approval.state,
             subject: approval.subject,
             requester: approval.requester,
-            expires_at: approval.expires_at,
+            expires_at: Timestamp::try_from(approval.expires_at).unwrap_or(Timestamp::MAX),
         }
     }
 }

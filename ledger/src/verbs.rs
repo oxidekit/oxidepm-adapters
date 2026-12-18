@@ -855,7 +855,7 @@ fn format_proposal_line(proposal: &oxidepm_adapter_ledger::proposals::ProposalSu
         proposal.state.as_str(),
         proposal.subject,
         proposal.requester,
-        proposal.expires_at.to_rfc3339(),
+        proposal.expires_at.rfc3339_plus00(),
     )
 }
 
@@ -865,8 +865,8 @@ mod tests {
     use oxidepm_adapter_ledger::proposals::ProposalSummary;
     use oxidepm_core::approval::ApprovalState;
 
-    fn at(secs: i64, nanos: u32) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> oxidepm_time::Timestamp {
+        oxidepm_time::Timestamp::from_unix(secs, nanos).unwrap()
     }
 
     #[test]

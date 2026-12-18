@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 use std::path::Path;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use oxidepm_time::{Precision, Timestamp};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +17,7 @@ const MAX_RECORD_BYTES: usize = 512;
 #[serde(deny_unknown_fields)]
 struct EventTime {
     journal_sha256: String,
-    event_at: DateTime<Utc>,
+    event_at: Timestamp,
 }
 
 pub(crate) struct EventTimes(Option<PrivateDir>);
@@ -42,7 +42,7 @@ impl EventTimes {
         if record.entry.journal_sha256 != sha256 {
             return Err(invalid("event timestamp journal checksum mismatch"));
         }
-        u64::try_from(record.entry.event_at.timestamp_millis())
+        u64::try_from(record.entry.event_at.unix_millis())
             .map(Some)
             .map_err(|_| invalid("event timestamp precedes the Unix epoch"))
     }
@@ -68,17 +68,17 @@ pub(crate) fn display_time(ms: u64) -> String {
         || format!("{ms} ms since the Unix epoch"),
         |at| {
             let precision = if ms.is_multiple_of(1000) {
-                SecondsFormat::Secs
+                Precision::Secs
             } else {
-                SecondsFormat::Millis
+                Precision::Millis
             };
-            at.to_rfc3339_opts(precision, true)
+            at.rfc3339(precision)
         },
     )
 }
 
-fn date_time(ms: u64) -> Option<DateTime<Utc>> {
-    DateTime::<Utc>::from_timestamp_millis(i64::try_from(ms).ok()?)
+fn date_time(ms: u64) -> Option<Timestamp> {
+    Timestamp::from_unix_millis(i64::try_from(ms).ok()?)
 }
 
 #[cfg(test)]
@@ -93,12 +93,12 @@ mod tests {
         ));
     }
 
-    fn at(secs: i64, nanos: u32) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, nanos).unwrap()
+    fn at(secs: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_unix(secs, nanos).unwrap()
     }
 
-    fn parts(time: DateTime<Utc>) -> (i64, u32) {
-        (time.timestamp(), time.timestamp_subsec_nanos())
+    fn parts(time: Timestamp) -> (i64, u32) {
+        (time.unix_seconds(), time.subsec_nanos())
     }
 
     #[test]
