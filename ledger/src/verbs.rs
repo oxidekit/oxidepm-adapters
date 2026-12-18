@@ -913,4 +913,58 @@ mod tests {
             assert_eq!(val["expires_at"], want_z, "nanos={nanos}");
         }
     }
+
+    #[test]
+    fn history_emits_an_oversized_road_entry_as_a_single_page_without_panicking() {
+        use oxidepm_adapter_ledger::roads::RoadRequest;
+        use oxidepm_adapter_ledger::{Change, Row, RowState};
+        use oxidepm_adapter_proto::messages::ActorView;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "release").unwrap();
+        let make_row = |id: String, title: String| Row {
+            id,
+            title,
+            group: "Release".into(),
+            stage: "Build".into(),
+            weight: 1,
+            steps: 0,
+            state: RowState::Open,
+            detail_public: String::new(),
+            detail_private: String::new(),
+            locked: false,
+            updated_by: "operator".into(),
+            updated_at: 1,
+            depends_on: Vec::new(),
+            evidence: Vec::new(),
+            feeder: None,
+            last_moved: None,
+            stale_after_days: None,
+        };
+        let padding = "x".repeat(400);
+        for n in 0..260 {
+            let row = make_row(format!("row{n:03}"), format!("Row {n:03} {padding}"));
+            store.change(Change::Add(row), false).unwrap();
+        }
+        let actor = ActorView {
+            class: "human".into(),
+            label: "operator".into(),
+        };
+        let road = store
+            .road_new(
+                RoadRequest {
+                    reason: "Large road redraw".into(),
+                    rows: None,
+                },
+                false,
+                &actor,
+            )
+            .unwrap();
+        // Add one more record after the oversized road record so `more == true`.
+        let tail = make_row("tail".into(), "Tail".into());
+        store.change(Change::Add(tail), false).unwrap();
+        let reply = history(&store, "release", road.entry.sequence - 1).unwrap();
+        assert_eq!(reply.data["records"].as_array().unwrap().len(), 1);
+        assert_eq!(reply.data["next_after"], json!(road.entry.sequence));
+    }
 }

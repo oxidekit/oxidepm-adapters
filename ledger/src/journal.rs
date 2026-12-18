@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::files::{invalid, open_private, remove_if_present, sync_dir, write_atomic, PrivateDir};
 use crate::row::MAX_ROW_BYTES;
 
-const MAX_LINE_BYTES: usize = 2 * MAX_ROW_BYTES + 1024;
+pub const MAX_LINE_BYTES: usize = 2 * MAX_ROW_BYTES + 1024;
+pub const MAX_ROAD_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +73,18 @@ impl<'a> Journal<'a> {
         }
     }
 
+    pub fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
+        self.max_line_bytes = max_line_bytes;
+        self
+    }
+
+    pub fn check_line_size(&self, line: &[u8]) -> io::Result<()> {
+        if line.len() > self.max_line_bytes {
+            return Err(invalid(format!("{} record too large", self.label)));
+        }
+        Ok(())
+    }
+
     pub fn at(
         dir: &'a PrivateDir,
         file: &'static str,
@@ -125,6 +138,7 @@ impl<'a> Journal<'a> {
     }
 
     pub fn stage_and_append(&self, line: &[u8]) -> io::Result<()> {
+        self.check_line_size(line)?;
         match self.dir {
             Directory::Path(dir) => write_atomic(dir, self.pending, line)?,
             Directory::Open(dir) => dir.write_atomic(self.pending, line)?,
@@ -203,4 +217,20 @@ impl<'a> Journal<'a> {
 
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_and_append_refuses_lines_exceeding_cap_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::path(dir.path(), "history.jsonl", "history.pending", "history")
+            .with_max_line_bytes(16);
+        let err = journal.stage_and_append(&vec![b'x'; 17]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!dir.path().join("history.jsonl").exists());
+        assert!(!dir.path().join("history.pending").exists());
+    }
 }

@@ -20,10 +20,11 @@ pub(crate) fn page_by_size<T>(
     let mut page = Vec::new();
     let mut bytes = 0;
     for value in values {
-        bytes += size(&value)? + 1;
-        if page.len() == PAGE_ITEMS || bytes > byte_limit {
+        let item_bytes = size(&value)? + 1;
+        if !page.is_empty() && (page.len() == PAGE_ITEMS || bytes + item_bytes > byte_limit) {
             return Ok((page, true));
         }
+        bytes += item_bytes;
         page.push(value);
     }
     Ok((page, false))

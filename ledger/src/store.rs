@@ -13,7 +13,7 @@ use crate::deps::check_acyclic;
 use crate::event_time::EventTimes;
 use crate::evidence::{validate_move, Evidence, EvidenceLink};
 use crate::files::{invalid, open_private, private_dir, write_atomic};
-use crate::journal::{hash, Journal};
+use crate::journal::{hash, Journal, MAX_LINE_BYTES, MAX_ROAD_LINE_BYTES};
 use crate::lock::check_locked;
 use crate::proposal::Proposal;
 use crate::proposal_history::{ProposalHistory, ProposalRecord};
@@ -227,6 +227,13 @@ impl Ledger {
 
     pub(crate) fn apply(&mut self, record: Record, line: &[u8]) -> io::Result<()> {
         let entry = &record.entry;
+        let max_line = match entry.operation {
+            Operation::RoadNew | Operation::RoadUndo => MAX_ROAD_LINE_BYTES,
+            _ => MAX_LINE_BYTES,
+        };
+        if line.len() > max_line {
+            return Err(invalid("record too large"));
+        }
         if Some(entry.sequence) != self.snapshot.history_len.checked_add(1)
             || entry.previous_sha256 != self.snapshot.history_sha256
         {
@@ -573,6 +580,7 @@ impl Store {
 
     fn journal(&self) -> Journal<'_> {
         Journal::path(&self.dir, "history.jsonl", "history.pending", "history")
+            .with_max_line_bytes(MAX_ROAD_LINE_BYTES)
     }
 
     pub(crate) fn replay(&self, recover: bool) -> io::Result<Ledger> {

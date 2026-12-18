@@ -285,10 +285,6 @@ impl Store {
                 }
             }
             row.depends_on = kept;
-            let carried = archived_rows.iter().find(|old| old.id == row.id);
-            if carried != Some(&*row) {
-                validate_move(carried, Some(&*row), false, None)?;
-            }
         }
         self.verify_evidence(rows.iter_mut().flat_map(|row| {
             row.evidence
@@ -298,6 +294,12 @@ impl Store {
                     Evidence::Link(link) => Some(link),
                 })
         }))?;
+        for row in &rows {
+            let carried = archived_rows.iter().find(|old| old.id == row.id);
+            if carried != Some(row) {
+                validate_move(carried, Some(row), false, None)?;
+            }
+        }
         let finished_before = snapshot.finished_rows;
         let finished_after = finished_before + folded.len() as u64;
         let road = RoadRecord {

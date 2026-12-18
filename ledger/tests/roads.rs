@@ -268,3 +268,90 @@ fn the_service_starts_a_road_and_blocks_stage_close_on_open_dependencies() {
     let shown = service::result(service::invoke(&env, &[], &["show", "release"]));
     assert_eq!(shown["road_version"], 1);
 }
+
+#[test]
+fn a_large_road_with_over_250_rows_replays_cleanly_and_pages_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), "release").unwrap();
+    let padding = "x".repeat(400);
+    for n in 0..260 {
+        let mut row = common::row(&format!("row{n:03}"), 1, 0, RowState::Open);
+        row.title = format!("Row {n:03} {padding}");
+        store.change(Change::Add(row), false).unwrap();
+    }
+    let record = store
+        .road_new(
+            RoadRequest {
+                reason: "Redraw with 260 carried rows".into(),
+                rows: None,
+            },
+            false,
+            &human(),
+        )
+        .unwrap();
+    let encoded_len = record.line().unwrap().len();
+    assert!(
+        encoded_len > 200 * 1024,
+        "expected road record over 200 KiB, got {encoded_len}"
+    );
+    let ledger = store.read().unwrap();
+    assert_eq!(ledger.snapshot.road_version, 2);
+    assert_eq!(ledger.snapshot.rows.len(), 260);
+    store.verify().unwrap();
+
+    // Paging starting at the large RoadNew record must return it as a 1-item page, never empty.
+    let (entries, more) = oxidepm_adapter_ledger::paging::page(
+        ledger
+            .records
+            .iter()
+            .filter(|r| r.entry.sequence >= record.entry.sequence),
+    )
+    .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(!more);
+
+    store.road_undo(false, &human()).unwrap();
+    let undone = store.read().unwrap();
+    assert_eq!(undone.snapshot.road_version, 1);
+    store.verify().unwrap();
+}
+
+#[test]
+fn road_new_rows_verifies_evidence_before_checking_for_new_evidence() {
+    use oxidepm_adapter_ledger::evidence::{Evidence, EvidenceKind, EvidenceLink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), "release").unwrap();
+    let checksum = "a".repeat(64);
+    let mut initial = common::row("r1", 1, 1, RowState::Open);
+    initial.evidence.push(Evidence::Link(EvidenceLink {
+        kind: EvidenceKind::Gate,
+        reference: "gate-1".into(),
+        checksum: Some(checksum.clone()),
+        verification: None,
+    }));
+    store.change(Change::Add(initial), false).unwrap();
+
+    // Copying the same link without verification (or uppercase checksum) must NOT count as new evidence.
+    let mut copied = common::row("r1", 1, 2, RowState::Open);
+    copied.evidence.push(Evidence::Link(EvidenceLink {
+        kind: EvidenceKind::Gate,
+        reference: "gate-1".into(),
+        checksum: Some(checksum.to_ascii_uppercase()),
+        verification: None,
+    }));
+    let err = store
+        .road_new(
+            RoadRequest {
+                reason: "Try to advance without new evidence".into(),
+                rows: Some(vec![copied]),
+            },
+            false,
+            &human(),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("new evidence link"),
+        "expected new evidence requirement error, got: {err}"
+    );
+}
