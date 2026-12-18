@@ -311,11 +311,13 @@ pub fn signature(secret: &str, timestamp: &str, body: &[u8]) -> String {
     format!("v1={hex}")
 }
 
+type WebhookPayload = (Vec<u8>, Option<(String, String)>);
+
 fn build_webhook_payload(
     alert: &Alert,
     secret: Option<&str>,
     now: oxidepm_time::Timestamp,
-) -> Result<(Vec<u8>, Option<(String, String)>), String> {
+) -> Result<WebhookPayload, String> {
     let body = serde_json::to_vec(&webhook_body(
         alert,
         &now.rfc3339(oxidepm_time::Precision::Secs),
